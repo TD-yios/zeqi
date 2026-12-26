@@ -837,6 +837,9 @@ export const CHANGELOG: ChangelogRelease[] = [
   },
 ]
 
+// 预发布构建可能没有对应的公开更新记录。
+export const CURRENT_CHANGELOG = CHANGELOG.find((entry) => formatVersionTag(entry.version) === formatVersionTag(BRAND.version))
+
 export function formatVersionTag(version?: string | null): string {
   const clean = (version || BRAND.version).trim()
   return clean.startsWith('v') || clean.startsWith('V') ? clean : `v${clean}`

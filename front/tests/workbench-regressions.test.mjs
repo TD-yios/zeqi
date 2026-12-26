@@ -184,6 +184,28 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(request.postDataJSON().useAi, true)
   })
 
+  test('更新日志仅在存在匹配条目时标记当前版本', async (t) => {
+    const page = await openPage(t, '/resumes', resumeApi(false), { ...defaultAuthStatus, runMode: 'SERVER' })
+    const trigger = page.getByRole('button', { name: /版本更新日志/ }).first()
+    const running = (await trigger.getAttribute('aria-label')).match(/（当前 ([^）]+)）/)?.[1]
+    assert.ok(running)
+    await trigger.click()
+    const entries = page.locator('section button[aria-expanded]').filter({ hasText: /^v\d+\./ })
+    await entries.first().waitFor()
+    const versions = await entries.evaluateAll((buttons) => buttons.map((b) => b.querySelector('span').textContent))
+    const tagged = await entries.filter({ hasText: '当前版本' }).allTextContents()
+    assert.equal(tagged.length, versions.includes(running) ? 1 : 0)
+    if (tagged.length) assert.ok(tagged[0].startsWith(running + '当前版本'))
+
+    await page.getByRole('button', { name: '展开全部历史' }).click()
+    const label = tagged.length ? '仅展开当前版本' : '仅展开最新记录'
+    await page.getByRole('button', { name: label }).click()
+    const expanded = await entries.evaluateAll((buttons) => buttons
+      .filter((b) => b.getAttribute('aria-expanded') === 'true')
+      .map((b) => b.querySelector('span').textContent))
+    assert.deepEqual(expanded, [tagged.length ? running : versions[0]])
+  })
+
   function collectionApi({ platform = 'boss', removed = false, beforeWeightSave, beforeBindingsResponse } = {}) {
     const tracks = ['数据方向', '运营方向', '研究方向'].map((name, index) => ({
       id: index + 1, name, enabled: true, isDefault: index === 0, colorTag: 'celadon',

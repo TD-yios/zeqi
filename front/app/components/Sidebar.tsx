@@ -48,7 +48,7 @@ import { Tooltip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import {
   BRAND,
-  CHANGELOG,
+  CURRENT_CHANGELOG,
   SEEN_CHANGELOG_VERSION_KEY,
   formatVersionTag,
 } from '@/lib/brand'
@@ -1300,14 +1300,14 @@ export default function Sidebar({
           const hasRemoteUpdate = Boolean(updateStatus?.updateAvailable && updateStatus.latestVersion)
           const hasRollbackNotice = Boolean(updateStatus?.lastOutcome && updateStatus.lastOutcome.status !== 'SUCCESS')
           const showBadgeDot = hasUnreadRelease || versionMismatch || hasRemoteUpdate || hasRollbackNotice
-          const latestTitle = CHANGELOG[0]?.title || ''
+          const currentTitle = CURRENT_CHANGELOG?.title || ''
           const tooltipText = versionMismatch
             ? `后端 ${formatVersionTag(backendVersion)} 与前端 ${formatVersionTag(BRAND.version)} 不一致 · 点击查看版本日志`
             : hasRemoteUpdate && updateStatus?.latestVersion
             ? `发现新版本 ${formatVersionTag(updateStatus.latestVersion)} · 点击查看更新详情`
             : hasRollbackNotice
             ? `上次更新状态提醒 · 点击查看详情`
-            : `后端服务：${healthMeta.label} · ${displayVersion}${latestTitle ? `（${latestTitle}）` : ''} · 点击查看更新日志`
+            : `后端服务：${healthMeta.label} · ${displayVersion}${currentTitle ? `（${currentTitle}）` : ''} · 点击查看更新日志`
 
           return (
             <Tooltip content={tooltipText} side="right">

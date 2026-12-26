@@ -28,6 +28,7 @@ import {
   BRAND,
   CHANGELOG,
   CHANGELOG_CATEGORY_META,
+  CURRENT_CHANGELOG,
   formatVersionTag,
 } from '@/lib/brand'
 import {
@@ -88,6 +89,8 @@ function formatCheckedAt(iso?: string | null): string | null {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
+const defaultRelease = CURRENT_CHANGELOG ?? CHANGELOG[0]
+
 export default function ChangelogModal({
   open,
   onClose,
@@ -109,7 +112,7 @@ export default function ChangelogModal({
   const [action, setAction] = useState<'check' | 'download' | 'cancel' | 'NOW' | 'NEXT_BOOT' | 'settings' | 'dismiss' | null>(null)
   const [actionFeedback, setActionFeedback] = useState<{ ok: boolean; text: string } | null>(null)
   const [expandedVersions, setExpandedVersions] = useState<Record<string, boolean>>(() =>
-    CHANGELOG[0] ? { [CHANGELOG[0].version]: true } : {}
+    defaultRelease ? { [defaultRelease.version]: true } : {}
   )
   const requestSeqRef = useRef(0)
   const statusRequest = useRef<AbortController | null>(null)
@@ -184,7 +187,7 @@ export default function ChangelogModal({
   }
   const toggleExpandAll = () => {
     if (allExpanded) {
-      setExpandedVersions(CHANGELOG[0] ? { [CHANGELOG[0].version]: true } : {})
+      setExpandedVersions(defaultRelease ? { [defaultRelease.version]: true } : {})
     } else {
       const next: Record<string, boolean> = {}
       for (const r of CHANGELOG) next[r.version] = true
@@ -743,7 +746,7 @@ export default function ChangelogModal({
           )}
         </div>
 
-        {/* 3. 独立滚动区：版本迭代记录（默认展开当前版，历史版本可折叠） */}
+        {/* 3. 独立滚动区：版本迭代记录（当前版未收录时默认展开首条记录） */}
         <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
           <div className="mb-3 flex items-center justify-between gap-2">
             <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
@@ -755,14 +758,14 @@ export default function ChangelogModal({
                 onClick={toggleExpandAll}
                 className="text-[11.5px] font-medium text-teal-700 dark:text-teal-300 hover:underline"
               >
-                {allExpanded ? '仅展开当前版本' : '展开全部历史'}
+                {allExpanded ? (CURRENT_CHANGELOG ? '仅展开当前版本' : '仅展开最新记录') : '展开全部历史'}
               </button>
             )}
           </div>
 
           <div className="relative space-y-3 before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-px before:bg-slate-200 dark:before:bg-white/10">
-            {CHANGELOG.map((release, idx) => {
-              const isCurrent = idx === 0
+            {CHANGELOG.map((release) => {
+              const isCurrent = release === CURRENT_CHANGELOG
               const isExpanded = Boolean(expandedVersions[release.version])
               return (
                 <section key={release.version} className="relative pl-6">
