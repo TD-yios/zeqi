@@ -1743,7 +1743,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.4", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.5", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))

@@ -111,6 +111,7 @@ type PreferenceProfile = {
   preferredStages: string[]
   preferredDegrees: string[]
   preferredExperiences: string[]
+  preferredJobNatures: string[]
   jobType: string
   filterDeadHr: boolean
   userDegree: string
@@ -129,6 +130,32 @@ type OptionCatalog = {
   stages: string[]
   experiences: string[]
   jobTypes: string[]
+  jobNatures: Array<{ code: string; label: string; hint?: string }>
+}
+
+const DEFAULT_JOB_NATURE_OPTIONS: Array<{ code: string; label: string; hint: string }> = [
+  { code: 'SOCIAL', label: '全职', hint: '常规社招全职岗位' },
+  { code: 'CAMPUS', label: '校招', hint: '应届毕业生 / 管培生全职' },
+  { code: 'INTERN', label: '实习', hint: '日常实习 / 暑期实习（兼容日薪）' },
+  { code: 'PART_TIME', label: '兼职', hint: '灵活兼职岗位' },
+]
+
+function deriveLegacyBossJobType(natures: string[]): string {
+  if (!natures || natures.length === 0) return '不限'
+  if (natures.includes('INTERN')) return '不限'
+  if (natures.length === 1 && natures[0] === 'PART_TIME') return '兼职'
+  if (natures.includes('PART_TIME')) return '不限'
+  return '全职'
+}
+
+function hydrateJobNatures(rawNatures?: string[] | null, rawJobType?: string | null): string[] {
+  if (Array.isArray(rawNatures)) return rawNatures
+  const jt = (rawJobType || '').trim()
+  if (jt === '全职') return ['SOCIAL']
+  if (jt === '兼职') return ['PART_TIME']
+  if (jt === '实习') return ['INTERN']
+  if (jt === '校招') return ['CAMPUS']
+  return []
 }
 
 type PreferenceDataResponse = {
@@ -820,6 +847,7 @@ export default function PreferencesPage() {
     stages: [],
     experiences: [],
     jobTypes: ['不限', '全职', '兼职'],
+    jobNatures: DEFAULT_JOB_NATURE_OPTIONS,
   })
   const [saveNotice, setSaveNotice] = useState<{ success: boolean; text: string } | null>(null)
   const [validationErrors, setValidationErrors] = useState<string[]>([])
@@ -998,7 +1026,8 @@ export default function PreferencesPage() {
       preferredStages: rawP.preferredStages || [],
       preferredDegrees: rawP.preferredDegrees || [],
       preferredExperiences: rawP.preferredExperiences || [],
-      jobType: rawP.jobType || '全职',
+      preferredJobNatures: hydrateJobNatures(rawP.preferredJobNatures, rawP.jobType),
+      jobType: rawP.jobType || '不限',
       filterDeadHr: rawP.filterDeadHr !== false,
       userDegree: rawP.userDegree || '',
       excludeKeywords: rawP.excludeKeywords || [],
@@ -1028,6 +1057,10 @@ export default function PreferencesPage() {
         stages: data.options.stages || [],
         experiences: data.options.experiences || [],
         jobTypes: data.options.jobTypes && data.options.jobTypes.length > 0 ? data.options.jobTypes : ['不限', '全职', '兼职'],
+        jobNatures:
+          Array.isArray(data.options.jobNatures) && data.options.jobNatures.length > 0
+            ? data.options.jobNatures
+            : DEFAULT_JOB_NATURE_OPTIONS,
       })
     }
   }
@@ -1186,6 +1219,8 @@ export default function PreferencesPage() {
           stages: data.stages || prev.stages,
           experiences: data.experiences || prev.experiences,
           jobTypes: data.jobTypes || prev.jobTypes,
+          jobNatures:
+            Array.isArray(data.jobNatures) && data.jobNatures.length > 0 ? data.jobNatures : prev.jobNatures,
         }))
       }
     } catch (e) {
@@ -2646,27 +2681,65 @@ export default function PreferencesPage() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
                 <div className="space-y-1.5">
                   <div className="flex h-5 items-center justify-between gap-2">
-                    <Label className="text-xs font-semibold text-foreground/90 leading-none">职位类型</Label>
+                    <div className="inline-flex items-center gap-1.5">
+                      <Label className="text-xs font-semibold text-foreground/90 leading-none">求职性质</Label>
+                      <InfoTip content="支持多选（留空表示不限）。选择「实习」时，采集将自动跳过平台月薪档位与 Boss 全职硬过滤，防止按天计薪的日常实习岗被误筛。" />
+                    </div>
+                    <span className="text-[11px] text-muted-foreground">
+                      {profile.preferredJobNatures.length === 0 ? '当前不限' : `已选 ${profile.preferredJobNatures.length} 项`}
+                    </span>
                   </div>
                   <div className="min-h-[40px] flex flex-wrap items-center gap-2">
-                    {catalog.jobTypes.map((jt) => {
-                      const active = (profile.jobType || '全职') === jt
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setProfile({
+                          ...profile,
+                          preferredJobNatures: [],
+                          jobType: '不限',
+                        })
+                      }
+                      className={`rounded-xl px-3.5 py-1.5 text-xs font-medium border transition-colors cursor-pointer ${
+                        profile.preferredJobNatures.length === 0
+                          ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
+                          : 'border-slate-300 dark:border-white/15 bg-white dark:bg-white/5 hover:border-blue-400'
+                      }`}
+                    >
+                      不限
+                    </button>
+                    {(catalog.jobNatures.length > 0 ? catalog.jobNatures : DEFAULT_JOB_NATURE_OPTIONS).map((opt) => {
+                      const active = profile.preferredJobNatures.includes(opt.code)
                       return (
                         <button
-                          key={jt}
+                          key={opt.code}
                           type="button"
-                          onClick={() => setProfile({ ...profile, jobType: jt })}
-                          className={`rounded-xl px-4 py-1.5 text-xs font-medium border transition-colors ${
+                          title={opt.hint}
+                          onClick={() => {
+                            const next = active
+                              ? profile.preferredJobNatures.filter((c) => c !== opt.code)
+                              : [...profile.preferredJobNatures, opt.code]
+                            setProfile({
+                              ...profile,
+                              preferredJobNatures: next,
+                              jobType: deriveLegacyBossJobType(next),
+                            })
+                          }}
+                          className={`rounded-xl px-3.5 py-1.5 text-xs font-medium border transition-colors cursor-pointer ${
                             active
                               ? 'border-blue-600 bg-blue-600 text-white shadow-sm'
                               : 'border-slate-300 dark:border-white/15 bg-white dark:bg-white/5 hover:border-blue-400'
                           }`}
                         >
-                          {jt}
+                          {opt.label}
                         </button>
                       )
                     })}
                   </div>
+                  {profile.preferredJobNatures.includes('INTERN') && (
+                    <p className="text-[11px] leading-4 text-teal-700 dark:text-teal-300">
+                      已启用实习保护：采集端将自动跳过平台月薪硬过滤并兼容日薪（元/天）；Boss 将自动包含在校生，且全职底薪红线不会误杀按天计薪的实习岗。
+                    </p>
+                  )}
                 </div>
                 <InlineChipInput
                   label="工作经验"

@@ -32,7 +32,7 @@ public final class PlatformWebReadUtils {
     private static final Pattern SALARY_K_PATTERN =
             Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*[kK千]?\\s*[-~—至]\\s*(\\d+(?:\\.\\d+)?)\\s*[kK千]");
     private static final Pattern SALARY_RAW_PATTERN =
-            Pattern.compile("(\\d{1,6})\\s*[-~—至]\\s*(\\d{1,6})");
+            Pattern.compile("(\\d{1,6})\\s*[-~—至]\\s*(\\d{1,6})(?![0-9.单人件次天日周月年时小%])");
     private static final Pattern BOILERPLATE_LINE_PATTERN = Pattern.compile(
             "(ICP备|公网安备|版权所有|违法.{0,4}举报|不良信息举报|电子营业执照|人力资源.?许可证|"
                     + "京ICP|沪ICP|粤ICP|关于我们|公司介绍|联系我们|诚聘英才|隐私条款|法律协议|防骗指南|"
@@ -399,6 +399,16 @@ public final class PlatformWebReadUtils {
     public static int[] parseSalaryKRange(String text) {
         if (text == null || text.isBlank()) return null;
         String trimmed = text.trim();
+        // 防呆：仅当真正命中带数字计薪单位的小时薪或日薪时拦截/折算，不因职位名/城市含「天/日」（如日语翻译·天津）吞掉正常月薪
+        if (com.zeqi.application.service.BossService.isHourlySalary(trimmed)) {
+            return null;
+        }
+        var daily = com.zeqi.application.service.BossService.parseDailyWage(trimmed);
+        if (daily != null) {
+            int eqLo = Math.max(1, (int) Math.round(daily.equivalentMonthlyMinK()));
+            int eqHi = Math.max(eqLo, (int) Math.round(daily.equivalentMonthlyMaxK()));
+            return eqHi <= 500 ? new int[]{eqLo, eqHi} : null;
+        }
         Matcher mw = SALARY_WAN_PATTERN.matcher(trimmed);
         if (mw.find()) {
             try {

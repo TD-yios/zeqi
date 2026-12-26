@@ -29,6 +29,9 @@ public class LiepinConfig {
     /** 薪资范围（如 15$30 或空字符串表示不限） */
     private String salary;
 
+    /** 运行时工作年限编码（URL 参数 workYearCode 单选：1=应届生, 2=实习生，空表示不限） */
+    private String workYearCode;
+
     /** 是否启用自动聊一聊（默认 false：安全纯采集模式） */
     private Boolean autoDeliver = Boolean.FALSE;
 

@@ -713,8 +713,19 @@ public class PreferenceProfileService {
                         current.setTargetLevel(mappedLevels.get(0));
                     }
 
-                    current.setPreferredExperiences(filterUnlimited(parseFlexibleList(bossCfg.getExperience())));
-                    current.setJobType(nonBlankOr(bossCfg.getJobType(), current.getJobType(), "全职"));
+                    List<String> syncedExperiences = filterUnlimited(parseFlexibleList(bossCfg.getExperience()));
+                    current.setPreferredExperiences(syncedExperiences);
+                    List<String> existingNatures = JobNatureClassifier.effectiveJobNatures(current);
+                    String existingBossJobType = JobNatureClassifier.toLegacyBossJobTypeLabel(existingNatures);
+                    String syncedJobType = nonBlankOr(bossCfg.getJobType(), existingBossJobType, "不限");
+                    // Boss 仅支持「不限/全职/兼职」，表达力弱于多选求职性质：
+                    // 若 Boss jobType 与当前多选性质的映射值一致，保留原有 INTERN/CAMPUS 不做降损覆盖；
+                    // 仅当 Boss jobType 确实变更时才按 Boss 筛选（含在校生/应届生经验）更新。
+                    List<String> syncedNatures = Objects.equals(existingBossJobType, syncedJobType)
+                            ? existingNatures
+                            : JobNatureClassifier.fromBossConfigFilters(syncedJobType, syncedExperiences);
+                    current.setPreferredJobNatures(syncedNatures);
+                    current.setJobType(JobNatureClassifier.toLegacyBossJobTypeLabel(syncedNatures));
                     if (bossCfg.getFilterDeadHr() != null) {
                         current.setFilterDeadHr(bossCfg.getFilterDeadHr() == 1);
                     }
@@ -806,21 +817,36 @@ public class PreferenceProfileService {
             }
         }
 
-        // 3. 薪资区间 -> 精确映射 Boss 薪资字典多选档位
-        List<String> bossSalaryOptions = getOptionNames("salary");
-        List<String> mappedSalaries = mapSalaryRangeToBossLabels(
-                profile.getExpectedSalaryMinK(),
-                profile.getExpectedSalaryMaxK(),
-                bossSalaryOptions
-        );
-        patchBossSalary(patch, profile, mappedSalaries);
+        List<String> natures = JobNatureClassifier.effectiveJobNatures(profile);
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
 
-        // 4. 工作经验：忠实遵守界面承诺「留空 = 不限」，不再用期望职级悄悄推导硬筛选
-        List<String> explicitExps = filterUnlimited(profile.getPreferredExperiences());
+        // 3. 薪资区间 -> 精确映射 Boss 薪资字典多选档位（含「实习」方向跳过平台月薪档，防止平台端过滤日薪实习岗）
+        List<String> bossSalaryOptions = getOptionNames("salary");
+        List<String> mappedSalaries = skipMonthlySalary
+                ? Collections.emptyList()
+                : mapSalaryRangeToBossLabels(
+                        profile.getExpectedSalaryMinK(),
+                        profile.getExpectedSalaryMaxK(),
+                        bossSalaryOptions
+                );
+        if (skipMonthlySalary) {
+            patch.setSalary(bossService.toBracketListString(List.of("不限")));
+            patch.setExpectedSalaryMin(0);
+            patch.setExpectedSalaryMax(0);
+            if (PlatformSalaryFilters.hasBounds(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())) {
+                warnings.add("当前方向包含「实习」，已自动跳过月薪档位同步（避免平台端过滤按天计薪的实习岗）");
+            }
+        } else {
+            patchBossSalary(patch, profile, mappedSalaries);
+        }
+
+        // 4. 工作经验：忠实遵守界面承诺「留空 = 不限」，纯实习/校招方向自动并入「在校生 / 应届毕业生」
+        List<String> explicitExps = JobNatureClassifier.mergeBossExperienceNames(
+                filterUnlimited(profile.getPreferredExperiences()), natures);
         patch.setExperience(bossService.toBracketListString(explicitExps.isEmpty() ? List.of("不限") : explicitExps));
 
-        // 5. 职位类型 & HR 活跃过滤
-        String jobType = nonBlankOr(profile.getJobType(), "全职", "全职");
+        // 5. 职位类型 & HR 活跃过滤（含「实习」时自动回落为「不限」，防止 Boss jobType=全职 挡掉实习岗）
+        String jobType = JobNatureClassifier.toLegacyBossJobTypeLabel(natures);
         patch.setJobType(jobType);
         patch.setFilterDeadHr(profile.isFilterDeadHr() ? 1 : 0);
 
@@ -879,6 +905,7 @@ public class PreferenceProfileService {
                 ? rawCity.substring(0, rawCity.length() - 1) : rawCity;
         Integer minK = profile.getExpectedSalaryMinK();
         Integer maxK = profile.getExpectedSalaryMaxK();
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
 
         Map<String, Object> platforms = new LinkedHashMap<>();
         List<String> allWarnings = new ArrayList<>();
@@ -929,7 +956,7 @@ public class PreferenceProfileService {
                     }
                 }
             }
-            String salaryText = PlatformSalaryFilters.zhilianRange(minK, maxK);
+            String salaryText = skipMonthlySalary ? "" : PlatformSalaryFilters.zhilianRange(minK, maxK);
             patch.setSalary(salaryText);
             zhilianService.saveOrUpdateFirstSelective(patch);
             zlSummary.put("synced", true);
@@ -974,7 +1001,7 @@ public class PreferenceProfileService {
                     }
                 }
             }
-            String salaryCode = PlatformSalaryFilters.liepinCode(minK, maxK);
+            String salaryCode = skipMonthlySalary ? "" : PlatformSalaryFilters.liepinCode(minK, maxK);
             patch.setSalaryCode(salaryCode);
             liepinService.saveOrUpdateFirstSelective(patch);
             lpSummary.put("synced", true);
@@ -1019,7 +1046,9 @@ public class PreferenceProfileService {
                     }
                 }
             }
-            List<String> matchedSalaryNames = PlatformSalaryFilters.matchingBuckets(
+            List<String> matchedSalaryNames = skipMonthlySalary
+                    ? List.of("不限")
+                    : PlatformSalaryFilters.matchingBuckets(
                             minK, maxK, job51Service.getOptionsByType("salary"), Job51OptionEntity::getName)
                     .stream().map(Job51OptionEntity::getName).distinct().toList();
             patch.setSalary(toJson(matchedSalaryNames));
@@ -1074,10 +1103,15 @@ public class PreferenceProfileService {
                     }
                 }
             }
-            String salaryCode = com.zeqi.worker.gxrc.GxrcDictionaries.mapExpectedSalaryToPaypackage(minK, maxK);
-            if (!salaryCode.isEmpty()) {
+            String salaryCode = skipMonthlySalary
+                    ? ""
+                    : com.zeqi.worker.gxrc.GxrcDictionaries.mapExpectedSalaryToPaypackage(minK, maxK);
+            if (skipMonthlySalary) {
+                current.setSalaryCodes(new ArrayList<>());
+            } else if (!salaryCode.isEmpty()) {
                 current.setSalaryCodes(List.of(salaryCode));
             }
+            current.setWorkProperty(JobNatureClassifier.resolveGxrcWorkProperty(profile, current.getWorkProperty()));
             gxrcService.saveConfig(current);
             gxrcSummary.put("synced", true);
             gxrcSummary.put("platformLabel", "广西人才网");
@@ -1131,22 +1165,28 @@ public class PreferenceProfileService {
         out.put("cityCode", cityCode);
         out.put("cityName", cityName);
 
-        String jobTypeName = nonBlankOr(profile.getJobType(), "全职", "全职");
+        List<String> natures = JobNatureClassifier.effectiveJobNatures(profile);
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
+        String jobTypeName = JobNatureClassifier.toLegacyBossJobTypeLabel(natures);
         out.put("jobTypeName", jobTypeName);
         out.put("jobType", resolveSingleBossOptionCode("jobType", jobTypeName));
+        out.put("preferredJobNatures", natures);
 
         List<String> bossSalaryOptions = getOptionNames("salary");
-        List<String> mappedSalaryNames = mapSalaryRangeToBossLabels(
-                profile.getExpectedSalaryMinK(),
-                profile.getExpectedSalaryMaxK(),
-                bossSalaryOptions
-        );
-        out.put("expectedSalaryMinK", profile.getExpectedSalaryMinK());
-        out.put("expectedSalaryMaxK", profile.getExpectedSalaryMaxK());
+        List<String> mappedSalaryNames = skipMonthlySalary
+                ? Collections.emptyList()
+                : mapSalaryRangeToBossLabels(
+                        profile.getExpectedSalaryMinK(),
+                        profile.getExpectedSalaryMaxK(),
+                        bossSalaryOptions
+                );
+        out.put("expectedSalaryMinK", skipMonthlySalary ? null : profile.getExpectedSalaryMinK());
+        out.put("expectedSalaryMaxK", skipMonthlySalary ? null : profile.getExpectedSalaryMaxK());
         out.put("salaryNames", mappedSalaryNames);
         out.put("salary", resolveBossOptionCodes("salary", mappedSalaryNames));
 
-        List<String> expNames = filterUnlimited(profile.getPreferredExperiences());
+        List<String> expNames = JobNatureClassifier.mergeBossExperienceNames(
+                filterUnlimited(profile.getPreferredExperiences()), natures);
         out.put("experienceNames", expNames);
         out.put("experience", resolveBossOptionCodes("experience", expNames));
 
@@ -1248,34 +1288,51 @@ public class PreferenceProfileService {
             }
         }
 
-        // 3. 职位类型
-        String oldJobType = normalizeBossOptionName("jobType", nonBlankOr(previous.getJobType(), "全职", "全职"));
-        String newJobType = normalizeBossOptionName("jobType", nonBlankOr(updated.getJobType(), "全职", "全职"));
+        // 3. 职位类型（结合多选求职性质推导，含「实习」时为不限）
+        List<String> oldNatures = JobNatureClassifier.effectiveJobNatures(previous);
+        List<String> newNatures = JobNatureClassifier.effectiveJobNatures(updated);
+        String oldJobTypeLabel = JobNatureClassifier.toLegacyBossJobTypeLabel(oldNatures);
+        String newJobTypeLabel = JobNatureClassifier.toLegacyBossJobTypeLabel(newNatures);
+        String oldJobType = normalizeBossOptionName("jobType", oldJobTypeLabel);
+        String newJobType = normalizeBossOptionName("jobType", newJobTypeLabel);
         String bossJobType = normalizeBossOptionName("jobType", bossCfg.getJobType());
         if (!Objects.equals(oldJobType, newJobType)) {
-            if ((bossJobType == null || Objects.equals(bossJobType, oldJobType)) && newJobType != null) {
-                patch.setJobType(newJobType);
+            if (Objects.equals(bossJobType, oldJobType)) {
+                patch.setJobType(newJobTypeLabel);
                 syncedFields.add("职位类型");
             } else if (!Objects.equals(bossJobType, newJobType)) {
                 preservedOverrides.add("职位类型");
             }
         }
 
-        // 4. 薪资待遇（按 Boss 薪资档位名称集合对比）
+        // 4. 薪资待遇（按 Boss 薪资档位名称集合对比；含「实习」时自动清为不限）
         List<String> bossSalaryOptions = getOptionNames("salary");
-        List<String> oldSalaries = mapSalaryRangeToBossLabels(
-                previous.getExpectedSalaryMinK(), previous.getExpectedSalaryMaxK(), bossSalaryOptions);
-        List<String> newSalaries = mapSalaryRangeToBossLabels(
-                updated.getExpectedSalaryMinK(), updated.getExpectedSalaryMaxK(), bossSalaryOptions);
+        boolean oldSkipSalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(previous);
+        boolean newSkipSalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(updated);
+        List<String> oldSalaries = oldSkipSalary
+                ? Collections.emptyList()
+                : mapSalaryRangeToBossLabels(
+                        previous.getExpectedSalaryMinK(), previous.getExpectedSalaryMaxK(), bossSalaryOptions);
+        List<String> newSalaries = newSkipSalary
+                ? Collections.emptyList()
+                : mapSalaryRangeToBossLabels(
+                        updated.getExpectedSalaryMinK(), updated.getExpectedSalaryMaxK(), bossSalaryOptions);
         Set<String> oldSalSet = normalizeBossOptionNameSet("salary", oldSalaries);
         Set<String> newSalSet = normalizeBossOptionNameSet("salary", newSalaries);
         Set<String> bossSalSet = normalizeBossOptionNameSet("salary", parseFlexibleList(bossCfg.getSalary()));
-        boolean salaryRangeChanged = !Objects.equals(previous.getExpectedSalaryMinK(), updated.getExpectedSalaryMinK())
+        boolean salaryRangeChanged = oldSkipSalary != newSkipSalary
+                || !Objects.equals(previous.getExpectedSalaryMinK(), updated.getExpectedSalaryMinK())
                 || !Objects.equals(previous.getExpectedSalaryMaxK(), updated.getExpectedSalaryMaxK())
                 || !oldSalSet.equals(newSalSet);
         if (salaryRangeChanged) {
             if (bossSalSet.equals(oldSalSet)) {
-                patchBossSalary(patch, updated, newSalaries);
+                if (newSkipSalary) {
+                    patch.setSalary(bossService.toBracketListString(List.of("不限")));
+                    patch.setExpectedSalaryMin(0);
+                    patch.setExpectedSalaryMax(0);
+                } else {
+                    patchBossSalary(patch, updated, newSalaries);
+                }
                 syncedFields.add("薪资待遇");
             } else if (!bossSalSet.equals(newSalSet)) {
                 preservedOverrides.add("薪资待遇");
@@ -1284,7 +1341,9 @@ public class PreferenceProfileService {
 
         // 5~9. 经验 / 学历 / 行业 / 规模 / 融资阶段（空 = 不限）
         cascadeMultiOptionField("experience", "工作经验",
-                previous.getPreferredExperiences(), updated.getPreferredExperiences(), bossCfg.getExperience(),
+                JobNatureClassifier.mergeBossExperienceNames(previous.getPreferredExperiences(), oldNatures),
+                JobNatureClassifier.mergeBossExperienceNames(updated.getPreferredExperiences(), newNatures),
+                bossCfg.getExperience(),
                 patch::setExperience, syncedFields, preservedOverrides);
         cascadeMultiOptionField("degree", "学历要求",
                 previous.getPreferredDegrees(), updated.getPreferredDegrees(), bossCfg.getDegree(),
@@ -1460,6 +1519,7 @@ public class PreferenceProfileService {
         jobTypes.add("不限");
         jobTypes.addAll(getOptionNames("jobType"));
         result.put("jobTypes", jobTypes);
+        result.put("jobNatures", JobNatureClassifier.natureCatalogOptions());
         return result;
     }
 
@@ -1643,7 +1703,7 @@ public class PreferenceProfileService {
         List<String> stages = new ArrayList<>();
         List<String> degrees = new ArrayList<>();
         List<String> experiences = new ArrayList<>();
-        String jobType = "全职";
+        String jobType = "不限";
         boolean filterDeadHr = true;
 
         try {
@@ -1684,6 +1744,7 @@ public class PreferenceProfileService {
         Map<String, Double> defaultWeights = ScoringModels.starsToWeights(defaultStars);
         Integer floorK = minK != null && minK > 0 ? Math.max(1, (int) Math.floor(minK * 0.85)) : null;
 
+        List<String> bootstrapNatures = JobNatureClassifier.fromLegacyJobType(jobType);
         PreferenceProfileDto dto = PreferenceProfileDto.builder()
                 .presetMode("BALANCED")
                 .targetRoles(targetRoles)
@@ -1710,7 +1771,8 @@ public class PreferenceProfileService {
                 .preferredStages(stages)
                 .preferredDegrees(degrees)
                 .preferredExperiences(experiences)
-                .jobType(jobType)
+                .preferredJobNatures(bootstrapNatures)
+                .jobType(JobNatureClassifier.toLegacyBossJobTypeLabel(bootstrapNatures))
                 .filterDeadHr(filterDeadHr)
                 .userDegree("")
                 .excludeKeywords(new ArrayList<>())
@@ -1874,6 +1936,16 @@ public class PreferenceProfileService {
                 : splitAndCleanTagList(req != null && req.getPreferredDistricts() != null
                         ? req.getPreferredDistricts() : base.getPreferredDistricts());
 
+        List<String> sanitizedJobNatures;
+        if (req != null && req.getPreferredJobNatures() != null) {
+            sanitizedJobNatures = JobNatureClassifier.normalizeNatures(req.getPreferredJobNatures());
+        } else if (req != null && req.getJobType() != null && !req.getJobType().isBlank()) {
+            sanitizedJobNatures = JobNatureClassifier.fromLegacyJobType(req.getJobType());
+        } else {
+            sanitizedJobNatures = JobNatureClassifier.effectiveJobNatures(base);
+        }
+        String sanitizedJobType = JobNatureClassifier.toLegacyBossJobTypeLabel(sanitizedJobNatures);
+
         return PreferenceProfileDto.builder()
                 .id(base.getId())
                 .presetMode(nonBlankOr(req != null ? req.getPresetMode() : null, base.getPresetMode(), "BALANCED"))
@@ -1901,7 +1973,8 @@ public class PreferenceProfileService {
                 .preferredStages(filterUnlimited(cleanStringList(req != null && req.getPreferredStages() != null ? req.getPreferredStages() : base.getPreferredStages())))
                 .preferredDegrees(filterUnlimited(cleanStringList(req != null && req.getPreferredDegrees() != null ? req.getPreferredDegrees() : base.getPreferredDegrees())))
                 .preferredExperiences(filterUnlimited(cleanStringList(req != null && req.getPreferredExperiences() != null ? req.getPreferredExperiences() : base.getPreferredExperiences())))
-                .jobType(nonBlankOr(req != null ? req.getJobType() : null, base.getJobType(), "全职"))
+                .preferredJobNatures(sanitizedJobNatures)
+                .jobType(sanitizedJobType)
                 .filterDeadHr(req != null ? req.isFilterDeadHr() : base.isFilterDeadHr())
                 .userDegree(req != null && req.getUserDegree() != null ? req.getUserDegree().trim() : (base.getUserDegree() != null ? base.getUserDegree() : ""))
                 .excludeKeywords(splitAndCleanTagList(req != null && req.getExcludeKeywords() != null ? req.getExcludeKeywords() : base.getExcludeKeywords()))
@@ -1955,7 +2028,9 @@ public class PreferenceProfileService {
             canonical.put("preferredStages", filterUnlimited(cleanStringList(dto.getPreferredStages())));
             canonical.put("preferredDegrees", filterUnlimited(cleanStringList(dto.getPreferredDegrees())));
             canonical.put("preferredExperiences", filterUnlimited(cleanStringList(dto.getPreferredExperiences())));
-            canonical.put("jobType", dto.getJobType() != null ? dto.getJobType().trim() : "全职");
+            List<String> hashNatures = JobNatureClassifier.effectiveJobNatures(dto);
+            canonical.put("preferredJobNatures", hashNatures);
+            canonical.put("jobType", JobNatureClassifier.toLegacyBossJobTypeLabel(hashNatures));
             canonical.put("filterDeadHr", dto.isFilterDeadHr());
             canonical.put("userDegree", dto.getUserDegree() != null ? dto.getUserDegree().trim() : "");
             canonical.put("excludeKeywords", splitAndCleanTagList(dto.getExcludeKeywords()));
@@ -2007,7 +2082,9 @@ public class PreferenceProfileService {
         entity.setPreferredStagesJson(toJson(dto.getPreferredStages()));
         entity.setPreferredDegreesJson(toJson(dto.getPreferredDegrees()));
         entity.setPreferredExperiencesJson(toJson(dto.getPreferredExperiences()));
-        entity.setJobType(dto.getJobType());
+        List<String> resolvedNatures = JobNatureClassifier.effectiveJobNatures(dto);
+        entity.setPreferredJobNaturesJson(toJson(resolvedNatures));
+        entity.setJobType(JobNatureClassifier.toLegacyBossJobTypeLabel(resolvedNatures));
         entity.setFilterDeadHr(dto.isFilterDeadHr() ? 1 : 0);
         entity.setUserDegree(dto.getUserDegree());
         entity.setExcludeKeywordsJson(toJson(dto.getExcludeKeywords()));
@@ -2028,6 +2105,21 @@ public class PreferenceProfileService {
 
         List<String> targetLevels = parseTargetLevelsField(entity.getTargetLevel());
         HardVetoRules veto = fromJsonVeto(entity.getHardVetoRulesJson());
+        List<String> preferredJobNatures;
+        if (entity.getPreferredJobNaturesJson() != null) {
+            preferredJobNatures = JobNatureClassifier.normalizeNatures(fromJsonList(entity.getPreferredJobNaturesJson()));
+        } else if ("FRESH_GRAD".equalsIgnoreCase(entity.getPresetMode() != null ? entity.getPresetMode().trim() : "")) {
+            preferredJobNatures = new ArrayList<>(List.of(
+                    JobNatureClassifier.NATURE_CAMPUS,
+                    JobNatureClassifier.NATURE_INTERN
+            ));
+        } else if ("兼职".equals(entity.getJobType() != null ? entity.getJobType().trim() : "")) {
+            preferredJobNatures = new ArrayList<>(List.of(JobNatureClassifier.NATURE_PART_TIME));
+        } else {
+            // 历史库未落 preferred_job_natures_json 时，旧默认 job_type='全职' 仅是占位值，统一按不限 [] 处理避免静默收窄采集
+            preferredJobNatures = new ArrayList<>();
+        }
+        String resolvedJobType = JobNatureClassifier.toLegacyBossJobTypeLabel(preferredJobNatures);
 
         return PreferenceProfileDto.builder()
                 .id(entity.getId())
@@ -2058,7 +2150,8 @@ public class PreferenceProfileService {
                 .preferredStages(fromJsonList(entity.getPreferredStagesJson()))
                 .preferredDegrees(fromJsonList(entity.getPreferredDegreesJson()))
                 .preferredExperiences(fromJsonList(entity.getPreferredExperiencesJson()))
-                .jobType(nonBlankOr(entity.getJobType(), "全职", "全职"))
+                .preferredJobNatures(preferredJobNatures)
+                .jobType(resolvedJobType)
                 .filterDeadHr(entity.getFilterDeadHr() == null || entity.getFilterDeadHr() == 1)
                 .userDegree(entity.getUserDegree() != null ? entity.getUserDegree() : "")
                 .excludeKeywords(fromJsonList(entity.getExcludeKeywordsJson()))

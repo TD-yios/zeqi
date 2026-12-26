@@ -3,9 +3,11 @@ package com.zeqi.application.soe.service;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
+import com.zeqi.application.scoring.service.JobNatureClassifier;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.soe.collector.SoeCollector.CollectedSoeItem;
+import com.zeqi.application.soe.dto.SoeModels;
 import com.zeqi.application.soe.dto.SoeModels.SoeConfigDto;
 import org.springframework.stereotype.Component;
 
@@ -30,6 +32,69 @@ public class SoeTrackMatcher {
                 return config.getTargetCities();
             }
             return inheritedCities;
+        }
+
+        /**
+         * 若本轮参与采集的启用方向均显式限定了求职性质（如仅实习、校招+实习或纯兼职），
+         * 则按各方向支持的央国企招录类型并集派生本轮生效配置：
+         * - 只要任一方向为「不限」，完整沿用平台配置；
+         * - 纯兼职等央国企不支持的类型不回退全量，若所有启用方向均不兼容央国企则返回空 recruitmentTypes 供采集层跳过。
+         */
+        boolean hasOnlyIncompatibleNatureTracks() {
+            if (tracks == null || tracks.isEmpty()) return false;
+            boolean sawRestrictedTrack = false;
+            for (JobTrackEntity track : tracks) {
+                PreferenceProfileDto p = profiles != null ? profiles.get(track.getId()) : null;
+                List<String> norm = (p != null && p.getPreferredJobNatures() != null)
+                        ? JobNatureClassifier.normalizeNatures(p.getPreferredJobNatures())
+                        : List.of();
+                if (norm.isEmpty()) {
+                    return false;
+                }
+                sawRestrictedTrack = true;
+                if (!JobNatureClassifier.toSoeRecruitmentTypes(norm).isEmpty()) {
+                    return false;
+                }
+            }
+            return sawRestrictedTrack;
+        }
+
+        SoeConfigDto effectiveConfig(SoeConfigDto baseConfig) {
+            if (baseConfig == null || tracks == null || tracks.isEmpty()) return baseConfig;
+            LinkedHashSet<String> union = new LinkedHashSet<>();
+            for (JobTrackEntity track : tracks) {
+                PreferenceProfileDto p = profiles != null ? profiles.get(track.getId()) : null;
+                List<String> norm = (p != null && p.getPreferredJobNatures() != null)
+                        ? JobNatureClassifier.normalizeNatures(p.getPreferredJobNatures())
+                        : List.of();
+                if (norm.isEmpty()) {
+                    return baseConfig;
+                }
+                union.addAll(JobNatureClassifier.toSoeRecruitmentTypes(norm));
+            }
+            if (!union.isEmpty() && baseConfig.getRecruitmentTypes() != null
+                    && baseConfig.getRecruitmentTypes().contains(SoeModels.RECRUIT_GENERAL)) {
+                union.add(SoeModels.RECRUIT_GENERAL);
+            }
+            return SoeConfigDto.builder()
+                    .monitorEnabled(baseConfig.isMonitorEnabled())
+                    .monitorIntervalMinutes(baseConfig.getMonitorIntervalMinutes())
+                    .monitorActiveHours(baseConfig.getMonitorActiveHours())
+                    .targetCities(baseConfig.getTargetCities() != null ? new ArrayList<>(baseConfig.getTargetCities()) : new ArrayList<>())
+                    .iguopinCityWideFetch(baseConfig.isIguopinCityWideFetch())
+                    .iguopinKeywordFetch(baseConfig.isIguopinKeywordFetch())
+                    .ncssIncludeUnclassified(baseConfig.isNcssIncludeUnclassified())
+                    .ncssIncludePrivate(baseConfig.isNcssIncludePrivate())
+                    .recruitmentTypes(new ArrayList<>(union))
+                    .iguopinMaxScanPerCity(baseConfig.getIguopinMaxScanPerCity())
+                    .iguopinMaxScanPerKeyword(baseConfig.getIguopinMaxScanPerKeyword())
+                    .ncssMaxScanPerCity(baseConfig.getNcssMaxScanPerCity())
+                    .atsMaxJobsPerSource(baseConfig.getAtsMaxJobsPerSource())
+                    .deadlineRemindDays(baseConfig.getDeadlineRemindDays())
+                    .autoArchiveExpired(baseConfig.isAutoArchiveExpired())
+                    .catalogRemoteUrl(baseConfig.getCatalogRemoteUrl())
+                    .updatedAt(baseConfig.getUpdatedAt())
+                    .build();
         }
     }
 
@@ -99,7 +164,9 @@ public class SoeTrackMatcher {
             List<String> kws = JobTrackService.resolveTrackKeywords(track, profile);
             List<String> excluded = profile != null ? profile.getExcludeKeywords() : null;
             if ((excluded == null || !matchesAnyKeyword(haystack, excluded))
-                    && (kws.isEmpty() || matchesAnyKeyword(haystack, kws)) && cityCompatible(loc, profile)) {
+                    && (kws.isEmpty() || matchesAnyKeyword(haystack, kws))
+                    && cityCompatible(loc, profile)
+                    && JobNatureClassifier.isSoeJobCompatibleWithProfile(item.getRecruitmentType(), profile)) {
                 matched.add(track.getId());
             }
         }

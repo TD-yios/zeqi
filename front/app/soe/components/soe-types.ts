@@ -131,14 +131,16 @@ export interface TableImportResult {
   sampleTitles?: string[]
 }
 
-export function formatRecruitmentTypeLabel(type?: string | null): string {
+export function formatRecruitmentTypeLabel(type?: string | null, platform?: string | null): string {
   switch ((type || '').toUpperCase()) {
     case 'CAMPUS':
       return '校招'
     case 'SOCIAL':
-      return '社招'
+      return platform === 'soe' || !platform ? '社招' : '全职'
     case 'INTERN':
       return '实习'
+    case 'PART_TIME':
+      return '兼职'
     case 'GENERAL':
       return '综合'
     default:

@@ -258,7 +258,9 @@ public final class ScoringModels {
         private List<String> preferredDegrees = new ArrayList<>();
         @Builder.Default
         private List<String> preferredExperiences = new ArrayList<>();
-        private String jobType; // 全职 / 兼职 / 不限
+        /** 跨平台多选求职性质（SOCIAL 全职 / CAMPUS 校招 / INTERN 实习 / PART_TIME 兼职；空列表=不限；null=兼容旧单值 jobType） */
+        private List<String> preferredJobNatures;
+        private String jobType; // 兼容旧字段：全职 / 兼职 / 不限
         @Builder.Default
         private boolean filterDeadHr = true;
         private String userDegree; // 本人实际学历：大专 / 本科 / 硕士 / 博士 / 空

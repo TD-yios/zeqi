@@ -444,7 +444,8 @@ public class JobTrackService {
                     .unseenWarnDays(7)
                     .unseenDemoteDays(14)
                     .syncWithBossConfig(false)
-                    .jobType("全职")
+                    .preferredJobNatures(new ArrayList<>())
+                    .jobType("不限")
                     .filterDeadHr(true)
                     .userDegree("")
                     .excludeKeywords(new ArrayList<>())
@@ -486,10 +487,14 @@ public class JobTrackService {
             }
 
             // 应用行业/人群冷启动预设（如 FRESH_GRAD / PRODUCT_OPS / FINANCE_HR 等）
-            if (req.getIndustryPreset() != null && !req.getIndustryPreset().isBlank()) {
-                applyIndustryPreset(seed, req.getIndustryPreset().trim());
+            String normalizedPreset = req.getIndustryPreset() != null ? req.getIndustryPreset().trim() : "";
+            if (!normalizedPreset.isEmpty()) {
+                applyIndustryPreset(seed, normalizedPreset);
             }
-            if (inheritFloor) seed.setHardFloorSalaryK(baseline.getHardFloorSalaryK());
+            // 应届/实习预设自带合理的低底薪与校招+实习性质，绝不被社招主轨的高额底薪红线覆盖
+            if (inheritFloor && !"FRESH_GRAD".equalsIgnoreCase(normalizedPreset)) {
+                seed.setHardFloorSalaryK(baseline.getHardFloorSalaryK());
+            }
         }
 
         // 2. 若绑定了母版简历且勾选套用母版识别结果
@@ -1297,15 +1302,21 @@ public class JobTrackService {
         }
         copy.setCustomCityCode(base.getCustomCityCode());
 
-        // 2. 薪资档位（无方向期望时继承平台设置）
+        // 2. 薪资档位（含「实习」方向跳过月薪档位过滤，防止 Boss 平台端滤掉日薪实习岗；无方向期望时继承平台设置）
+        List<String> natures = JobNatureClassifier.effectiveJobNatures(profile);
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
         boolean hasTrackSalary = hasSalaryPreference(profile);
-        copy.setSalary(hasTrackSalary ? resolveBossSalaryCodes(profile) : base.getSalary());
+        copy.setSalary(skipMonthlySalary
+                ? Collections.emptyList()
+                : (hasTrackSalary ? resolveBossSalaryCodes(profile) : base.getSalary()));
 
         // 3. 行业 / 经验 / 学历 / 规模 / 融资 / 职位类型（统一转为 Boss 编码）
         List<String> indCodes = resolveBossOptionCodes("industry", profile != null ? profile.getPreferredIndustries() : null);
         copy.setIndustry(!indCodes.isEmpty() ? indCodes : base.getIndustry());
 
-        List<String> expCodes = resolveBossOptionCodes("experience", profile != null ? profile.getPreferredExperiences() : null);
+        List<String> mergedExpNames = JobNatureClassifier.mergeBossExperienceNames(
+                profile != null ? profile.getPreferredExperiences() : null, natures);
+        List<String> expCodes = resolveBossOptionCodes("experience", mergedExpNames);
         copy.setExperience(!expCodes.isEmpty() ? expCodes : base.getExperience());
 
         List<String> degCodes = resolveBossOptionCodes("degree", profile != null ? profile.getPreferredDegrees() : null);
@@ -1317,16 +1328,23 @@ public class JobTrackService {
         List<String> stageCodes = resolveBossOptionCodes("stage", profile != null ? profile.getPreferredStages() : null);
         copy.setStage(!stageCodes.isEmpty() ? stageCodes : base.getStage());
 
-        String jobTypeCode = resolveBossJobTypeCode(profile != null ? profile.getJobType() : null);
+        // 仅当轨道显式限定了求职性质时才覆盖 Boss jobType（含实习/混选自动放宽为不限 "0"）；
+        // 轨道本身为「不限（[]）」时完整继承 /boss 平台的独立 jobType 覆写，与行业/学历/规模及广西/央国企契约一致。
+        String bossJobTypeLabel = !natures.isEmpty()
+                ? JobNatureClassifier.toLegacyBossJobTypeLabel(natures)
+                : null;
+        String jobTypeCode = resolveBossJobTypeCode(bossJobTypeLabel);
         copy.setJobType(jobTypeCode != null && !jobTypeCode.isBlank() ? jobTypeCode : base.getJobType());
 
         copy.setEnableAI(base.getEnableAI());
         copy.setFilterDeadHR(profile != null ? Boolean.valueOf(profile.isFilterDeadHr()) : base.getFilterDeadHR());
         copy.setSendImgResume(base.getSendImgResume());
-        copy.setExpectedSalary(hasTrackSalary
-                ? List.of(Objects.requireNonNullElse(profile.getExpectedSalaryMinK(), 0),
-                          Objects.requireNonNullElse(profile.getExpectedSalaryMaxK(), 0))
-                : base.getExpectedSalary());
+        copy.setExpectedSalary(skipMonthlySalary
+                ? Collections.emptyList()
+                : (hasTrackSalary
+                        ? List.of(Objects.requireNonNullElse(profile.getExpectedSalaryMinK(), 0),
+                                  Objects.requireNonNullElse(profile.getExpectedSalaryMaxK(), 0))
+                        : base.getExpectedSalary()));
         copy.setWaitTime(base.getWaitTime());
         copy.setDeadStatus(base.getDeadStatus());
         copy.setAllowRepeatChat(base.getAllowRepeatChat());
@@ -1370,10 +1388,17 @@ public class JobTrackService {
             copy.setCityCode(base.getCityCode());
         }
 
-        // 猎聘仅发送双边区间，单边期望交给本地规则处理。
-        copy.setSalary(hasSalaryPreference(profile)
-                ? PlatformSalaryFilters.liepinCode(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
-                : base.getSalary());
+        // 猎聘仅发送双边区间，含「实习」方向跳过平台月薪过滤，单边期望交给本地规则处理。
+        List<String> natures = JobNatureClassifier.effectiveJobNatures(profile);
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
+        copy.setSalary(skipMonthlySalary
+                ? ""
+                : (hasSalaryPreference(profile)
+                        ? PlatformSalaryFilters.liepinCode(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
+                        : base.getSalary()));
+        copy.setWorkYearCode(profile != null
+                ? JobNatureClassifier.toLiepinWorkYearCode(natures)
+                : base.getWorkYearCode());
 
         copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
@@ -1412,10 +1437,17 @@ public class JobTrackService {
             copy.setCityCode(base.getCityCode());
         }
 
-        // 智联仅发送双边区间，单边期望交给本地规则处理。
-        copy.setSalary(hasSalaryPreference(profile)
-                ? PlatformSalaryFilters.zhilianRange(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
-                : base.getSalary());
+        // 智联仅发送双边区间，含「实习」方向跳过平台月薪过滤，单边期望交给本地规则处理。
+        List<String> natures = JobNatureClassifier.effectiveJobNatures(profile);
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
+        copy.setSalary(skipMonthlySalary
+                ? ""
+                : (hasSalaryPreference(profile)
+                        ? PlatformSalaryFilters.zhilianRange(profile.getExpectedSalaryMinK(), profile.getExpectedSalaryMaxK())
+                        : base.getSalary()));
+        copy.setJobStatus(profile != null
+                ? JobNatureClassifier.toZhilianJobStatusCodes(natures)
+                : base.getJobStatus());
 
         copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
@@ -1454,8 +1486,18 @@ public class JobTrackService {
             copy.setJobArea(base.getJobArea());
         }
 
-        // 薪资档位编码列表（按期望区间重叠筛选）
-        copy.setSalary(hasSalaryPreference(profile) ? resolveJob51SalaryCodes(profile) : base.getSalary());
+        // 薪资档位编码列表（按期望区间重叠筛选；含「实习」方向跳过月薪硬过滤防止滤掉日薪实习岗）
+        List<String> natures = JobNatureClassifier.effectiveJobNatures(profile);
+        boolean skipMonthlySalary = JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(profile);
+        copy.setSalary(skipMonthlySalary
+                ? Collections.emptyList()
+                : (hasSalaryPreference(profile) ? resolveJob51SalaryCodes(profile) : base.getSalary()));
+        copy.setJobType(profile != null
+                ? JobNatureClassifier.toJob51JobTypeCodes(natures)
+                : base.getJobType());
+        copy.setWorkYear(profile != null
+                ? JobNatureClassifier.toJob51WorkYearCodes(natures)
+                : base.getWorkYear());
 
         copy.setAutoDeliver(unresolvedCity ? Boolean.FALSE : base.getAutoDeliver());
         copy.setMonitorEnabled(base.getMonitorEnabled());
@@ -2196,6 +2238,11 @@ public class JobTrackService {
             seed.setExpectedSalaryMinK(6);
             seed.setExpectedSalaryMaxK(12);
             seed.setHardFloorSalaryK(5);
+            seed.setPreferredJobNatures(new ArrayList<>(List.of(
+                    JobNatureClassifier.NATURE_CAMPUS,
+                    JobNatureClassifier.NATURE_INTERN
+            )));
+            seed.setJobType("不限");
         }
     }
 
@@ -2234,6 +2281,7 @@ public class JobTrackService {
                 .preferredStages(src.getPreferredStages() != null ? new ArrayList<>(src.getPreferredStages()) : new ArrayList<>())
                 .preferredDegrees(src.getPreferredDegrees() != null ? new ArrayList<>(src.getPreferredDegrees()) : new ArrayList<>())
                 .preferredExperiences(src.getPreferredExperiences() != null ? new ArrayList<>(src.getPreferredExperiences()) : new ArrayList<>())
+                .preferredJobNatures(JobNatureClassifier.effectiveJobNatures(src))
                 .jobType(src.getJobType())
                 .filterDeadHr(src.isFilterDeadHr())
                 .userDegree(src.getUserDegree())

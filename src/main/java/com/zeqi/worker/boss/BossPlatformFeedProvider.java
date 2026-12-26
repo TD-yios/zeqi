@@ -38,7 +38,8 @@ import java.util.regex.Pattern;
 public class BossPlatformFeedProvider implements PlatformExpectationProvider, PlatformFavoriteSyncer {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    private static final Pattern SALARY_K_PATTERN = Pattern.compile("(\\d{1,3})\\s*[-~—至]\\s*(\\d{1,3})\\s*[kK千]?");
+    private static final Pattern SALARY_K_EXPLICIT_PATTERN = Pattern.compile("(\\d{1,3})\\s*[kK千]?\\s*[-~—至]\\s*(\\d{1,3})\\s*[kK千]");
+    private static final Pattern SALARY_K_PATTERN = Pattern.compile("(\\d{1,3})\\s*[-~—至]\\s*(\\d{1,3})(?![0-9.单人件次天日周月年时小%])");
     private static final Pattern DETAIL_ID_PATTERN = Pattern.compile("/job_detail/([A-Za-z0-9_-]+)\\.html");
     private static final int FAVORITE_MAX_PAGES = 3;
 
@@ -801,8 +802,22 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
 
     public static int[] parseSalaryKRange(String raw) {
         if (raw == null || raw.isBlank()) return null;
-        Matcher m = SALARY_K_PATTERN.matcher(raw);
-        if (!m.find()) return null;
+        String trimmed = raw.trim();
+        // 防呆：仅当真正命中带数字计薪单位的小时薪或日薪时拦截/折算，不因职位名/城市含「天/日」（如日语翻译·天津）吞掉正常月薪
+        if (com.zeqi.application.service.BossService.isHourlySalary(trimmed)) {
+            return null;
+        }
+        var daily = com.zeqi.application.service.BossService.parseDailyWage(trimmed);
+        if (daily != null) {
+            int eqLo = Math.max(1, (int) Math.round(daily.equivalentMonthlyMinK()));
+            int eqHi = Math.max(eqLo, (int) Math.round(daily.equivalentMonthlyMaxK()));
+            return eqHi <= 300 ? new int[]{eqLo, eqHi} : null;
+        }
+        Matcher m = SALARY_K_EXPLICIT_PATTERN.matcher(trimmed);
+        if (!m.find()) {
+            m = SALARY_K_PATTERN.matcher(trimmed);
+            if (!m.find()) return null;
+        }
         try {
             int low = Integer.parseInt(m.group(1));
             int high = Integer.parseInt(m.group(2));

@@ -47,7 +47,8 @@ import java.util.regex.Pattern;
  * 智联招聘采集与投递执行器（Phase 5-B1 加固版）。
  * <p>
  * 现网 DOM 实测基线：2026-12-20（登录前/登录后跨直招与代招岗位交叉核验：
- * https://www.zhaopin.com/jobs/ 左右分栏与 https://www.zhaopin.com/jobdetail/*.htm 独立详情页，含图片失效横幅与 .invalid 复合态）。
+ * https://www.zhaopin.com/jobs/ 左右分栏与 https://www.zhaopin.com/jobdetail/*.htm 独立详情页，含图片失效横幅与 .invalid 复合态）；
+ * 2026-12-26 补充实测 /jobs/ 工作性质多选筛选参数 et（2=全职, 1=兼职/临时, 4=实习, 5=校园，逗号分隔如 et=4,5）。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击投递按钮）：
  * - 拦截搜索 JSON API + DOM 卡片双路提取，标签以 JSON 数组存储供 10 维评分直接消费；
@@ -580,7 +581,7 @@ public class ZhiLian {
                     activeSourceExpectLabel = expectLabel;
                     try {
                         String cityCode = resolveExpectCityCode(expect);
-                        String searchUrl = buildSearchUrl(cityCode, config.getSalary(), queryTerm);
+                        String searchUrl = buildSearchUrl(cityCode, config.getSalary(), queryTerm, config.getJobStatus());
                         collectByKeyword(queryTerm, searchUrl, effectiveMode, effectiveAutoDeliver);
                     } finally {
                         activeSourceExpectId = null;
@@ -3610,13 +3611,18 @@ public class ZhiLian {
     private String buildSearchUrl(String keyword) {
         String cityCode = (config != null && !isBlank(config.getCityCode())) ? config.getCityCode().trim() : "0";
         String salary = (config != null && !isBlank(config.getSalary())) ? config.getSalary().trim() : "0";
-        return buildSearchUrl(cityCode, salary, keyword);
+        String jobStatus = (config != null && !isBlank(config.getJobStatus())) ? config.getJobStatus().trim() : null;
+        return buildSearchUrl(cityCode, salary, keyword, jobStatus);
     }
 
     /**
      * 构造智联 2026 新版左右分栏搜索直达链接（跳过旧版 /sou/ 重定向与脆弱输入框回车）。
      */
     public static String buildSearchUrl(String cityCode, String salary, String keyword) {
+        return buildSearchUrl(cityCode, salary, keyword, null);
+    }
+
+    public static String buildSearchUrl(String cityCode, String salary, String keyword, String jobStatus) {
         List<String> params = new ArrayList<>();
         if (!isBlank(cityCode) && !"0".equals(cityCode.trim())) {
             params.add("jl=" + URLEncoder.encode(cityCode.trim(), StandardCharsets.UTF_8));
@@ -3624,10 +3630,25 @@ public class ZhiLian {
         if (!isBlank(salary) && !"0".equals(salary.trim())) {
             params.add("sl=" + URLEncoder.encode(salary.trim(), StandardCharsets.UTF_8));
         }
+        String sanitizedStatus = sanitizeZhilianJobStatusParam(jobStatus);
+        if (sanitizedStatus != null) {
+            params.add("et=" + sanitizedStatus);
+        }
         if (!isBlank(keyword)) {
             params.add("kw=" + URLEncoder.encode(keyword.trim(), StandardCharsets.UTF_8));
         }
         return params.isEmpty() ? JOBS_SPLIT_URL : JOBS_SPLIT_URL + "?" + String.join("&", params);
+    }
+
+    private static String sanitizeZhilianJobStatusParam(String raw) {
+        if (isBlank(raw)) return null;
+        List<String> codes = new ArrayList<>();
+        for (String part : raw.split("[,;\\s]+")) {
+            String t = part.trim();
+            if (t.isEmpty() || "0".equals(t) || "-1".equals(t)) continue;
+            codes.add(URLEncoder.encode(t, StandardCharsets.UTF_8));
+        }
+        return codes.isEmpty() ? null : String.join(",", codes);
     }
 
     private String buildBaseUrl(int pageNum) {

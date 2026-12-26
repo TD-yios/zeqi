@@ -1872,7 +1872,8 @@ public class Boss {
                             jobName = jobInfo.optString("jobName", "");
                             jobSalary = jobInfo.optString("salaryDesc", "");
                             String city = jobInfo.optString("locationName", "");
-                            String exp = jobInfo.optString("experienceName", "");
+                            String resolvedExp = resolveBossDetailExperience(jobInfo);
+                            String exp = resolvedExp != null ? resolvedExp : "";
                             String deg = jobInfo.optString("degreeName", "");
                             if (!city.isEmpty()) tags.add(city);
                             if (!exp.isEmpty()) tags.add(exp);
@@ -2309,7 +2310,7 @@ public class Boss {
                     lat = null;
                 }
                 String listCity = item.optString("cityName", null);
-                String listExp = item.optString("jobExperience", null);
+                String listExp = resolveBossListExperience(item);
                 String listDeg = item.optString("jobDegree", null);
                 LinkedHashSet<String> listLabels = new LinkedHashSet<>();
                 collectJsonStringArray(item.optJSONArray("skills"), listLabels);
@@ -2467,7 +2468,7 @@ public class Boss {
             entity.setJobName(jobInfo.optString("jobName", null));
             entity.setSalary(jobInfo.optString("salaryDesc", null));
             entity.setLocation(jobInfo.optString("locationName", null));
-            entity.setExperience(jobInfo.optString("experienceName", null));
+            entity.setExperience(resolveBossDetailExperience(jobInfo));
             entity.setDegree(jobInfo.optString("degreeName", null));
             entity.setJobDescription(jobInfo.optString("postDescription", null));
             entity.setRecruitmentStatus(jobInfo.optString("jobStatusDesc", null));
@@ -2631,13 +2632,57 @@ public class Boss {
         collectJsonStringArrayStatic(brand != null ? brand.optJSONArray("welfareList") : null, raw);
         collectJsonStringArrayStatic(jobInfo != null ? jobInfo.optJSONArray("jobLabels") : null, raw);
         String loc = jobInfo != null ? jobInfo.optString("locationName", null) : null;
-        String exp = jobInfo != null ? jobInfo.optString("experienceName", null) : null;
+        String exp = resolveBossDetailExperience(jobInfo);
         String deg = jobInfo != null ? jobInfo.optString("degreeName", null) : null;
         List<String> cleaned = cleanBossJobLabels(raw, loc, exp, deg);
         if (cleaned.isEmpty()) {
             return null;
         }
         return new org.json.JSONArray(cleaned).toString();
+    }
+
+    /**
+     * 2026-12-26 现网实测：Boss 列表接口（search/joblist.json）中的实习岗（jobType=4）
+     * jobExperience 常为空串，真实出勤与实习周期落在 daysPerWeekDesc（如 5天/周）与 leastMonthDesc（如 3个月），
+     * 与详情接口 experienceName="5天/周 3个月" 对齐；若两者仍空且 jobType=4 则兜底「实习」。
+     */
+    public static String resolveBossListExperience(JSONObject item) {
+        if (item == null) return null;
+        String raw = item.optString("jobExperience", null);
+        if (raw != null && !raw.isBlank()) {
+            return raw.trim();
+        }
+        String schedule = joinInternSchedule(
+                item.optString("daysPerWeekDesc", null),
+                item.optString("leastMonthDesc", null));
+        if (schedule != null) {
+            return schedule;
+        }
+        return item.optInt("jobType", 0) == 4 ? "实习" : raw;
+    }
+
+    public static String resolveBossDetailExperience(JSONObject jobInfo) {
+        if (jobInfo == null) return null;
+        String raw = jobInfo.optString("experienceName", null);
+        if (raw != null && !raw.isBlank()) {
+            return raw.trim();
+        }
+        String schedule = joinInternSchedule(
+                jobInfo.optString("daysPerWeekDesc", null),
+                jobInfo.optString("leastMonthDesc", null));
+        if (schedule != null) {
+            return schedule;
+        }
+        return jobInfo.optInt("jobType", 0) == 4 ? "实习" : raw;
+    }
+
+    private static String joinInternSchedule(String daysPerWeek, String leastMonth) {
+        String d = daysPerWeek != null ? daysPerWeek.trim() : "";
+        String m = leastMonth != null ? leastMonth.trim() : "";
+        if (!d.isEmpty() && !m.isEmpty()) return d + " " + m;
+        if (!d.isEmpty()) return d;
+        if (!m.isEmpty()) return m;
+        return null;
     }
 
     /**
@@ -2660,6 +2705,7 @@ public class Boss {
             String t = item.trim();
             if (!normLoc.isEmpty() && (t.equals(normLoc) || t.startsWith(normLoc + " ") || t.startsWith(normLoc + "·"))) continue;
             if (!normExp.isEmpty() && (t.equals(normExp)
+                    || (normExp.contains(t) && t.matches("^(?:\\d+天/周|\\d+个月)$"))
                     || t.matches("^(?:经验不限|不限经验|无需经验|在校/应届|应届生|1年以内|1年以下|\\d+-\\d+年|\\d+年以上|\\d+年及以上)$"))) continue;
             if (!normDeg.isEmpty() && (t.equals(normDeg)
                     || t.matches("^(?:学历不限|不限学历|初中及以下|中专/中技|高中|大专|专科|本科|统招本科|硕士|博士)$"))) continue;
@@ -6626,21 +6672,21 @@ public class Boss {
     }
 
     /**
-     * 判断是否是按天计薪，如发现 "元/天" 则认为是日薪
+     * 判断是否是按天计薪，如发现 "元/天" 或 "元/日" 则认为是日薪
      */
     private String detectJobType(String salary) {
-        if (salary.contains("元/天")) {
+        if (salary != null && (salary.contains("元/天") || salary.contains("元/日") || salary.contains("/天"))) {
             return "day";
         }
         return "mouth";
     }
 
     /**
-     * 如果是日薪，则去除 "元/天"
+     * 如果是日薪，则去除 "元/天" / "元/日" / "/天"
      */
     private String removeDayUnitIfNeeded(String salary) {
-        if (salary.contains("元/天")) {
-            return salary.replaceAll("元/天", "");
+        if (salary != null && (salary.contains("元/天") || salary.contains("元/日") || salary.contains("/天"))) {
+            return salary.replaceAll("(?:元)?/[天日]", "");
         }
         return salary;
     }
@@ -6654,7 +6700,8 @@ public class Boss {
     }
 
     private boolean isSalaryInExpectedFormat(String salaryText) {
-        return salaryText.contains("K") || salaryText.contains("k") || salaryText.contains("元/天");
+        return salaryText != null && (salaryText.contains("K") || salaryText.contains("k")
+                || salaryText.contains("元/天") || salaryText.contains("元/日") || salaryText.contains("/天"));
     }
 
     private String cleanSalaryText(String salaryText) {
@@ -6666,27 +6713,35 @@ public class Boss {
         return salaryText;
     }
 
-    private boolean isSalaryOutOfRange(Integer[] jobSalary, Integer miniSalary, Integer maxSalary,
-                                       String jobType) {
-        if (jobSalary == null) {
+    public static boolean isSalaryOutOfRange(Integer[] jobSalary, Integer miniSalary, Integer maxSalary,
+                                             String jobType) {
+        if (jobSalary == null || jobSalary.length < 2 || jobSalary[0] == null || jobSalary[1] == null) {
             return true;
         }
-        if (miniSalary == null) {
+        boolean hasMin = miniSalary != null && miniSalary > 0;
+        boolean hasMax = maxSalary != null && maxSalary > 0;
+        if (!hasMin && !hasMax) {
             return false;
         }
+        Integer effectiveMin = hasMin ? miniSalary : null;
+        Integer effectiveMax = hasMax ? maxSalary : null;
         if (Objects.equals("day", jobType)) {
-            // 期望薪资转为平均每日的工资
-            maxSalary = BigDecimal.valueOf(maxSalary).multiply(BigDecimal.valueOf(1000))
-                    .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
-            miniSalary = BigDecimal.valueOf(miniSalary).multiply(BigDecimal.valueOf(1000))
-                    .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
+            // 期望薪资按 21.75 工作日转为平均每日工资，单边为空或 0 时安全跳过，防止空指针与误杀
+            if (effectiveMax != null) {
+                effectiveMax = BigDecimal.valueOf(effectiveMax).multiply(BigDecimal.valueOf(1000))
+                        .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
+            }
+            if (effectiveMin != null) {
+                effectiveMin = BigDecimal.valueOf(effectiveMin).multiply(BigDecimal.valueOf(1000))
+                        .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
+            }
         }
-        // 如果职位薪资下限低于期望的最低薪资，返回不符合
-        if (jobSalary[1] < miniSalary) {
+        // 如果职位薪资上限低于期望的最低薪资，返回不符合
+        if (effectiveMin != null && jobSalary[1] < effectiveMin) {
             return true;
         }
-        // 如果职位薪资上限高于期望的最高薪资，返回不符合
-        return maxSalary != null && jobSalary[0] > maxSalary;
+        // 如果职位薪资下限高于期望的最高薪资，返回不符合
+        return effectiveMax != null && jobSalary[0] > effectiveMax;
     }
 
     public boolean containsDeadStatus(String activeTimeText, List<String> deadStatus) {

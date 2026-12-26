@@ -107,11 +107,17 @@ public class SoeCollectionService {
     ) {
         SoeConfigDto config = soeService.getConfig();
         SoeTrackMatcher.Scope scope = SoeTrackMatcher.resolveScope(jobTrackService, preferenceProfileService, explicitTrackId);
+        if (scope.hasOnlyIncompatibleNatureTracks()) {
+            String msg = "当前启用的求职方向仅含「兼职」，央国企暂不提供兼职招录，本轮已跳过";
+            emitProgress(progressSink, "DONE", msg, 0, 0);
+            return RunResult.builder().summaryMessage(msg).build();
+        }
+        SoeConfigDto effectiveConfig = scope.effectiveConfig(config);
         // 公告按来源拉取，多个方向同时匹配时不存在唯一的“当前方向”。
         if (progressSink instanceof MonitorProgress progress) {
             progress.select(scope.tracks().size() == 1 ? scope.tracks().getFirst() : null, 1, 1);
         }
-        List<String> effectiveCities = scope.cities(config, explicitTrackId);
+        List<String> effectiveCities = scope.cities(effectiveConfig, explicitTrackId);
         List<SourceItemView> targets = resolveTargetSources(explicitSourceId, effectiveCities);
 
         int attempted = 0;
@@ -150,7 +156,7 @@ public class SoeCollectionService {
             }
 
             try {
-                List<CollectedSoeItem> items = collector.collect(source, config, effectiveCities, scope.keywords(), stopRequested);
+                List<CollectedSoeItem> items = collector.collect(source, effectiveConfig, effectiveCities, scope.keywords(), stopRequested);
                 UpsertOutcome up = upsertBatch(items, scope.tracks(), scope.profiles(), explicitTrackId);
                 totalScanned += items.size();
                 totalNew += up.newIds().size();

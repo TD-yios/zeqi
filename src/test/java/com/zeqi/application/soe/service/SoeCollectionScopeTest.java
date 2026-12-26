@@ -175,6 +175,56 @@ class SoeCollectionScopeTest {
         assertFalse(message.getValue().getStealthPlainText().contains("网申"));
     }
 
+    @Test
+    void partTimeOnlyTrackSkipsSoeCollectionAndMixedTracksNarrowWithoutFallback() throws Exception {
+        var trackService = mock(JobTrackService.class);
+        var partTimeTrack = track(11L, "[\"soe\"]", "兼职客服");
+        var internTrack = track(12L, "[\"soe\"]", "实习研发");
+        var partTimeProf = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("南宁").preferredJobNatures(List.of("PART_TIME")).build();
+        var internProf = ScoringModels.PreferenceProfileDto.builder()
+                .homeCity("南宁").preferredJobNatures(List.of("INTERN")).build();
+
+        // 1. 仅绑定纯兼职轨道：executeRun 必须直接跳过采集，不回退拉取社招/校招/实习
+        when(trackService.listTrackEntities()).thenReturn(List.of(partTimeTrack));
+        when(trackService.getProfileForTrack(11L)).thenReturn(partTimeProf);
+        var soeService = mock(SoeService.class);
+        when(soeService.getConfig()).thenReturn(SoeService.defaultConfigDto());
+        var catalog = mock(SoeSourceCatalogService.class);
+        var mapper = mock(SoeJobMapper.class);
+        var collector = mock(SoeCollector.class);
+        var collection = new SoeCollectionService(soeService, catalog, mapper, new SoeTrackMatcher(), List.of(collector));
+        ReflectionTestUtils.setField(collection, "jobTrackService", trackService);
+
+        var skippedResult = collection.executeRun(null, null, () -> false, null);
+        assertEquals(0, skippedResult.getSourcesAttempted());
+        assertTrue(skippedResult.getSummaryMessage().contains("兼职"));
+        verifyNoInteractions(collector);
+        verify(mapper, never()).insert(any(SoeJobEntity.class));
+
+        // 2. 同时绑定纯兼职 + 纯实习轨道：effectiveConfig 必须收窄为 INTERN+GENERAL，不能因兼职空映射回退全量，且入库仅归轨到实习轨
+        when(trackService.listTrackEntities()).thenReturn(List.of(partTimeTrack, internTrack));
+        when(trackService.getProfileForTrack(12L)).thenReturn(internProf);
+        var source = SourceItemView.builder().id("test").name("示例").engine("test").build();
+        when(catalog.listRunnableEnabledSources(List.of("南宁"))).thenReturn(List.of(source));
+        when(collector.supports("test")).thenReturn(true);
+        var cfgCaptor = ArgumentCaptor.forClass(com.zeqi.application.soe.dto.SoeModels.SoeConfigDto.class);
+        when(collector.collect(eq(source), cfgCaptor.capture(), eq(List.of("南宁")), anyList(), any()))
+                .thenReturn(List.of(
+                        CollectedSoeItem.builder().jobKey("soe-intern").location("南宁").jobName("实习研发").recruitmentType("INTERN").build(),
+                        CollectedSoeItem.builder().jobKey("soe-social").location("南宁").jobName("兼职客服").recruitmentType("SOCIAL").build()
+                ));
+
+        collection.executeRun(null, null, () -> false, null);
+        assertEquals(List.of("INTERN", "GENERAL"), cfgCaptor.getValue().getRecruitmentTypes());
+        var persisted = ArgumentCaptor.forClass(SoeJobEntity.class);
+        verify(mapper, atLeastOnce()).insert(persisted.capture());
+        for (SoeJobEntity row : persisted.getAllValues()) {
+            assertFalse(row.getTrackIdsJson() != null && row.getTrackIdsJson().contains("11"),
+                    "纯兼职轨道不得接收任何央国企招录岗位: " + row.getJobKey());
+        }
+    }
+
     private static JobEvaluationEntity grade(String stage, String grade, int veto) {
         var result = new JobEvaluationEntity();
         result.setTrackId(1L);

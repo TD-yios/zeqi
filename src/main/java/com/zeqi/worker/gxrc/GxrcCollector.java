@@ -1311,9 +1311,12 @@ public class GxrcCollector {
                 for (var slice : plan.location().toQuerySlices()) {
                     checkpoint();
                     if (queryProgress >= queryCap || trackProgress >= trackLimit) break;
+                    int effectiveWorkProperty = plan.effectiveWorkProperty(cfg.getWorkProperty());
+                    boolean skipMonthlySalary = plan.skipMonthlySalary();
                     String querySig = buildQuerySignature(spec, slice);
                     boolean initial = baseline("search|" + track + "|" + querySig);
-                    String deepCursorKey = account + "|" + track + "|" + querySig;
+                    String deepCursorKey = account + "|" + track + "|" + querySig + "|" + effectiveWorkProperty
+                            + "|" + (skipMonthlySalary ? "nosal" : "sal");
                     int startPage = fullMode ? resolveDeepStartPage(deepCursorKey) : 1;
                     int endPage = startPage + maxPagesForQuery - 1;
                     boolean queryTruncated = false;
@@ -1327,8 +1330,10 @@ public class GxrcCollector {
                                 .positionCaree(spec.positionCaree() != null ? spec.positionCaree() : List.of())
                                 .page(n).pageSize(LOGGED_IN_PAGE_SIZE)
                                 .workPlace(slice.workPlaceCodes()).businessDistinct(slice.businessDistinctCodes())
-                                .payment(cfg.getSalaryCodes()).degreeCode(cfg.getDegreeCode()).orderType(cfg.getOrderType())
-                                .workProperty(cfg.getWorkProperty()).workAge(cfg.getWorkAge()).firstPublishDate(cfg.getFirstDay())
+                                .payment(skipMonthlySalary ? List.of() : cfg.getSalaryCodes())
+                                .degreeCode(cfg.getDegreeCode()).orderType(cfg.getOrderType())
+                                .workProperty(effectiveWorkProperty)
+                                .workAge(cfg.getWorkAge()).firstPublishDate(cfg.getFirstDay())
                                 .enterpriseProperty(cfg.getEnterpriseProperties()).enterpriseEmployeeNumber(cfg.getEmployeeNumbers())
                                 .welfare(cfg.getWelfares()).online(cfg.getOnlyOnlineHr() != 0).emergency(cfg.getEmergencyOnly() != 0).build();
                         var response = GxrcReadPage.postJsonSameOrigin(page, SEARCH_API_URL, GxrcReadPage.HOST_SEARCH, buildSearchPayload(query));
@@ -1432,17 +1437,29 @@ public class GxrcCollector {
                 Map<Long, GxrcDictionaries.LocationResolution> locations = new HashMap<>();
                 var configured = GxrcDictionaries.resolvePickerLocations(cfg.getTargetCities(), cfg.getTargetDistricts());
                 Map<Long, Boolean> initialByTrack = new HashMap<>();
+                boolean skipRecommendSalary = false;
                 for (var binding : owners) {
-                    var area = resolveTrackLocation(jobTrackService.getProfileForTrack(binding.getTrackId()), configured);
+                    var trackProfile = jobTrackService.getProfileForTrack(binding.getTrackId());
+                    if (com.zeqi.application.scoring.service.JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(trackProfile)) {
+                        skipRecommendSalary = true;
+                    }
+                    var area = resolveTrackLocation(trackProfile, configured);
                     locations.put(binding.getTrackId(), area);
                     initialByTrack.put(binding.getTrackId(), baseline("recommend|" + area.toQuerySlices() + "|" + binding.getTrackId() + "|"
                             + binding.getExpectId()));
                 }
+                if (owners.isEmpty() && preferenceProfileService != null) {
+                    try {
+                        skipRecommendSalary = com.zeqi.application.scoring.service.JobNatureClassifier
+                                .shouldSkipPlatformMonthlySalaryFilter(preferenceProfileService.getOrCreateActiveProfile());
+                    } catch (RuntimeException ignored) {}
+                }
+                List<String> recommendSalaryCodes = skipRecommendSalary ? List.of() : cfg.getSalaryCodes();
                 boolean accountInitial = owners.isEmpty() && baseline("account|" + configured.toQuerySlices());
                 for (int n = 1; n <= RECOMMEND_MAX_PAGES && recScanned < groupEnd; n++) {
                     checkpoint();
                     var response = GxrcReadPage.postJsonSameOrigin(recommendPage, RECOMMEND_BY_CAREE_API_URL,
-                            GxrcReadPage.HOST_MY, buildRecommendPayload(group.getKey(), n, RECOMMEND_PAGE_SIZE, cfg.getSalaryCodes()));
+                            GxrcReadPage.HOST_MY, buildRecommendPayload(group.getKey(), n, RECOMMEND_PAGE_SIZE, recommendSalaryCodes));
                     checkResponse(response);
                     var parsed = parseRecommendResponse(response.body());
                     if (parsed.loginRequired()) expired();
@@ -1602,8 +1619,25 @@ public class GxrcCollector {
             List<SearchQuerySpec> queries,
             GxrcDictionaries.LocationResolution location,
             int scanBudget,
-            int detailBudget
-    ) {}
+            int detailBudget,
+            Integer workPropertyOverride,
+            boolean skipMonthlySalary
+    ) {
+        public TrackExecutionPlan(
+                JobTrackEntity track,
+                List<String> keywords,
+                List<SearchQuerySpec> queries,
+                GxrcDictionaries.LocationResolution location,
+                int scanBudget,
+                int detailBudget
+        ) {
+            this(track, keywords, queries, location, scanBudget, detailBudget, null, false);
+        }
+
+        public int effectiveWorkProperty(int fallback) {
+            return workPropertyOverride != null ? workPropertyOverride : fallback;
+        }
+    }
 
     /**
      * 按 M2.6 规则构建多方向公平配额执行计划（零份额方向自动留待下轮且不推进 last_run_at）。
@@ -1707,7 +1741,8 @@ public class GxrcCollector {
         }
 
         // 过滤无广西有效目标城市的方向（区外城市绝不静默回退全广西）
-        record EligibleTrack(JobTrackEntity track, List<String> keywords, List<SearchQuerySpec> queries, GxrcDictionaries.LocationResolution loc) {}
+        record EligibleTrack(JobTrackEntity track, List<String> keywords, List<SearchQuerySpec> queries,
+                             GxrcDictionaries.LocationResolution loc, int workProperty, boolean skipMonthlySalary) {}
         List<EligibleTrack> eligible = new ArrayList<>();
         int trackIdx = 0;
         for (JobTrackEntity track : rawTracks) {
@@ -1727,7 +1762,11 @@ public class GxrcCollector {
             if (kws.isEmpty()) {
                 kws = cfg.getKeywords() != null && !cfg.getKeywords().isEmpty() ? cfg.getKeywords() : List.of("");
             }
-            eligible.add(new EligibleTrack(track, kws, queries, loc));
+            int workProp = com.zeqi.application.scoring.service.JobNatureClassifier.resolveGxrcWorkProperty(
+                    trackProfile, cfg.getWorkProperty());
+            boolean skipSalary = com.zeqi.application.scoring.service.JobNatureClassifier.shouldSkipPlatformMonthlySalaryFilter(
+                    trackProfile);
+            eligible.add(new EligibleTrack(track, kws, queries, loc, workProp, skipSalary));
             trackIdx++;
         }
         if (eligible.isEmpty()) return List.of();
@@ -1756,7 +1795,9 @@ public class GxrcCollector {
                     e.queries(),
                     e.loc(),
                     scanBudgets.getOrDefault(tid, 0),
-                    detailBudgets.getOrDefault(tid, 0)
+                    detailBudgets.getOrDefault(tid, 0),
+                    e.workProperty(),
+                    e.skipMonthlySalary()
             ));
         }
         return plans;

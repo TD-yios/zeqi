@@ -468,7 +468,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const [resolvedDistanceOrigin, setResolvedDistanceOrigin] = useState<CommuteOriginSummary | null>(null)
   const [hasDistanceResults, setHasDistanceResults] = useState<boolean | null>(null)
   const [showCommuteDialog, setShowCommuteDialog] = useState(false)
-  const [soeRecruitmentType, setSoeRecruitmentType] = useState<"" | "CAMPUS" | "SOCIAL" | "INTERN">("")
+  const [soeRecruitmentType, setSoeRecruitmentType] = useState<"" | "CAMPUS" | "SOCIAL" | "INTERN" | "PART_TIME">("")
   const [soeEntryType, setSoeEntryType] = useState<"" | "JOB" | "NOTICE">("")
   const [soeMajorDraft, setSoeMajorDraft] = useState("")
   const [soeMajorFilter, setSoeMajorFilter] = useState("")
@@ -974,8 +974,10 @@ const AnalysisContent = memo(function AnalysisContent({
     if (view.aiAnalyzedOnly) params.set("aiAnalyzedOnly", "true")
     if (view.trackerFilter) params.set("trackerFilter", view.trackerFilter)
     if (view.selectedTrackId != null) params.set("trackId", String(view.selectedTrackId))
+    if (platform !== "wpin" && view.soeRecruitmentType) {
+      params.set("recruitmentType", view.soeRecruitmentType)
+    }
     if (platform === "soe") {
-      if (view.soeRecruitmentType) params.set("recruitmentType", view.soeRecruitmentType)
       if (view.soeEntryType) params.set("entryType", view.soeEntryType)
       if (view.soeMajorFilter.trim()) params.set("major", view.soeMajorFilter.trim())
       if (view.soeUnexpiredOnly) params.set("unexpiredOnly", "true")
@@ -2360,8 +2362,10 @@ const AnalysisContent = memo(function AnalysisContent({
       if (view.trackerFilter) baseParams.set("trackerFilter", view.trackerFilter)
       baseParams.set("exportAll", "true")
       if (selectedTrackId != null) baseParams.set("trackId", String(selectedTrackId))
+      if (platform !== "wpin" && view.soeRecruitmentType) {
+        baseParams.set("recruitmentType", view.soeRecruitmentType)
+      }
       if (platform === "soe") {
-        if (view.soeRecruitmentType) baseParams.set("recruitmentType", view.soeRecruitmentType)
         if (view.soeEntryType) baseParams.set("entryType", view.soeEntryType)
         if (view.soeMajorFilter.trim()) baseParams.set("major", view.soeMajorFilter.trim())
         if (view.soeUnexpiredOnly) baseParams.set("unexpiredOnly", "true")
@@ -3704,16 +3708,25 @@ const AnalysisContent = memo(function AnalysisContent({
                   })}
                 </div>
 
-                {/* 央国企专属 0-Key 快捷筛并入第 2 行右侧，彻底消灭笨重第 3 行 */}
-                {platform === "soe" && (
+                {/* 全平台（除海外 wpin）0-Key 求职性质快捷筛，央国企额外附带形态与专业筛选 */}
+                {platform !== "wpin" && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <div className="inline-flex items-center gap-0.5 rounded-full border border-slate-200/90 dark:border-white/15 bg-white dark:bg-blacksection p-0.5">
-                      {([
-                        { key: "", label: "全招考" },
-                        { key: "CAMPUS", label: "校招" },
-                        { key: "SOCIAL", label: "社招" },
-                        { key: "INTERN", label: "实习" },
-                      ] as const).map((opt) => (
+                      {(platform === "soe"
+                        ? ([
+                            { key: "", label: "全招考" },
+                            { key: "CAMPUS", label: "校招" },
+                            { key: "SOCIAL", label: "社招" },
+                            { key: "INTERN", label: "实习" },
+                          ] as const)
+                        : ([
+                            { key: "", label: "全部" },
+                            { key: "SOCIAL", label: "全职" },
+                            { key: "CAMPUS", label: "校招" },
+                            { key: "INTERN", label: "实习" },
+                            { key: "PART_TIME", label: "兼职" },
+                          ] as const)
+                      ).map((opt) => (
                         <button
                           key={opt.key || "ALL"}
                           type="button"
@@ -3729,44 +3742,48 @@ const AnalysisContent = memo(function AnalysisContent({
                       ))}
                     </div>
 
-                    <Select
-                      aria-label="央国企岗位形态"
-                      value={soeEntryType}
-                      onChange={(e) => setSoeEntryType(e.target.value as "" | "JOB" | "NOTICE")}
-                      className="h-7 w-[92px] rounded-full border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs"
-                    >
-                      <option value="">岗位+公告</option>
-                      <option value="JOB">仅具体岗位</option>
-                      <option value="NOTICE">仅招聘公告</option>
-                    </Select>
-
-                    <div className="relative">
-                      <Input
-                        value={soeMajorDraft}
-                        onChange={(e) => setSoeMajorDraft(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (isImeSafeEnter(e)) {
-                            setSoeMajorFilter(soeMajorDraft.trim())
-                          }
-                        }}
-                        placeholder="按专业筛选（回车）"
-                        title="输入专业关键词后按回车筛选，自动包含「专业不限」岗位"
-                        className="h-7 w-40 rounded-full pr-6 text-xs bg-white dark:bg-blacksection"
-                      />
-                      {(soeMajorDraft || soeMajorFilter) && (
-                        <button
-                          type="button"
-                          aria-label="清空专业筛选"
-                          onClick={() => {
-                            setSoeMajorDraft("")
-                            setSoeMajorFilter("")
-                          }}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                    {platform === "soe" && (
+                      <>
+                        <Select
+                          aria-label="央国企岗位形态"
+                          value={soeEntryType}
+                          onChange={(e) => setSoeEntryType(e.target.value as "" | "JOB" | "NOTICE")}
+                          className="h-7 w-[92px] rounded-full border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2.5 text-xs"
                         >
-                          <BiX className="text-sm" />
-                        </button>
-                      )}
-                    </div>
+                          <option value="">岗位+公告</option>
+                          <option value="JOB">仅具体岗位</option>
+                          <option value="NOTICE">仅招聘公告</option>
+                        </Select>
+
+                        <div className="relative">
+                          <Input
+                            value={soeMajorDraft}
+                            onChange={(e) => setSoeMajorDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (isImeSafeEnter(e)) {
+                                setSoeMajorFilter(soeMajorDraft.trim())
+                              }
+                            }}
+                            placeholder="按专业筛选（回车）"
+                            title="输入专业关键词后按回车筛选，自动包含「专业不限」岗位"
+                            className="h-7 w-40 rounded-full pr-6 text-xs bg-white dark:bg-blacksection"
+                          />
+                          {(soeMajorDraft || soeMajorFilter) && (
+                            <button
+                              type="button"
+                              aria-label="清空专业筛选"
+                              onClick={() => {
+                                setSoeMajorDraft("")
+                                setSoeMajorFilter("")
+                              }}
+                              className="absolute right-1.5 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground cursor-pointer"
+                            >
+                              <BiX className="text-sm" />
+                            </button>
+                          )}
+                        </div>
+                      </>
+                    )}
                   </div>
                 )}
               </div>
@@ -4699,6 +4716,23 @@ const AnalysisContent = memo(function AnalysisContent({
                                   </Tooltip>
                                 )
                               })()}
+                              {platform !== "soe" && platform !== "wpin" &&
+                                (it.recruitmentType === "INTERN" ||
+                                  it.recruitmentType === "CAMPUS" ||
+                                  it.recruitmentType === "PART_TIME") &&
+                                !compactTags.some((t) => t === formatRecruitmentTypeLabel(it.recruitmentType, platform)) && (
+                                  <span
+                                    className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[10.5px] font-medium whitespace-nowrap ${
+                                      it.recruitmentType === "INTERN"
+                                        ? "bg-teal-500/14 text-teal-800 dark:text-teal-200"
+                                        : it.recruitmentType === "CAMPUS"
+                                          ? "bg-indigo-500/14 text-indigo-700 dark:text-indigo-300"
+                                          : "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                                    }`}
+                                  >
+                                    {formatRecruitmentTypeLabel(it.recruitmentType, platform)}
+                                  </span>
+                                )}
                               {platform === "soe" && (
                                 <>
                                   {it.entryType === "NOTICE" && (

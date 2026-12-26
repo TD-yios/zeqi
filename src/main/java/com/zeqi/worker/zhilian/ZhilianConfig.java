@@ -30,6 +30,9 @@ public class ZhilianConfig {
     /** 薪资范围（"0" 表示不限） */
     private String salary;
 
+    /** 运行时工作性质编码（URL 参数 et，如 "4"=实习、"4,5"=实习+校园，空表示不限） */
+    private String jobStatus;
+
     /** 是否启用自动投递（默认 false：安全纯采集模式） */
     private Boolean autoDeliver = Boolean.FALSE;
 

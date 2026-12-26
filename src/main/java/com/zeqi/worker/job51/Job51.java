@@ -51,7 +51,8 @@ import java.util.regex.Pattern;
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 20 张列表卡 + 3 类独立详情页交叉核验：
  * https://we.51job.com/pc/search 与 https://jobs.51job.com/all/*.html）；
  * 2026-12-24 补充实测详情页「职位招聘官」卡片 DOM（.hr-card .ict .iname / .itag span.at，兼容旧 .hr-name/.hr-title/.hr-active）；
- * 2026-12-25 登录态实测常规/大厂/RPO 代招 3 类详情页 .msg.ltype（叶子文本节点按 ` | ` 拼接防粘连，跳过 RPO 前置「客户公司：...」节点，回填地区/经验/学历/HR 严禁修改 update_time）。
+ * 2026-12-25 登录态实测常规/大厂/RPO 代招 3 类详情页 .msg.ltype（叶子文本节点按 ` | ` 拼接防粘连，跳过 RPO 前置「客户公司：...」节点，回填地区/经验/学历/HR 严禁修改 update_time）；
+ * 2026-12-26 补充实测 we.51job.com/pc/search 工作类型多选参数 jobType（01=全职, 02=兼职, 03=实习）与工作年限多选参数 workYear（01=在校生/应届生）。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击申请按钮）：
  * - 拦截 /api/job/search-pc JSON 提取富元数据（JSON 数组标签、公司性质/融资、商圈、经纬度与 HR 信息）；
@@ -4100,14 +4101,26 @@ public class Job51 {
     }
 
     private String buildSearchUrl(String keyword) {
+        return buildSearchUrl(config, keyword);
+    }
+
+    public static String buildSearchUrl(Job51Config config, String keyword) {
         StringBuilder url = new StringBuilder(BASE_URL);
-        if (config.getJobArea() != null && !config.getJobArea().isEmpty()) {
-            url.append(JobUtils.appendListParam("jobArea", config.getJobArea()));
+        if (config != null) {
+            if (config.getJobArea() != null && !config.getJobArea().isEmpty()) {
+                url.append(JobUtils.appendListParam("jobArea", config.getJobArea()));
+            }
+            if (config.getSalary() != null && !config.getSalary().isEmpty()) {
+                url.append(JobUtils.appendListParam("salary", config.getSalary()));
+            }
+            if (config.getJobType() != null && !config.getJobType().isEmpty()) {
+                url.append(JobUtils.appendListParam("jobType", config.getJobType()));
+            }
+            if (config.getWorkYear() != null && !config.getWorkYear().isEmpty()) {
+                url.append(JobUtils.appendListParam("workYear", config.getWorkYear()));
+            }
         }
-        if (config.getSalary() != null && !config.getSalary().isEmpty()) {
-            url.append(JobUtils.appendListParam("salary", config.getSalary()));
-        }
-        url.append("&keyword=").append(URLEncoder.encode(keyword, StandardCharsets.UTF_8));
+        url.append("&keyword=").append(URLEncoder.encode(keyword != null ? keyword : "", StandardCharsets.UTF_8));
         return url.toString();
     }
 

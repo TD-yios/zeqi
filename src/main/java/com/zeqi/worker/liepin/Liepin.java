@@ -47,7 +47,8 @@ import static com.zeqi.worker.liepin.Locators.*;
  * <p>
  * 现网 DOM 实测基线：2026-12-15（登录前单栏 vs 登录后左右分栏 40 卡 + 3 个直招/猎头独立详情页交叉核验：
  * https://www.liepin.com/zhaopin/、/job/*.shtml 与 /a/*.shtml）。
- * 2026-12-21 只读分步采集沿用上述页面结构，左右分栏的沟通与回执仍由独占流程负责。
+ * 2026-12-21 只读分步采集沿用上述页面结构，左右分栏的沟通与回执仍由独占流程负责；
+ * 2026-12-26 补充实测 /zhaopin/ 工作年限单选参数 workYearCode（1=应届生, 2=实习生）及实习响应字段 campusJobKind。
  * <p>
  * 默认采用安全纯采集模式（autoDeliver = false，不自动点击「聊一聊」）：
  * - 拦截 PC 搜索接口（com.liepin.searchfront4c.pc-search-job）提取富元数据（含 JSON 数组标签、融资阶段、商圈与招聘者活跃态）；
@@ -1117,7 +1118,8 @@ public class Liepin {
                 entity.setJobArea(dq);
                 entity.setBusinessDistrict(extractDistrictFromDq(dq));
                 entity.setJobEduReq(readText(job.path("requireEduLevel")));
-                entity.setJobExpReq(readText(job.path("requireWorkYears")));
+                String campusJobKind = readText(job.path("campusJobKind"));
+                entity.setJobExpReq(resolveLiepinExperience(job));
                 entity.setJobPublishTime(readText(job.path("refreshTime")));
 
                 // 岗位标签统一序列化为 JSON 数组字符串
@@ -1130,6 +1132,9 @@ public class Liepin {
                             labelList.add(t);
                         }
                     }
+                }
+                if (campusJobKind != null && !labelList.contains(campusJobKind)) {
+                    labelList.add(campusJobKind);
                 }
                 if (!labelList.isEmpty()) {
                     try {
@@ -2681,16 +2686,40 @@ public class Liepin {
     }
 
     private String getSearchUrl() {
+        return buildSearchUrl(config);
+    }
+
+    public static String buildSearchUrl(LiepinConfig config) {
         StringBuilder sb = new StringBuilder("https://www.liepin.com/zhaopin/?");
-        if (config.getCityCode() != null && !config.getCityCode().isBlank()) {
-            sb.append("city=").append(config.getCityCode().trim()).append("&");
-            sb.append("dq=").append(config.getCityCode().trim()).append("&");
-        }
-        if (config.getSalary() != null && !config.getSalary().isBlank()) {
-            sb.append("salary=").append(URLEncoder.encode(config.getSalary().trim(), StandardCharsets.UTF_8)).append("&");
+        if (config != null) {
+            if (config.getCityCode() != null && !config.getCityCode().isBlank()) {
+                sb.append("city=").append(config.getCityCode().trim()).append("&");
+                sb.append("dq=").append(config.getCityCode().trim()).append("&");
+            }
+            if (config.getSalary() != null && !config.getSalary().isBlank()) {
+                sb.append("salary=").append(URLEncoder.encode(config.getSalary().trim(), StandardCharsets.UTF_8)).append("&");
+            }
+            if (config.getWorkYearCode() != null && !config.getWorkYearCode().isBlank()) {
+                sb.append("workYearCode=").append(URLEncoder.encode(config.getWorkYearCode().trim(), StandardCharsets.UTF_8)).append("&");
+            }
         }
         sb.append("currentPage=0");
         return sb.toString();
+    }
+
+    /**
+     * 2026-12-26 现网实测：猎聘实习岗（workYearCode=2）常省略 requireWorkYears 而提供 campusJobKind="实习"，
+     * 缺失经验文案时以 campusJobKind 兜底，保证工作台与 0-Key 性质分类可稳定识别。
+     */
+    public static String resolveLiepinExperience(JsonNode job) {
+        if (job == null || job.isMissingNode() || job.isNull()) {
+            return null;
+        }
+        String req = readText(job.path("requireWorkYears"));
+        if (req != null) {
+            return req;
+        }
+        return readText(job.path("campusJobKind"));
     }
 
     private String lastPageNumber() {

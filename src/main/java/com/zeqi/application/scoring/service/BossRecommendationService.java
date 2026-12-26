@@ -886,7 +886,7 @@ public class BossRecommendationService {
                         && ((!hideVetoed && gradeSet.isEmpty()) || preSummary != null || ai != null)) discoveries++;
                 continue;
             }
-            BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+            BossService.SalaryInfo salaryInfo = BossService.parseSalaryForEvaluation(job.getSalary());
             PreScreenScoringService.CompanyPeerStats peer = job.getCompanyName() != null
                     ? peerStatsMap.get(PreScreenScoringService.normalizeCompanyKey(job.getCompanyName()))
                     : null;
@@ -965,7 +965,7 @@ public class BossRecommendationService {
                     .aiDeep(toSummaryDto(ai))
                     .tracker(tracker)
                     .deadlineAt(job.getDeadlineAt())
-                    .recruitmentType(job.getRecruitmentType())
+                    .recruitmentType(resolveDisplayRecruitmentType(normPlatform, job))
                     .majorRequirements(job.getMajorRequirements())
                     .sourceSubPlatform(job.getSourceSubPlatform())
                     .officialDomain(job.getOfficialDomain())
@@ -1182,7 +1182,7 @@ public class BossRecommendationService {
         String obsStatus = BossService.resolveEffectiveObservationStatus(job, warnDays, now);
         boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
-        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+        BossService.SalaryInfo salaryInfo = BossService.parseSalaryForEvaluation(job.getSalary());
         PreScreenScoringService.CompanyPeerStats peer = job.getCompanyName() != null
                 ? peerStatsMap.get(PreScreenScoringService.normalizeCompanyKey(job.getCompanyName()))
                 : null;
@@ -1265,7 +1265,7 @@ public class BossRecommendationService {
                 .aiDeep(toSummaryDto(ai))
                 .tracker(applicationTrackerService != null ? applicationTrackerService.getTrackerByJobKey(normPlatform, jobKey) : null)
                 .deadlineAt(job.getDeadlineAt())
-                .recruitmentType(job.getRecruitmentType())
+                .recruitmentType(resolveDisplayRecruitmentType(normPlatform, job))
                 .majorRequirements(job.getMajorRequirements())
                 .sourceSubPlatform(job.getSourceSubPlatform())
                 .officialDomain(job.getOfficialDomain())
@@ -1663,6 +1663,14 @@ public class BossRecommendationService {
     /**
      * 央国企专属轻量过滤（校社招、岗位/公告、未截止、专业大类且自动包含「专业不限」）。
      */
+    static String resolveDisplayRecruitmentType(String normPlatform, BossJobDataEntity job) {
+        if (job == null) return null;
+        if (ScoringModels.PLATFORM_WPIN.equals(normPlatform)) {
+            return job.getRecruitmentType();
+        }
+        return JobNatureClassifier.classifyJob(job);
+    }
+
     static boolean matchesSoeFilters(
             BossJobDataEntity job,
             String recruitmentType,
@@ -1672,10 +1680,8 @@ public class BossRecommendationService {
             LocalDateTime now
     ) {
         if (job == null) return false;
-        if (recruitmentType != null && !recruitmentType.isBlank() && !"ALL".equalsIgnoreCase(recruitmentType.trim())) {
-            String target = recruitmentType.trim().toUpperCase(Locale.ROOT);
-            String actual = job.getRecruitmentType() != null ? job.getRecruitmentType().trim().toUpperCase(Locale.ROOT) : "";
-            if (!target.equals(actual)) return false;
+        if (!JobNatureClassifier.matchesWorkbenchFilter(job, recruitmentType)) {
+            return false;
         }
         if (entryType != null && !entryType.isBlank() && !"ALL".equalsIgnoreCase(entryType.trim())) {
             String target = entryType.trim().toUpperCase(Locale.ROOT);
@@ -1801,7 +1807,7 @@ public class BossRecommendationService {
             if (hp.contains("猎头") || hp.contains("獵頭")) return false;
         }
         if (minK != null || maxK != null) {
-            BossService.SalaryInfo info = BossService.parseSalary(job.getSalary());
+            BossService.SalaryInfo info = BossService.parseSalaryForEvaluation(job.getSalary());
             if (info == null || info.medianK == null) return false;
             if (minK != null && info.medianK < minK) return false;
             if (maxK != null && info.medianK > maxK) return false;

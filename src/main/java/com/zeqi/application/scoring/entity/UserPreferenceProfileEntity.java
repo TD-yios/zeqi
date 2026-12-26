@@ -100,6 +100,9 @@ public class UserPreferenceProfileEntity {
     @TableField("preferred_experiences_json")
     private String preferredExperiencesJson;
 
+    @TableField("preferred_job_natures_json")
+    private String preferredJobNaturesJson;
+
     @TableField("job_type")
     private String jobType;
 

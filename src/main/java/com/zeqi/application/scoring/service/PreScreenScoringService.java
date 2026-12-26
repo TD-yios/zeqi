@@ -52,7 +52,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.4";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.5";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -876,7 +876,7 @@ public class PreScreenScoringService {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         String jobKey = BossService.buildBossJobKey(job);
         List<String> labels = parseStringList(job.getJobLabels());
-        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+        BossService.SalaryInfo salaryInfo = BossService.parseSalaryForEvaluation(job.getSalary());
 
         // 1. 硬红线判定
         List<String> vetoReasons = evaluateHardVetos(
@@ -1099,7 +1099,7 @@ public class PreScreenScoringService {
     ) {
         if (job == null) return List.of();
         List<String> labels = parseStringList(job.getJobLabels());
-        BossService.SalaryInfo salaryInfo = BossService.parseSalary(job.getSalary());
+        BossService.SalaryInfo salaryInfo = BossService.parseSalaryForEvaluation(job.getSalary());
         List<String> reasons = evaluateHardVetos(job, labels, salaryInfo, profile, blackCompanies, blackJobs, blackJobContents, blackRecruiters, fullDescriptionAvailable);
         if (reasons.isEmpty()
                 && requiresJobDescriptionForAutoDeliver(job, profile, blackJobContents)
@@ -1147,8 +1147,19 @@ public class PreScreenScoringService {
             }
         }
         if (rules.isVetoBelowFloorSalary() && profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0) {
-            if (salaryInfo != null && salaryInfo.maxK != null && salaryInfo.maxK < profile.getHardFloorSalaryK()) {
-                reasons.add("薪资上限(" + salaryInfo.maxK + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
+            if (salaryInfo != null && salaryInfo.maxK != null) {
+                if (salaryInfo.dailyQuoted) {
+                    // 日薪实习岗仅在「纯实习」轨道下才套用该轨道明确配置的底薪红线，防止全职/混合轨道的月薪底线一票否决正常实习岗
+                    if (JobNatureClassifier.isPureIntern(profile)) {
+                        double dailyMaxK = salaryInfo.exactMaxK != null ? salaryInfo.exactMaxK : salaryInfo.maxK;
+                        if (dailyMaxK < profile.getHardFloorSalaryK()) {
+                            reasons.add(String.format("日薪上限(%s，约折合%.1fK/月)低于底薪红线(%dK)",
+                                    safe(job.getSalary()), dailyMaxK, profile.getHardFloorSalaryK()));
+                        }
+                    }
+                } else if (salaryInfo.maxK < profile.getHardFloorSalaryK()) {
+                    reasons.add("薪资上限(" + salaryInfo.maxK + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
+                }
             }
         }
         if (rules.isVetoSingleRest()) {
@@ -1807,13 +1818,20 @@ public class PreScreenScoringService {
 
         // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分
         String spreadNote = "";
-        if (info.minK != null && info.maxK != null && info.minK > 0 && ((double) info.maxK / info.minK) >= 1.8) {
+        double spreadMin = info.exactMinK != null ? info.exactMinK : (info.minK != null ? info.minK : 0.0);
+        double spreadMax = info.exactMaxK != null ? info.exactMaxK : (info.maxK != null ? info.maxK : 0.0);
+        if (spreadMin > 0 && (spreadMax / spreadMin) >= 1.8) {
             score -= 8.0;
-            spreadNote = "；薪资跨度偏宽(" + info.minK + "-" + info.maxK + "K)，已折价8分";
+            String rangeDesc = info.dailyQuoted && info.dailyMinYuan != null && info.dailyMaxYuan != null
+                    ? info.dailyMinYuan + "-" + info.dailyMaxYuan + "元/天"
+                    : info.minK + "-" + info.maxK + "K";
+            spreadNote = "；薪资跨度偏宽(" + rangeDesc + ")，已折价8分";
         }
 
         double finalScore = ScoringAggregator.round1(ScoringAggregator.clamp(score, 10.0, 100.0));
-        String reason = String.format("挂牌 %s（折合月均 %.1fK），%s%s", job.getSalary(), effectiveMonthlyK, bandNote, spreadNote);
+        String reason = info.dailyQuoted
+                ? String.format("挂牌 %s（日薪约折合月均 %.1fK），%s%s", job.getSalary(), effectiveMonthlyK, bandNote, spreadNote)
+                : String.format("挂牌 %s（折合月均 %.1fK），%s%s", job.getSalary(), effectiveMonthlyK, bandNote, spreadNote);
         return scoredDimension(ScoringModels.DIM_SALARY_FIT, finalScore, "HIGH", reason);
     }
 
@@ -2334,7 +2352,9 @@ public class PreScreenScoringService {
             notes.add("团队管理层直招(" + hrPos + ")");
         }
 
-        Double percentile = (peerStats != null && salaryInfo != null) ? peerStats.salaryPercentile(salaryInfo.medianK) : null;
+        // 日薪实习岗不参与同社全职月薪分位比较，避免口径错位误扣岗位核心度
+        Double percentile = (peerStats != null && salaryInfo != null && !salaryInfo.dailyQuoted)
+                ? peerStats.salaryPercentile(salaryInfo.medianK) : null;
         if (percentile != null) {
             signalCount++;
             if (percentile >= 0.7) {

@@ -30,6 +30,12 @@ public class Job51Config {
     /** 薪资范围编码列表 */
     private List<String> salary;
 
+    /** 运行时工作类型编码列表（URL 参数 jobType：01=全职, 02=兼职, 03=实习，空表示不限） */
+    private List<String> jobType;
+
+    /** 运行时工作年限编码列表（URL 参数 workYear：01=在校生/应届生 等，空表示不限） */
+    private List<String> workYear;
+
     /** 是否启用自动投递（默认 false：安全纯采集模式） */
     private Boolean autoDeliver = Boolean.FALSE;
 

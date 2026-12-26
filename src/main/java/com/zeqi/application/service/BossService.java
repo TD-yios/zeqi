@@ -2388,6 +2388,151 @@ public class BossService {
         public Double medianK;    // 中位数K
         public Long annualTotal;  // 年包（单位：元）
         public boolean annualQuoted; // 原挂牌文本是否为年薪口径（如 24万/年、年薪24-36万元）
+        public boolean dailyQuoted;  // 原挂牌文本是否为日薪口径（如 150-200元/天，仅用于本地评估/排序，不入纯月薪大盘）
+        public Integer dailyMinYuan; // 原挂牌日薪下限（元/天）
+        public Integer dailyMaxYuan; // 原挂牌日薪上限（元/天）
+        public Double exactMinK;     // 精确月均下限K（日薪折算保留小数精度，避免整数四舍五入失真）
+        public Double exactMaxK;     // 精确月均上限K
+    }
+
+    public static final double DAILY_WORKDAYS_PER_MONTH = 21.75;
+
+    public record DailyWageRange(
+            int minYuan,
+            int maxYuan,
+            double equivalentMonthlyMinK,
+            double equivalentMonthlyMaxK,
+            double equivalentMonthlyMedianK
+    ) {}
+
+    private static final Pattern HOURLY_WAGE_PATTERN = Pattern.compile(
+            "\\d+(?:\\.\\d+)?\\s*(?:(?:元|块)?\\s*[-~～—–－至]\\s*\\d+(?:\\.\\d+)?)?\\s*"
+                    + "(?:(?:元|块)\\s*/?\\s*(?:小时|每小时|时(?![\\u4e00-\\u9fa5])|时(?=(?:起|以上|左右|不等|日结|周结|月结|兼职)))"
+                    + "|/\\s*(?:小时|每小时|时(?![\\u4e00-\\u9fa5])|时(?=(?:起|以上|左右|不等|日结|周结|月结|兼职))))"
+                    + "|(?:每小时|按小时|时薪)\\s*\\d+"
+    );
+    private static final Pattern DAILY_WAGE_RANGE_PATTERN = Pattern.compile(
+            "(\\d+(?:\\.\\d+)?)\\s*(?:元|块)?\\s*[-~～—–－至]\\s*(\\d+(?:\\.\\d+)?)\\s*(?:(?:元|块)\\s*/?\\s*(?:天|日)|/\\s*(?:天|日))(?![/／]周)"
+    );
+    private static final Pattern DAILY_WAGE_SINGLE_PATTERN = Pattern.compile(
+            "(\\d+(?:\\.\\d+)?)\\s*(?:(?:元|块)\\s*/?\\s*(?:天|日)|/\\s*(?:天|日))(?![/／]周)"
+    );
+    private static final Pattern DAILY_WAGE_PREFIX_RANGE_PATTERN = Pattern.compile(
+            "(?:日薪|日结)\\s*(\\d+(?:\\.\\d+)?)\\s*(?:元|块)?\\s*[-~～—–－至]\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(?:元|块)|(?![0-9.Kk万千单人件次天日周月年时小%]))"
+                    + "|(?:每天|每日)\\s*(\\d+(?:\\.\\d+)?)\\s*(?:元|块)?\\s*[-~～—–－至]\\s*(\\d+(?:\\.\\d+)?)\\s*(?:元|块)"
+    );
+    private static final Pattern DAILY_WAGE_PREFIX_SINGLE_PATTERN = Pattern.compile(
+            "(?:日薪|日结)\\s*(\\d+(?:\\.\\d+)?)(?:\\s*(?:元|块)|(?![0-9.\\-Kk万千单人件次天日周月年时小%]))"
+                    + "|(?:每天|每日)\\s*(\\d+(?:\\.\\d+)?)\\s*(?:元|块)"
+    );
+
+    /**
+     * 识别带明确数值与计薪单位的小时薪文本（避免把「24小时客服」「小时达运营」误判成时薪）。
+     */
+    public static boolean isHourlySalary(String salary) {
+        if (salary == null || salary.isBlank()) return false;
+        String s = salary.trim().replace(" ", "").replace(",", "");
+        return HOURLY_WAGE_PATTERN.matcher(s).find();
+    }
+
+    public static boolean isDailyOrHourlySalary(String salary) {
+        if (salary == null || salary.isBlank()) return false;
+        return isHourlySalary(salary) || parseDailyWage(salary) != null;
+    }
+
+    /**
+     * 独立解析实习日薪（如 150-200元/天、150元-200元/天、200元/日、150~200/天、日薪150-200），按 21.75 个工作日折算等价月薪 K。
+     * 严格要求带明确计薪单位（元/块、/天、/日 或 日薪/日结/每天/每日 前缀），
+     * 避免把完整卡片文本中的「日语翻译」「天津」「天猫」「30天试用期」「5天/周」误判为日薪；
+     * 同时排除外币、面议、小时薪与异常极端值（合理日薪区间 10~50000 元/天）。
+     */
+    public static DailyWageRange parseDailyWage(String salary) {
+        if (salary == null || salary.isBlank()) return null;
+        String raw = salary.trim();
+        if (raw.contains("面议") || isHourlySalary(raw) || detectForeignCurrency(raw) != null) {
+            return null;
+        }
+        if (!raw.contains("天") && !raw.contains("日")) {
+            return null;
+        }
+        String normalized = raw.replace(" ", "").replace(",", "")
+                .replaceAll("(?i)人民币|RMB|CNY|￥|¥", "")
+                .replace("～", "-").replace("~", "-")
+                .replace("—", "-").replace("–", "-").replace("－", "-")
+                .replace("至", "-")
+                .replaceAll("(?<=\\d|元|块)(?:每天|每日|按天|按日)", "/天");
+        Double lo = null;
+        Double hi = null;
+        Matcher mRange = DAILY_WAGE_RANGE_PATTERN.matcher(normalized);
+        if (mRange.find()) {
+            lo = Double.parseDouble(mRange.group(1));
+            hi = Double.parseDouble(mRange.group(2));
+        } else {
+            Matcher mPrefixRange = DAILY_WAGE_PREFIX_RANGE_PATTERN.matcher(normalized);
+            if (mPrefixRange.find()) {
+                String gLo = mPrefixRange.group(1) != null ? mPrefixRange.group(1) : mPrefixRange.group(3);
+                String gHi = mPrefixRange.group(2) != null ? mPrefixRange.group(2) : mPrefixRange.group(4);
+                lo = Double.parseDouble(gLo);
+                hi = Double.parseDouble(gHi);
+            } else {
+                Matcher mSingle = DAILY_WAGE_SINGLE_PATTERN.matcher(normalized);
+                if (mSingle.find()) {
+                    lo = Double.parseDouble(mSingle.group(1));
+                    hi = lo;
+                } else {
+                    Matcher mPrefixSingle = DAILY_WAGE_PREFIX_SINGLE_PATTERN.matcher(normalized);
+                    if (mPrefixSingle.find()) {
+                        String gVal = mPrefixSingle.group(1) != null ? mPrefixSingle.group(1) : mPrefixSingle.group(2);
+                        lo = Double.parseDouble(gVal);
+                        hi = lo;
+                    }
+                }
+            }
+        }
+        if (lo == null || hi == null || lo < 10.0 || hi < 10.0 || lo > 50_000.0 || hi > 50_000.0) {
+            return null;
+        }
+        if (lo > hi) {
+            double tmp = lo;
+            lo = hi;
+            hi = tmp;
+        }
+        int minYuan = (int) Math.round(lo);
+        int maxYuan = (int) Math.round(hi);
+        double eqMinK = (lo * DAILY_WORKDAYS_PER_MONTH) / 1000.0;
+        double eqMaxK = (hi * DAILY_WORKDAYS_PER_MONTH) / 1000.0;
+        double eqMedK = (eqMinK + eqMaxK) / 2.0;
+        return new DailyWageRange(minYuan, maxYuan, eqMinK, eqMaxK, eqMedK);
+    }
+
+    /**
+     * 供规则评分、工作台排序与区间过滤使用的双口径薪资解析器：
+     * - 优先返回纯月薪/年薪口径（dailyQuoted=false）；
+     * - 否则尝试解析实习日薪并折算等价月薪 K（dailyQuoted=true）；
+     * 注意：市场行情大盘统计必须继续调用 {@link #parseSalary(String)}，严禁将日薪混入月薪分位。
+     */
+    public static SalaryInfo parseSalaryForEvaluation(String salary) {
+        SalaryInfo monthly = parseSalary(salary);
+        if (monthly != null) {
+            return monthly;
+        }
+        DailyWageRange daily = parseDailyWage(salary);
+        if (daily == null) {
+            return null;
+        }
+        SalaryInfo info = new SalaryInfo();
+        info.dailyQuoted = true;
+        info.dailyMinYuan = daily.minYuan();
+        info.dailyMaxYuan = daily.maxYuan();
+        info.exactMinK = daily.equivalentMonthlyMinK();
+        info.exactMaxK = daily.equivalentMonthlyMaxK();
+        info.minK = Math.max(1, (int) Math.round(daily.equivalentMonthlyMinK()));
+        info.maxK = Math.max(info.minK, (int) Math.round(daily.equivalentMonthlyMaxK()));
+        info.months = 12;
+        info.medianK = daily.equivalentMonthlyMedianK();
+        info.annualTotal = Math.round(info.medianK * 1000 * 12);
+        info.annualQuoted = false;
+        return info;
     }
 
     /**
@@ -2417,6 +2562,8 @@ public class BossService {
         info.months = range.months();
         // 整数边界仅供兼容展示，中位数和年包保留原始区间的精度。
         info.medianK = (range.minK() + range.maxK()) / 2.0;
+        info.exactMinK = range.minK();
+        info.exactMaxK = range.maxK();
         info.annualTotal = Math.round(info.medianK * 1000 * info.months);
         info.annualQuoted = range.annualQuoted();
         return info;

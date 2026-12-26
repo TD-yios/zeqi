@@ -612,7 +612,8 @@ public class ScoringSchemaInitializer {
                     preferred_stages_json TEXT,
                     preferred_degrees_json TEXT,
                     preferred_experiences_json TEXT,
-                    job_type TEXT DEFAULT '全职',
+                    preferred_job_natures_json TEXT,
+                    job_type TEXT DEFAULT '不限',
                     filter_dead_hr INTEGER NOT NULL DEFAULT 1,
                     user_degree TEXT,
                     exclude_keywords_json TEXT,
@@ -654,8 +655,11 @@ public class ScoringSchemaInitializer {
         if (!cols.contains("preferred_experiences_json")) {
             stmt.executeUpdate("ALTER TABLE user_preference_profile ADD COLUMN preferred_experiences_json TEXT");
         }
+        if (!cols.contains("preferred_job_natures_json")) {
+            stmt.executeUpdate("ALTER TABLE user_preference_profile ADD COLUMN preferred_job_natures_json TEXT");
+        }
         if (!cols.contains("job_type")) {
-            stmt.executeUpdate("ALTER TABLE user_preference_profile ADD COLUMN job_type TEXT DEFAULT '全职'");
+            stmt.executeUpdate("ALTER TABLE user_preference_profile ADD COLUMN job_type TEXT DEFAULT '不限'");
         }
         if (!cols.contains("filter_dead_hr")) {
             stmt.executeUpdate("ALTER TABLE user_preference_profile ADD COLUMN filter_dead_hr INTEGER NOT NULL DEFAULT 1");
@@ -672,6 +676,29 @@ public class ScoringSchemaInitializer {
         if (!cols.contains("greeting_introduce")) {
             stmt.executeUpdate("ALTER TABLE user_preference_profile ADD COLUMN greeting_introduce TEXT");
         }
+
+        // 幂等回填老库存量记录（须在 job_type 等列均补齐后执行；v1.2.8 及之前 job_type 默认 '全职'，绝不可静默锁死为纯社招 ["SOCIAL"]）：
+        // - FRESH_GRAD 应届/实习轨 -> ["CAMPUS","INTERN"] 且放宽 job_type='不限'；
+        // - 显式设为「兼职」-> ["PART_TIME"]；
+        // - 其余历史默认「全职」/「不限」/NULL -> []（不限），完整保留各平台原有采集范围。
+        stmt.executeUpdate("""
+                UPDATE user_preference_profile
+                SET preferred_job_natures_json = '["CAMPUS","INTERN"]',
+                    job_type = '不限'
+                WHERE preferred_job_natures_json IS NULL
+                  AND UPPER(TRIM(COALESCE(preset_mode, ''))) = 'FRESH_GRAD'
+                """);
+        stmt.executeUpdate("""
+                UPDATE user_preference_profile
+                SET preferred_job_natures_json = '["PART_TIME"]'
+                WHERE preferred_job_natures_json IS NULL
+                  AND TRIM(COALESCE(job_type, '')) = '兼职'
+                """);
+        stmt.executeUpdate("""
+                UPDATE user_preference_profile
+                SET preferred_job_natures_json = '[]'
+                WHERE preferred_job_natures_json IS NULL
+                """);
     }
 
     private void ensureUserResumeTable(Statement stmt) throws SQLException {
