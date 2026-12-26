@@ -3,6 +3,8 @@ package com.zeqi.application.soe;
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.platform.SoePlatformJobAdapter;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
 import com.zeqi.application.soe.collector.DayeeWecruitSoeCollector;
@@ -210,10 +212,74 @@ class SoeCollectorRegressionTest {
                 "卡片发布日期应优先于标题里的报名截止日");
         assertEquals(LocalDateTime.of(2026, 12, 12, 0, 0), items.get(1).getPublishedAt(),
                 "URL 发布日期应优先于标题里的截止日期");
+        assertEquals("某集团公开招聘公告（报名截至2026-12-31）", items.get(2).getJobName());
         assertNull(items.get(2).getPublishedAt(),
                 "仅标题包含报名截止日且无卡片/URL发布日时，不得误把截止日当成发布日");
         assertEquals(LocalDateTime.of(2026, 12, 8, 0, 0), items.get(3).getPublishedAt(),
                 "标题同时含发布日与截止日时应仅提取非截止的发布日");
+    }
+
+    @Test
+    void noticeCardKeepsDeadlineAndFindsPublishDateBeforeAction() {
+        String html = """
+                <a href="/news/1">某集团公开招聘公告 <span>2026-12-15</span><span>查看详情</span></a>
+                <a href="/news/2">某集团公开招聘公告 截止日期： 2026-12-31 <span>阅读全文</span></a>
+                <a href="/news/3">某集团公开招聘公告（报名截至2026-12-31） [2026-12-16] 详情</a>
+                <a href="/news/4">某集团公开招聘公告 查看详情 2026-12-17</a>
+                <a href="/news/5">某集团公开招聘公告 截止日期：（2026-12-31）</a>
+                """;
+        var items = HtmlNoticeAndRssCollector.parseNoticeHtml(html, URI.create("https://example.test/"), null);
+        assertEquals(5, items.size());
+        assertEquals("某集团公开招聘公告", items.get(0).getJobName());
+        assertEquals(LocalDateTime.of(2026, 12, 15, 0, 0), items.get(0).getPublishedAt());
+        assertEquals("某集团公开招聘公告 截止日期： 2026-12-31", items.get(1).getJobName());
+        assertNull(items.get(1).getPublishedAt());
+        assertEquals("某集团公开招聘公告（报名截至2026-12-31）", items.get(2).getJobName());
+        assertEquals(LocalDateTime.of(2026, 12, 16, 0, 0), items.get(2).getPublishedAt());
+        assertEquals("某集团公开招聘公告", items.get(3).getJobName());
+        assertEquals(LocalDateTime.of(2026, 12, 17, 0, 0), items.get(3).getPublishedAt());
+        assertEquals("某集团公开招聘公告 截止日期：（2026-12-31）", items.get(4).getJobName());
+        assertNull(items.get(4).getPublishedAt());
+    }
+
+    @Test
+    void noticeCardUsesSpecificVisibleRecruitmentTypeAndPreservesFullTitle() {
+        String html = """
+                <a href="/news/1" title="某集团公开招聘公告">某集团2026年校园招聘公告</a>
+                <a href="/news/2" title="某集团2026年校园招聘公告">某集团2026年校园招...</a>
+                """;
+        var items = HtmlNoticeAndRssCollector.parseNoticeHtml(html, URI.create("https://example.test/"), null);
+        assertEquals(2, items.size());
+        for (var item : items) {
+            assertEquals("某集团2026年校园招聘公告", item.getJobName());
+            assertEquals(SoeModels.RECRUIT_CAMPUS, item.getRecruitmentType());
+        }
+    }
+
+    @Test
+    void noticeCardRecognizesPublishedRecruitmentResultsWithPersonnelLists() {
+        String html = """
+                <a href="/news/1" title="某集团公开招聘公告">某集团公开招聘拟录用人员名单公示</a>
+                <a href="/news/2">某集团公开招聘拟聘用人选名单公示</a>
+                <a href="/news/3">某集团公开招聘工作人员公告</a>
+                """;
+        var items = HtmlNoticeAndRssCollector.parseNoticeHtml(html, URI.create("https://example.test/"), null);
+        assertEquals(1, items.size());
+        assertEquals("某集团公开招聘工作人员公告", items.getFirst().getJobName());
+    }
+
+    @Test
+    void noticeCardMatchesTrackBySourceIndustry() {
+        var source = SourceItemView.builder().id("example").province("湖北").industry("金融服务").build();
+        var item = HtmlNoticeAndRssCollector.parseNoticeHtml(
+                "<a href='/detail/1'>某集团公开招聘公告</a>", URI.create("https://example.test/"), source).getFirst();
+        var track = new JobTrackEntity();
+        track.setId(1L);
+        track.setEnabled(1);
+        track.setSearchKeywordsJson("[\"金融服务\"]");
+        var profile = PreferenceProfileDto.builder().homeCity("武汉").build();
+        assertEquals(List.of(1L), new SoeTrackMatcher().matchTrackIds(
+                item, List.of(track), Map.of(1L, profile), 1L));
     }
 
     @Test

@@ -61,18 +61,18 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
     private static final Pattern TITLE_ATTR_PATTERN = Pattern.compile("title\\s*=\\s*[\"']([^\"']+)[\"']", Pattern.CASE_INSENSITIVE);
     private static final Pattern POSITIVE_RECRUIT = Pattern.compile("(招聘|招录|招考|选聘|校招|社招|人才引进|博士后|管培生|实习生|诚聘|纳贤|英培计划)");
     private static final Pattern NEGATIVE_PROCUREMENT = Pattern.compile(
-            "(招标|中标|采购|成交公告|竞价|竞争性谈判|磋商|询价|拍卖|比选|审计中介|评估机构|施工工程|行政决策|停车泊位|资产转让|产权交易|公示结果|拟(?:聘用|录用|聘|录)(?:人员|人选|名单)?公示|录用公示|聘用公示|成绩公示|笔试成绩|面试成绩|笔试结果|面试结果|招聘结果|招录结果|资格审查结果|资格复审|面试公告|面试通知|面试名单|笔试名单|笔试公告|笔试通知|入围名单|体检公告|考察公告|递补公告)"
+            "(招标|中标|采购|成交公告|竞价|竞争性谈判|磋商|询价|拍卖|比选|审计中介|评估机构|施工工程|行政决策|停车泊位|资产转让|产权交易|公示结果|拟(?:聘用|录用|聘|录)(?:人员|人选)?(?:名单)?公示|录用公示|聘用公示|成绩公示|笔试成绩|面试成绩|笔试结果|面试结果|招聘结果|招录结果|资格审查结果|资格复审|面试公告|面试通知|面试名单|笔试名单|笔试公告|笔试通知|入围名单|体检公告|考察公告|递补公告)"
     );
     private static final Pattern CARD_LEADING_DATE_BOX = Pattern.compile(
             "^(?:\\d{1,2}\\s+20\\d{2}[./-]\\d{1,2}|20\\d{2}[./-]\\d{1,2}\\s+\\d{1,2}|20\\d{2}[./-]\\d{1,2}[./-]\\d{1,2})\\s+"
     );
     private static final Pattern CARD_TRAILING_ACTION = Pattern.compile(
-            "(?:\\s+(?:查看详情|点击查看|了解详情|阅读全文|查看全文|详情(?:>>|&gt;&gt;)?)|\\s*[\\[\\(（]?20\\d{2}[./-]\\d{1,2}[./-]\\d{1,2}[\\]\\)）]?)+$"
+            "(?:\\s+(?:查看详情|点击查看|了解详情|阅读全文|查看全文|详情(?:>>|&gt;&gt;)?))+$"
     );
     private static final Pattern DATE_IN_TEXT = Pattern.compile("(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})");
     private static final Pattern LEADING_STANDARD_DATE = Pattern.compile("^\\s*(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})日?(?=\\s|$)");
     private static final Pattern TRAILING_STANDARD_DATE = Pattern.compile("(?:\\s|[\\[（(])(20\\d{2})[-/年.](\\d{1,2})[-/月.](\\d{1,2})日?[\\]）)]?\\s*$");
-    private static final Pattern DEADLINE_DATE_PREFIX = Pattern.compile("(?:截止|截至|止于|报满即止|报名至|时间至|日期至|至|[-~—–])\\s*(?:日期|时间)?\\s*[:：为到]?\\s*$");
+    private static final Pattern DEADLINE_DATE_PREFIX = Pattern.compile("(?:截止|截至|止于|报满即止|报名至|时间至|日期至|至|[-~—–])\\s*(?:日期|时间)?\\s*[:：为到]?\\s*[\\[（(]?\\s*$");
     private static final Pattern DEADLINE_DATE_SUFFIX = Pattern.compile("^\\s*日?\\s*(?:前|之前)?\\s*(?:截止|截至)");
     private static final Pattern DAY_YEAR_MONTH_PREFIX = Pattern.compile("^\\s*(\\d{1,2})\\s+(20\\d{2})[./-](\\d{1,2})(?=\\s|$)");
     private static final Pattern YEAR_MONTH_DAY_PREFIX = Pattern.compile("^\\s*(20\\d{2})[./-](\\d{1,2})\\s+(\\d{1,2})(?=\\s|$)");
@@ -361,8 +361,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             // 任一来源文本命中招投标/拟录用/面试结果等负排词时直接跳过，防止旧 title 属性掩盖可见文本中的结果公示后缀。
             if (containsNegativeNoticeSignal(titleAttr) || containsNegativeNoticeSignal(innerText)) continue;
             String title = resolveNoticeTitle(titleAttr, innerText);
-            if (title == null || title.length() < 8 || title.length() > 120) continue;
-            if (!isValidRecruitmentNoticeTitle(title)) continue;
+            if (!isUsableNoticeTitle(title)) continue;
 
             URI resolved;
             try {
@@ -399,6 +398,7 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
                     .sourceSubPlatform(subPlatform)
                     .officialDomain(domain)
                     .entryType(SoeModels.ENTRY_NOTICE)
+                    .industry(source != null ? source.getIndustry() : null)
                     .companyName(company)
                     .groupName(source != null ? source.getGroupName() : subPlatform)
                     .companyNature(source != null && source.getCompanyNature() != null ? source.getCompanyNature() : "国资公告")
@@ -526,6 +526,10 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         return SoeModels.RECRUIT_GENERAL;
     }
 
+    private static boolean isUsableNoticeTitle(String title) {
+        return title != null && title.length() >= 8 && title.length() <= 120 && isValidRecruitmentNoticeTitle(title);
+    }
+
     private static boolean containsNegativeNoticeSignal(String text) {
         return text != null && !text.isBlank() && NEGATIVE_PROCUREMENT.matcher(text).find();
     }
@@ -535,8 +539,11 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         String cleanInner = cleanNoticeCardNoise(innerText);
         if (cleanAttr != null && cleanAttr.length() >= 8 && !endsWithEllipsis(cleanAttr)) {
             if (cleanInner == null) return cleanAttr;
-            if (cleanInner.startsWith(cleanAttr) && cleanInner.length() > cleanAttr.length()) {
-                return cleanInner;
+            // 通用 title 属性可能缺少卡片可见的校招、社招或实习信息。
+            if (!endsWithEllipsis(cleanInner) && isUsableNoticeTitle(cleanInner)) {
+                boolean moreSpecific = SoeModels.RECRUIT_GENERAL.equals(inferNoticeRecruitType(cleanAttr))
+                        && !SoeModels.RECRUIT_GENERAL.equals(inferNoticeRecruitType(cleanInner));
+                if (cleanInner.startsWith(cleanAttr) || moreSpecific) return cleanInner;
             }
             if (isValidRecruitmentNoticeTitle(cleanAttr) || cleanAttr.length() >= cleanInner.length()) {
                 return cleanAttr;
@@ -556,8 +563,21 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
         if (raw == null || raw.isBlank()) return null;
         String s = raw.trim();
         s = CARD_LEADING_DATE_BOX.matcher(s).replaceFirst("");
-        s = CARD_TRAILING_ACTION.matcher(s).replaceFirst("").trim();
+        s = stripCardAction(s);
+        Matcher trailing = trailingPublishDate(s);
+        if (trailing != null) s = stripCardAction(s.substring(0, trailing.start()));
         return s.isEmpty() ? null : s;
+    }
+
+    private static String stripCardAction(String text) {
+        return CARD_TRAILING_ACTION.matcher(text.trim()).replaceFirst("").trim();
+    }
+
+    // 标题清洗和发布日期提取共用同一判断，不能把报名截止日从正文中截掉。
+    private static Matcher trailingPublishDate(String text) {
+        Matcher date = TRAILING_STANDARD_DATE.matcher(text);
+        if (!date.find() || isDeadlineContext(text, date.start(1), date.end(3))) return null;
+        return date;
     }
 
     private static LocalDateTime extractDateHint(String rawAnchorText, String title, String url) {
@@ -603,12 +623,8 @@ public class HtmlNoticeAndRssCollector implements SoeCollector {
             LocalDateTime parsed = safeDate(leading.group(1), leading.group(2), leading.group(3));
             if (parsed != null) return parsed;
         }
-        Matcher trailing = TRAILING_STANDARD_DATE.matcher(text);
-        if (trailing.find() && !isDeadlineContext(text, trailing.start(1), trailing.end(3))) {
-            LocalDateTime parsed = safeDate(trailing.group(1), trailing.group(2), trailing.group(3));
-            if (parsed != null) return parsed;
-        }
-        return null;
+        Matcher trailing = trailingPublishDate(stripCardAction(text));
+        return trailing == null ? null : safeDate(trailing.group(1), trailing.group(2), trailing.group(3));
     }
 
     private static LocalDateTime parseNonDeadlineDateFromText(String text) {
