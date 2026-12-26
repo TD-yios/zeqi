@@ -101,6 +101,79 @@ describe('Workbench regressions in the embedded frontend', {
     }
   }
 
+  async function openCanvas(t, status, handleRequest) {
+    const resumes = resumeApi(false)
+    const page = await openPage(t, '/resumes', async (endpoint) => {
+      const override = await handleRequest?.(endpoint)
+      if (override) return override
+      if (endpoint === '/api/remote-browser/status') {
+        return {
+          success: true, runMode: 'SERVER', enabled: true, available: true, browserRunning: true,
+          streamingActive: true, activeConnections: 1, viewerUrl: '/test-viewer', ...status,
+        }
+      }
+      return resumes(endpoint)
+    }, { ...defaultAuthStatus, runMode: 'SERVER' })
+    await page.getByRole('button', { name: '打开远程浏览器扫码画布' }).first().waitFor()
+    await page.route('**/test-viewer*', (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html>' }))
+    await requestCanvas(page, '画布 A')
+    return page
+  }
+
+  async function requestCanvas(page, title) {
+    await page.evaluate((title) => {
+      const detail = { title, reason: '可在下方远程画布中完成平台扫码登录或验证操作。' }
+      window.dispatchEvent(new CustomEvent('zeqi:open-remote-browser', { detail }))
+    }, title)
+    await page.getByRole('dialog', { name: title }).waitFor()
+  }
+
+  test('远程画布在窄屏下可关闭，停流后展开自动重连且旧停流响应不关新窗', async (t) => {
+    const status = { streamingActive: true }
+    let unblockStop
+    const stopGate = new Promise((resolve) => { unblockStop = resolve })
+    const page = await openCanvas(t, status, (endpoint) => {
+      if (endpoint === '/api/remote-browser/stop-stream') return stopGate
+    })
+    await page.setViewportSize({ width: 360, height: 800 })
+    const dialog = page.getByRole('dialog', { name: '画布 A' })
+    const close = dialog.getByRole('button', { name: '关闭远程画布', exact: true })
+    assert.equal(await close.evaluate((el) => {
+      const rect = el.getBoundingClientRect()
+      return el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2))
+    }), true)
+
+    // 热连接收起再展开保留连接，闲置停流后展开自动重连
+    const frame = page.locator('iframe[title="择栖远程浏览器画布"]')
+    const initialSrc = await frame.getAttribute('src')
+    await page.getByRole('button', { name: '收起远程画布到右下角' }).click()
+    await Promise.all([
+      page.waitForResponse('**/api/remote-browser/status'),
+      page.getByRole('button', { name: '展开画布' }).click(),
+    ])
+    assert.equal(await frame.getAttribute('src'), initialSrc)
+
+    await page.getByRole('button', { name: '收起远程画布到右下角' }).click()
+    status.streamingActive = false
+    await page.getByRole('button', { name: '展开画布' }).click()
+    await page.waitForFunction((prev) => {
+      const iframe = document.querySelector('iframe[title="择栖远程浏览器画布"]')
+      return iframe && iframe.getAttribute('src') !== prev
+    }, initialSrc, { timeout: 4000 })
+
+    // 旧画布停止投屏响应迟到时，不得关闭已新开的画布 B
+    await Promise.all([
+      page.waitForRequest('**/api/remote-browser/stop-stream'),
+      page.getByRole('button', { name: '停止投屏' }).click(),
+    ])
+    await close.click()
+    await requestCanvas(page, '画布 B')
+    const stopResp = page.waitForResponse('**/api/remote-browser/stop-stream')
+    unblockStop({ success: true })
+    await (await stopResp).finished()
+    assert.equal(await page.getByRole('dialog', { name: '画布 B' }).isVisible(), true)
+  })
+
   test('both 0-Key resume actions explicitly disable AI', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(false))
     await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()

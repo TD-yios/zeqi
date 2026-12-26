@@ -25,11 +25,13 @@ const MIN_MODAL_HEIGHT = 420
 type ResizeDirection = 'right' | 'bottom' | 'corner'
 
 function clampModalSize(width: number, height: number): { width: number; height: number } {
-  const maxW = Math.max(MIN_MODAL_WIDTH, window.innerWidth - 24)
-  const maxH = Math.max(MIN_MODAL_HEIGHT, window.innerHeight - 24)
+  const maxW = window.innerWidth - 24
+  const maxH = window.innerHeight - 24
+  const minW = Math.min(MIN_MODAL_WIDTH, window.innerWidth * 0.8)
+  const minH = Math.min(MIN_MODAL_HEIGHT, window.innerHeight * 0.8)
   return {
-    width: Math.round(Math.min(maxW, Math.max(MIN_MODAL_WIDTH, width))),
-    height: Math.round(Math.min(maxH, Math.max(MIN_MODAL_HEIGHT, height))),
+    width: Math.round(Math.min(maxW, Math.max(minW, width))),
+    height: Math.round(Math.min(maxH, Math.max(minH, height))),
   }
 }
 
@@ -82,6 +84,7 @@ export default function RemoteBrowserModal({
     if (!open) {
       setStandbyDismissed(false)
       setLaunchError(null)
+      setStoppingStream(false)
     }
   }
   const panelRef = useRef<HTMLDivElement | null>(null)
@@ -92,6 +95,8 @@ export default function RemoteBrowserModal({
   const mountedRef = useRef(true)
   const authPhaseRef = useRef(authPhase)
   const skipNextCloseSyncRef = useRef(false)
+  const openSeqRef = useRef(0)
+  const wasMinimizedRef = useRef(false)
   const togglePrivacyRef = useRef(togglePrivacyMode)
   const onStatusChangeRef = useRef(onStatusChange)
 
@@ -115,14 +120,35 @@ export default function RemoteBrowserModal({
     }
   }, [])
 
+  useEffect(() => {
+    openSeqRef.current += 1
+  }, [open])
+
   const syncRemoteStatus = useCallback(async () => {
     if (!onStatusChangeRef.current) return
     if (!mountedRef.current || authPhaseRef.current !== 'unlocked') return
     const next = await fetchRemoteBrowserStatus()
     if (next && mountedRef.current && authPhaseRef.current === 'unlocked') {
       onStatusChangeRef.current(next)
+      return next
     }
   }, [])
+
+  // 从最小化胶囊展开或再次唤起时核对服务端投屏态：热连接直接复用，若闲置已停流则自动重建 iframe
+  useEffect(() => {
+    const restoring = wasMinimizedRef.current && canStream && !minimized
+    wasMinimizedRef.current = canStream && minimized
+    if (!restoring) return
+    let cancelled = false
+    void syncRemoteStatus().then((fresh) => {
+      if (!cancelled && fresh?.available && fresh.streamingActive === false) {
+        setReloadKey((k) => k + 1)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [canStream, minimized, syncRemoteStatus])
 
   // 卸载或重连时清理挂载在同源 noVNC iframe 上的键盘监听器
   const detachIframeKeyListener = useCallback(() => {
@@ -342,11 +368,14 @@ export default function RemoteBrowserModal({
 
   const handleStopStreamAndClose = useCallback(async () => {
     if (stoppingStream) return
+    const seq = openSeqRef.current
     setStoppingStream(true)
     setStopError(null)
     try {
       const stopped = await stopRemoteBrowserStream()
+      if (seq !== openSeqRef.current) return
       await syncRemoteStatus()
+      if (seq !== openSeqRef.current) return
       if (!stopped) {
         setStopError('停止投屏请求未成功，请检查服务连接后重试，或点击右上角关闭按钮仅收起弹窗。')
         return
@@ -354,7 +383,9 @@ export default function RemoteBrowserModal({
       skipNextCloseSyncRef.current = true
       onClose()
     } finally {
-      setStoppingStream(false)
+      if (mountedRef.current && seq === openSeqRef.current) {
+        setStoppingStream(false)
+      }
     }
   }, [stoppingStream, syncRemoteStatus, onClose])
 
@@ -468,6 +499,7 @@ export default function RemoteBrowserModal({
   }
 
   const idleMinutes = status.idleTimeoutMinutes || 15
+  const streamIdle = status.streamingActive === false
   const sep = status.viewerUrl.includes('?') ? '&' : '?'
   const iframeSrc = `${status.viewerUrl}${sep}_r=${reloadKey}`
   const panelStyle = !fullscreen && customSize
@@ -527,7 +559,7 @@ export default function RemoteBrowserModal({
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
+            <div className="flex max-w-full flex-wrap items-center justify-end gap-1.5 max-sm:[&>button]:gap-0 max-sm:[&>button]:px-2">
               {/* 左侧功能组：全部带清晰中文，低误触 */}
               <Button
                 type="button"
@@ -566,38 +598,40 @@ export default function RemoteBrowserModal({
                 停止投屏
               </Button>
 
-              <span aria-hidden="true" className="mx-1 h-4 w-px bg-slate-200 dark:bg-white/10" />
+              <span aria-hidden="true" className="mx-1 hidden h-4 w-px bg-slate-200 dark:bg-white/10 sm:block" />
 
               {/* 右侧标准窗口控制三联：最小化收起 / 全屏 / 关闭 */}
-              {onMinimizedChange && (
+              <div className="flex items-center gap-1.5">
+                {onMinimizedChange && (
+                  <button
+                    type="button"
+                    onClick={() => onMinimizedChange(true)}
+                    aria-label="收起远程画布到右下角"
+                    title="临时收起到右下角悬浮条（闲置停流后，展开时自动重连）"
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
+                  >
+                    <Minus className="h-3.5 w-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
-                  onClick={() => onMinimizedChange(true)}
-                  aria-label="收起远程画布到右下角"
-                  title="临时收起到右下角悬浮条（保持画布热连接，随时 0 秒展开）"
+                  onClick={() => setFullscreen((f) => !f)}
+                  aria-label={fullscreen ? '退出全屏' : '全屏画布'}
+                  title={fullscreen ? '退出全屏' : '全屏画布'}
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
                 >
-                  <Minus className="h-3.5 w-3.5" />
+                  {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
                 </button>
-              )}
-              <button
-                type="button"
-                onClick={() => setFullscreen((f) => !f)}
-                aria-label={fullscreen ? '退出全屏' : '全屏画布'}
-                title={fullscreen ? '退出全屏' : '全屏画布'}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-foreground hover:bg-muted/60 transition-colors cursor-pointer"
-              >
-                {fullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-              </button>
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label="关闭远程画布"
-                title="关闭画布窗口（释放前端带宽，后台抓岗不受影响，容器投屏待命 15 分钟）"
-                className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label="关闭远程画布"
+                  title="关闭画布窗口（释放前端带宽，后台抓岗不受影响，容器投屏待命 15 分钟）"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-slate-200/80 dark:border-white/10 text-muted-foreground hover:text-rose-600 hover:border-rose-500/35 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -767,12 +801,12 @@ export default function RemoteBrowserModal({
           className="fixed bottom-5 right-5 z-[10045] flex items-center gap-2 rounded-2xl border border-primary/35 bg-white/95 dark:bg-[#161c2a]/95 px-3.5 py-2 shadow-xl backdrop-blur-md"
         >
           <span className="relative flex h-2 w-2 shrink-0">
-            <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${privacyMode ? 'bg-amber-400' : 'bg-emerald-400'}`} />
-            <span className={`relative inline-flex h-2 w-2 rounded-full ${privacyMode ? 'bg-amber-500' : 'bg-emerald-500'}`} />
+            <span className={`absolute inline-flex h-full w-full animate-ping rounded-full opacity-60 ${privacyMode || streamIdle ? 'bg-amber-400' : 'bg-emerald-400'}`} />
+            <span className={`relative inline-flex h-2 w-2 rounded-full ${privacyMode || streamIdle ? 'bg-amber-500' : 'bg-emerald-500'}`} />
           </span>
           <MonitorPlay className="h-4 w-4 text-primary shrink-0" />
           <span className="text-xs font-medium text-foreground max-w-[160px] truncate">
-            {privacyMode ? '远程画布 · 已隐私遮蔽' : title || '远程画布 · 保持中'}
+            {privacyMode ? '远程画布 · 已隐私遮蔽' : streamIdle ? '远程画布 · 已停流' : title || '远程画布 · 保持中'}
           </span>
           <Button
             type="button"
