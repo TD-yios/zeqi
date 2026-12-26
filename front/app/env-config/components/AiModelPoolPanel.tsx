@@ -188,6 +188,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
   // 折叠进阶区（当有 >=2 张卡或用户自定义过路由时自动展开）
   const [advancedOpen, setAdvancedOpen] = useState(false)
   const advancedInitializedRef = useRef(false)
+  const prevProviderCountRef = useRef(0)
   const hasLoadedOnceRef = useRef(false)
   const [advancedTab, setAdvancedTab] = useState<'routes' | 'usage'>('routes')
 
@@ -309,7 +310,10 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
           )
           setAdvancedOpen(nextProviders.length >= 2 || hasCustomRoute)
           advancedInitializedRef.current = true
+        } else if (prevProviderCountRef.current < 2 && nextProviders.length >= 2) {
+          setAdvancedOpen(true)
         }
+        prevProviderCountRef.current = nextProviders.length
       }
     } finally {
       setLoading(false)
