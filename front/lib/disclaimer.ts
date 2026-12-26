@@ -51,7 +51,7 @@ export const DISCLAIMER_SECTIONS: readonly DisclaimerSection[] = [
     num: '04',
     title: '按“现状”提供 · 个人免费禁止商用',
     summary:
-      '依据 PolyForm Noncommercial 1.0.0 开源，个人免费、严禁商用倒卖或套壳；不对平台改版失效、账号风控或自动操作担责。',
+      '源码公开可查，依据 PolyForm Noncommercial 1.0.0 面向个人永久免费、严禁商用倒卖或套壳；不对平台改版失效、账号风控或自动操作担责。',
     detail:
       '本项目依据 PolyForm Noncommercial License 1.0.0 公开源码，个人求职及非商业用途永久免费，严禁未经书面授权用于任何商业用途（包括但不限于倒卖安装包、付费社群/课程捆绑附赠、闭源套壳或搭建收费服务）。本软件按“现状（AS IS）”提供，不作任何明示或默示担保，开发者不对第三方平台页面改版失效、网络波动、账号风控/限流/封禁或用户自行开启自动操作产生的后果承担责任。',
   },

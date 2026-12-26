@@ -101,7 +101,7 @@ export default function SponsorModal({
               支持择栖 · 随缘请喝杯茶
             </h1>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              面向个人求职者永久免费开源，赞赏纯属自愿
+              源码公开可查 · 个人求职永久免费，赞赏纯属自愿
             </p>
           </div>
         </div>

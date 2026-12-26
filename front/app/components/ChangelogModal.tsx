@@ -329,7 +329,7 @@ export default function ChangelogModal({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
-            <Tooltip content="访问择栖 GitHub 开源仓库（查看源码、反馈问题与版本发布）">
+            <Tooltip content="访问择栖 GitHub 源码仓库（查看源码、反馈问题与版本发布）">
               <a
                 href={BRAND.repoUrl}
                 target="_blank"

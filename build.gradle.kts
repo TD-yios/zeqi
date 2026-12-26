@@ -1,5 +1,6 @@
 // Application build, dependency management, and packaging.
 import java.time.LocalDate
+import org.springframework.boot.gradle.tasks.bundling.BootJar
 import org.springframework.boot.gradle.tasks.run.BootRun
 import org.gradle.language.jvm.tasks.ProcessResources
 
@@ -77,6 +78,24 @@ tasks.withType<JavaCompile> {
 // 让 bootJar 里带上 build-info（可在 Actuator /info 里看到）
 springBoot {
     buildInfo()
+}
+
+// 将 LICENSE 与 NOTICE 随包编入 JAR 内部 META-INF/ 及 MANIFEST.MF，
+// 提高剥离外层声明后的清除成本并保留来源核验线索。
+tasks.named<BootJar>("bootJar") {
+    from(layout.projectDirectory.file("LICENSE")) { into("META-INF") }
+    from(layout.projectDirectory.file("NOTICE")) { into("META-INF") }
+    manifest {
+        attributes(
+            "Implementation-Title" to "ZeQi",
+            "Implementation-Version" to project.version.toString(),
+            "Implementation-Vendor" to "banbanzhige",
+            "Implementation-URL" to "https://github.com/banbanzhige/zeqi",
+            "License" to "PolyForm-Noncommercial-1.0.0",
+            "License-URL" to "https://polyformproject.org/licenses/noncommercial/1.0.0",
+            "Required-Notice" to "Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi)"
+        )
+    }
 }
 
 // ---------------------------------------------------------------------------

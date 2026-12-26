@@ -619,7 +619,7 @@ export default function Sidebar({
         collapsed ? 'w-[72px]' : 'w-60'
       }`}
     >
-      {/* 1. 极简品牌头 + 开源徽章 + 在线状态胶囊 + 一键折叠 */}
+      {/* 1. 极简品牌头 + GitHub 源码入口 + 在线状态胶囊 + 一键折叠 */}
       <div
         className={`shrink-0 border-b border-slate-200/75 dark:border-white/10 ${
           collapsed ? 'flex flex-col items-center gap-2 px-2 py-3.5' : 'px-3.5 py-3.5'
@@ -642,12 +642,12 @@ export default function Sidebar({
             </Tooltip>
             <PresenceStatusBadge collapsed />
             <div className="flex flex-col items-center gap-1 shrink-0">
-              <Tooltip content="访问择栖 GitHub 开源仓库（免费开源 · 欢迎 Star）" side="right">
+              <Tooltip content="访问择栖 GitHub 源码仓库（源码公开 · 个人免费 · 欢迎 Star）" side="right">
                 <a
                   href={BRAND.repoUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  aria-label="访问择栖 GitHub 开源仓库"
+                  aria-label="访问择栖 GitHub 源码仓库"
                   className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-primary transition-colors"
                 >
                   <svg
@@ -730,17 +730,17 @@ export default function Sidebar({
               </div>
             </div>
 
-            {/* 第二行：品牌标语 + 无边框极简 GitHub 开源微链 */}
+            {/* 第二行：品牌标语 + 无边框极简 GitHub 源码微链 */}
             <div className="flex items-center justify-between gap-2">
               <span className="truncate text-[11px] tracking-wide text-slate-500 dark:text-slate-400">
                 {BRAND.slogan}
               </span>
-              <Tooltip content="访问择栖 GitHub 开源仓库（免费开源 · 欢迎 Star）" side="right">
+              <Tooltip content="访问择栖 GitHub 源码仓库（源码公开 · 个人免费 · 欢迎 Star）" side="right">
                 <a
                   href={BRAND.repoUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  aria-label="访问择栖 GitHub 开源仓库"
+                  aria-label="访问择栖 GitHub 源码仓库"
                   className="group/gh inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-400 dark:text-slate-500 hover:text-primary transition-colors leading-none"
                 >
                   <svg

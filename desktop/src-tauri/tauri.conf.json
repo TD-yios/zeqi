@@ -16,6 +16,8 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "banbanzhige",
+    "copyright": "Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi) - PolyForm Noncommercial 1.0.0",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

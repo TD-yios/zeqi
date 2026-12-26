@@ -417,6 +417,7 @@ cat > "$CONTENTS/Info.plist" <<PLIST
   <key>CFBundleIconFile</key><string>icon.icns</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright (c) 2026 banbanzhige (https://github.com/banbanzhige/zeqi) - PolyForm Noncommercial 1.0.0</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <!-- macOS 通过 ~/Library/Application Support/ZeQi/overlay/ 包外版本化覆层支持应用内热更新；桌面壳与后端全程严禁修改 .app 包内任何文件 -->

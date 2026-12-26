@@ -261,7 +261,8 @@ COPY gradle/ ./gradle/
 RUN chmod +x ./gradlew \
     && ./gradlew dependencies --no-daemon || true
 
-# 拷贝源码、模板脱敏脚本与前端静态产物
+# 拷贝源码、许可声明、模板脱敏脚本与前端静态产物
+COPY LICENSE NOTICE ./
 COPY src/ ./src/
 COPY scripts/BuildCleanTemplateDb.java ./scripts/BuildCleanTemplateDb.java
 COPY --from=frontend-builder /workspace/src/main/resources/dist ./src/main/resources/dist

@@ -17,7 +17,7 @@
   <a href="#platforms"><img src="https://img.shields.io/badge/%E8%81%9A%E5%90%88%E5%B9%B3%E5%8F%B0-7%20%E5%A4%A7%E6%8B%9B%E8%81%98%E6%BA%90-1F6460?style=flat&labelColor=EAF4F1" alt="聚合平台 · 7 大招聘源" /></a>
   <a href="#value-3"><img src="https://img.shields.io/badge/%E8%B9%B2%E5%A5%BD%E5%B2%97%E4%BD%8D-%E8%87%AA%E5%8A%A8%E6%89%93%E5%88%86%E6%8B%A9%E4%BC%98%E6%8E%A8-1F6460?style=flat&labelColor=EAF4F1" alt="蹲好岗位 · 自动打分择优推" /></a>
   <a href="#value-4"><img src="https://img.shields.io/badge/AI%20%E5%8F%82%E8%B0%8B-%E5%85%A8%E6%B5%81%E7%A8%8B%E8%BE%85%E5%8A%A9%E5%86%B3%E7%AD%96-B94735?style=flat&labelColor=EAF4F1" alt="AI 参谋 · 全流程辅助决策" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/%E5%BC%80%E6%BA%90%E5%8D%8F%E8%AE%AE-%E4%B8%AA%E4%BA%BA%E6%B0%B8%E4%B9%85%E5%85%8D%E8%B4%B9-1F6460?style=flat&labelColor=EAF4F1" alt="开源协议 · 个人永久免费" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/%E6%BA%90%E7%A0%81%E5%85%AC%E5%BC%80-%E4%B8%AA%E4%BA%BA%E6%B0%B8%E4%B9%85%E5%85%8D%E8%B4%B9-1F6460?style=flat&labelColor=EAF4F1" alt="源码公开 · 个人永久免费" /></a>
 </p>
 
 <p align="center">
@@ -432,7 +432,7 @@
 
 ## <img src="doc/assets/icons/bird.svg" width="22" height="22" alt="" />&nbsp;&nbsp;支持择栖 · 随缘请喝杯茶
 
-择栖面向个人求职者**永久免费开源**。如果你正在求职、手头正紧，完全不必破费——安心用它少走弯路、早日拿到心仪 Offer，就是对项目最好的回馈。
+择栖全部**源码公开可查**，面向个人求职者**永久免费**（仅禁止未经授权商用与倒卖）。如果你正在求职、手头正紧，完全不必破费——安心用它少走弯路、早日拿到心仪 Offer，就是对项目最好的回馈。
 
 如果择栖帮你省下了不少刷岗精力，或等你顺利上岸、手头宽裕时，欢迎随缘请作者喝杯茶，分担一点日常高频迭代研发的 **AI 算力（Token）消耗**与**域名及基础公益服务开销**：
 

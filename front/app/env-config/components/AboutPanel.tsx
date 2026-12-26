@@ -562,13 +562,13 @@ export default function AboutPanel() {
 
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
           <div className="min-w-0 space-y-0.5">
-            <div className="text-sm font-medium text-slate-900 dark:text-slate-100">许可协议与开源致谢</div>
+            <div className="text-sm font-medium text-slate-900 dark:text-slate-100">许可协议与第三方开源致谢</div>
             <div className="text-xs text-slate-500 dark:text-slate-400">
-              {BRAND.licenseName} · 个人求职与非商业用途免费开源
+              源码公开可查 · 个人求职永久免费（{BRAND.licenseName} 非商用许可）
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <a
               href={`${BRAND.repoUrl}/blob/main/LICENSE`}
               target="_blank"
@@ -576,6 +576,14 @@ export default function AboutPanel() {
               className="inline-flex h-8 items-center rounded-full border border-slate-200/90 dark:border-white/12 bg-slate-50/80 dark:bg-white/[0.05] px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
             >
               查看协议
+            </a>
+            <a
+              href={`${BRAND.repoUrl}/blob/main/NOTICE`}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-8 items-center rounded-full border border-slate-200/90 dark:border-white/12 bg-slate-50/80 dark:bg-white/[0.05] px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition-colors"
+            >
+              权利与商用声明
             </a>
             <a
               href={`${BRAND.repoUrl}/blob/main/THIRD_PARTY_NOTICES.md`}
@@ -608,7 +616,7 @@ export default function AboutPanel() {
           className={`${cardSurface} group flex flex-col items-center justify-center gap-1.5 px-6 py-7 text-center hover:border-primary/35 hover:shadow-sm transition-all`}
         >
           <GitHubIcon className="h-5 w-5 text-slate-700 dark:text-slate-200 group-hover:text-primary transition-colors" />
-          <span className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">开源仓库</span>
+          <span className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">公开源码仓库</span>
           <span className="text-xs text-slate-500 dark:text-slate-400">{BRAND.author}/zeqi</span>
         </a>
 
