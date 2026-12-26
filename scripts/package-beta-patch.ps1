@@ -81,7 +81,9 @@ function Parse-BaseSemver([string]$Ver) {
     return $null
 }
 
-function Resolve-SelfTestBase([string]$Requested, [string]$CurrentDistDir, [string]$TargetVersion) {
+function Resolve-SelfTestBase(
+    [string]$Requested, [string]$CurrentDistDir, [string]$TargetVersion, [string]$MinimumVersion
+) {
     if ($Requested -and $Requested.Trim()) {
         $abs = [IO.Path]::GetFullPath($Requested.Trim())
         Assert-NoReparsePoint $abs
@@ -97,6 +99,9 @@ function Resolve-SelfTestBase([string]$Requested, [string]$CurrentDistDir, [stri
         return $null
     }
 
+    # 与安装脚本 Test-ZeqiSourceVersionEligible 的基础版本范围保持一致。
+    $minimumBase = [version]($MinimumVersion.Split('-')[0])
+    $targetBase = [version]($TargetVersion.Split('-')[0])
     $candidates = New-Object System.Collections.Generic.List[object]
     foreach ($dir in (Get-ChildItem -LiteralPath $parentDist -Directory -ErrorAction SilentlyContinue)) {
         if ($dir.FullName -ieq $CurrentDistDir) { continue }
@@ -105,11 +110,14 @@ function Resolve-SelfTestBase([string]$Requested, [string]$CurrentDistDir, [stri
         if ($verStr -ceq $TargetVersion) { continue }
         $parsed = Parse-BaseSemver $verStr
         if (-not $parsed) { continue }
-        if ($parsed.Major -lt 1 -or ($parsed.Major -eq 1 -and $parsed.Minor -lt 2)) { continue }
+        $candidateBase = [version]($verStr.Split('-')[0])
+        if ($candidateBase -lt $minimumBase -or $candidateBase -gt $targetBase) { continue }
+        $isStable = [string]::IsNullOrEmpty($parsed.PreRelease)
+        # 同号正式版不能回退到本次预发布版，继续寻找可用的旧版。
+        if ($candidateBase -eq $targetBase -and $isStable) { continue }
         $portable = Join-Path $dir.FullName 'ZeQi-Portable-Full'
         if ((Test-Path -LiteralPath (Join-Path $portable 'ZeQi.exe') -PathType Leaf) -and
             (Test-Path -LiteralPath (Join-Path $portable 'app\zeqi.jar') -PathType Leaf)) {
-            $isStable = [string]::IsNullOrEmpty($parsed.PreRelease)
             $candidates.Add([pscustomobject]@{
                 PortableDir = $portable
                 Version     = $verStr
@@ -494,7 +502,7 @@ try {
     Write-Host "已写入校验文件  ：$ShaPath ($ZipHash)" -ForegroundColor Green
 
     if (-not $SkipSelfTest) {
-        $BaseDir = Resolve-SelfTestBase -Requested $SelfTestBaseDir -CurrentDistDir $ResolvedDistRoot -TargetVersion $AppVersion
+        $BaseDir = Resolve-SelfTestBase -Requested $SelfTestBaseDir -CurrentDistDir $ResolvedDistRoot -TargetVersion $AppVersion -MinimumVersion $MinFromVersion
         if (-not $BaseDir) {
             Write-Host '[提示] 未在同级发布目录找到可用于演练的旧版本 ZeQi-Portable-Full，已跳过安装/回退自测（可通过 -SelfTestBaseDir 指定）。' -ForegroundColor DarkYellow
         } else {
