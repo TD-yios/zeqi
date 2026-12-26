@@ -18,7 +18,8 @@
      3. **敏感文件不入库**：数据库（`db/`、`*.db`）、浏览器登录态（`browser-data*/`、`browser-ui-data/`）、Cookie、API Key、简历原文与本机绝对路径一律不得提交；
      4. **严守零编造**：AI 生成的简历改写建议、面试反问、沟通草稿与背调结论必须基于用户真实经历与可核验证据，缺证据诚实标注未知，严禁凭空编造；
      5. **0-Key 可用与隐私遮蔽**：规则评分、采集、行情与推送等基础能力须在未配置大模型 API Key 时独立可用；前端新增展示简历、薪资、公司备注或密钥的区域须适配全局 `Alt + P` 隐私遮蔽（`privacy-mask` / `privacy-mask-strong`）；
-     6. **平台解耦与轻量克制**：新增通用决策能力优先基于平台无关抽象；监控复扫老岗严禁修改 `updated_at`；新增个人业务表严禁加入 `scripts/BuildCleanTemplateDb.java` 的模板库白名单；避免引入重量级第三方依赖，保护便携包体积。
+     6. **平台解耦与轻量克制**：新增通用决策能力优先基于平台无关抽象；监控复扫老岗严禁修改 `updated_at`；新增个人业务表严禁加入 `scripts/BuildCleanTemplateDb.java` 的模板库白名单；避免引入重量级第三方依赖，保护便携包体积；
+     7. **聚焦真问题、克制防御复杂度**：优先解决真实用户高频痛点、可复现缺陷与测试稳定性问题，避免为极端合成样例堆叠冗长正则或过重状态机，不弱化面向普通求职者的清晰引导文案；对包含核心价值但与主干冲突或改动偏重的 PR，维护者可能会精炼摘取核心修复落盘并保留 `Co-authored-by` 署名致谢。
    - 提交前运行最小验证清单（与 `.github/workflows/ci.yml` 保持一致）：
      - 后端单测：`.\gradlew.bat test -x buildFrontend --offline --no-daemon`（Linux/macOS 用 `./gradlew`；首次构建或 CI 不带 `--offline` 以拉取依赖）
      - 前端类型检查与静态构建（CI 门禁）：`cd front && node node_modules/typescript/bin/tsc --noEmit && node node_modules/next/dist/bin/next build`
