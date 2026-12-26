@@ -86,8 +86,11 @@ class CrossPlatformMetadataAndScoringTest {
                     .get(ScoringModels.DIM_LOCATION_FIT).getScore(), mode);
         }
 
-        // 英文前置/后置否定（含弯引号与复数名词）不得误判为全远程或混合办公
+        // 英文前置/后置否定（含弯引号与复数名词）及中文「不支持完全远程办公」不得误判为全远程或混合办公
         for (String negatedJd : List.of(
+                "不支持完全远程办公，需到岗",
+                "不支持100%远程办公，需到岗",
+                "不提供 100％ 远程工作，需到岗",
                 "We do not support fully remote work. On-site only.",
                 "We don't offer fully remote roles.",
                 "We don\u2019t offer fully remote work.",

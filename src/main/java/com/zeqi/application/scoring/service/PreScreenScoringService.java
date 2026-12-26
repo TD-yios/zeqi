@@ -24,6 +24,7 @@ import org.springframework.transaction.support.TransactionSynchronizationManager
 import org.springframework.transaction.support.TransactionTemplate;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.Duration;
 import java.time.LocalDateTime;
 import java.util.*;
@@ -1148,17 +1149,15 @@ public class PreScreenScoringService {
         }
         if (rules.isVetoBelowFloorSalary() && profile.getHardFloorSalaryK() != null && profile.getHardFloorSalaryK() > 0) {
             if (salaryInfo != null && salaryInfo.maxK != null) {
+                double actualMaxK = salaryInfo.exactMaxK != null ? salaryInfo.exactMaxK : salaryInfo.maxK;
                 if (salaryInfo.dailyQuoted) {
                     // 日薪实习岗仅在「纯实习」轨道下才套用该轨道明确配置的底薪红线，防止全职/混合轨道的月薪底线一票否决正常实习岗
-                    if (JobNatureClassifier.isPureIntern(profile)) {
-                        double dailyMaxK = salaryInfo.exactMaxK != null ? salaryInfo.exactMaxK : salaryInfo.maxK;
-                        if (dailyMaxK < profile.getHardFloorSalaryK()) {
-                            reasons.add(String.format("日薪上限(%s，约折合%.1fK/月)低于底薪红线(%dK)",
-                                    safe(job.getSalary()), dailyMaxK, profile.getHardFloorSalaryK()));
-                        }
+                    if (JobNatureClassifier.isPureIntern(profile) && actualMaxK < profile.getHardFloorSalaryK()) {
+                        reasons.add(String.format("日薪上限(%s，约折合%.1fK/月)低于底薪红线(%dK)",
+                                safe(job.getSalary()), actualMaxK, profile.getHardFloorSalaryK()));
                     }
-                } else if (salaryInfo.maxK < profile.getHardFloorSalaryK()) {
-                    reasons.add("薪资上限(" + salaryInfo.maxK + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
+                } else if (actualMaxK < profile.getHardFloorSalaryK()) {
+                    reasons.add("薪资上限(" + formatSalaryK(actualMaxK) + "K)低于底薪红线(" + profile.getHardFloorSalaryK() + "K)");
                 }
             }
         }
@@ -1784,12 +1783,14 @@ public class PreScreenScoringService {
             return unknownDimension(ScoringModels.DIM_SALARY_FIT, "尚未设置期望月薪区间，暂不评价薪资匹配度");
         }
         double minExp = hasMin ? rawMin : 0;
-        double maxExp = hasMax ? Math.max(minExp, rawMax) : Math.max(minExp + 5.0, minExp * 1.4);
+        double maxExp = hasMax ? Math.max(minExp, rawMax) : Math.max(minExp + 5.0, minExp * 7 / 5);
         Integer hardFloor = profile.getHardFloorSalaryK();
-        double floor = hardFloor != null && hardFloor > 0 ? hardFloor : (hasMin ? Math.max(1.0, minExp * 0.8) : 0);
+        double floor = hardFloor != null && hardFloor > 0 ? hardFloor : (hasMin ? Math.max(1.0, minExp * 4 / 5) : 0);
 
-        // 折算月均（把 14/15/16 薪折入等价月薪 K）
-        double effectiveMonthlyK = info.medianK * (info.months != null ? info.months : 12) / 12.0;
+        // 按年包（元）折算月均，避免 24万/年·13薪 除后再乘产生浮点精度掉档
+        double effectiveMonthlyK = (info.annualTotal != null && info.annualTotal > 0)
+                ? info.annualTotal / 12_000.0
+                : info.medianK * (info.months != null ? info.months : 12) / 12.0;
         double score;
         String bandNote;
 
@@ -1816,15 +1817,19 @@ public class PreScreenScoringService {
             bandNote = "略低于期望下限";
         }
 
-        // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分
+        // 宽薪资跨度只在本维度内部折价，绝不在 riskPenalty 重复扣分（整数交叉比消除 1.8x 浮点误差）
         String spreadNote = "";
+        int months = info.months != null && info.months > 0 ? info.months : 12;
         double spreadMin = info.exactMinK != null ? info.exactMinK : (info.minK != null ? info.minK : 0.0);
         double spreadMax = info.exactMaxK != null ? info.exactMaxK : (info.maxK != null ? info.maxK : 0.0);
-        if (spreadMin > 0 && (spreadMax / spreadMin) >= 1.8) {
+        boolean wideSpread = info.dailyQuoted && info.dailyMinYuan != null && info.dailyMaxYuan != null
+                ? (info.dailyMinYuan > 0 && (long) info.dailyMaxYuan * 5L >= (long) info.dailyMinYuan * 9L)
+                : (spreadMin > 0 && Math.round(spreadMax * 1000 * months) * 5L >= Math.round(spreadMin * 1000 * months) * 9L);
+        if (wideSpread) {
             score -= 8.0;
             String rangeDesc = info.dailyQuoted && info.dailyMinYuan != null && info.dailyMaxYuan != null
                     ? info.dailyMinYuan + "-" + info.dailyMaxYuan + "元/天"
-                    : info.minK + "-" + info.maxK + "K";
+                    : formatSalaryK(spreadMin) + "-" + formatSalaryK(spreadMax) + "K";
             spreadNote = "；薪资跨度偏宽(" + rangeDesc + ")，已折价8分";
         }
 
@@ -1835,10 +1840,17 @@ public class PreScreenScoringService {
         return scoredDimension(ScoringModels.DIM_SALARY_FIT, finalScore, "HIGH", reason);
     }
 
+    private static String formatSalaryK(double value) {
+        return BigDecimal.valueOf(value).setScale(1, RoundingMode.DOWN).stripTrailingZeros().toPlainString();
+    }
+
     private static final String NON_WORK_REMOTE_SUFFIX =
             "(?![ \\t]*(?:进行|参加|完成)?[ \\t]*(?:视频面试|面试|笔试|技术支持|协助|运维|控制|监控))";
+    private static final String CN_FULL_REMOTE =
+            "(?:全|纯|完全|100[ \\t]*[%％])[ \\t]*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX;
+    // 先消费完整短语，避免从“不支持完全远程办公”中间重新匹配“全远程”而丢失否定词
     private static final Pattern REMOTE_WORK_PATTERN = Pattern.compile(
-            "(?:远程办公|居家办公|远程工作|(?:全|纯|可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
+            CN_FULL_REMOTE + "|(?:远程办公|居家办公|远程工作|(?:可|支持)远程)" + NON_WORK_REMOTE_SUFFIX + "|\\b(?i:wfh)\\b");
     private static final Pattern HYBRID_WORK_PATTERN = Pattern.compile(
             "(?<!(?:cloud|multi|plug-in|plugin)-)\\bhybrid\\b(?![ \\t-]+(?:"
                     + "(?:video[ \\t]+)?(?:interview|screening|test|assessment)s?"
@@ -1851,7 +1863,7 @@ public class PreScreenScoringService {
                     + "|event|events|conference|conferences|meeting|meetings|classroom|learning|training"
                     + ")\\b)");
     private static final Pattern FULL_REMOTE_WORK_PATTERN = Pattern.compile(
-            "(?:全|纯|完全|100[ \\t]*[%％])[ \\t]*远程(?:办公|工作)?+" + NON_WORK_REMOTE_SUFFIX
+            CN_FULL_REMOTE
                     + "|\\b(?:fully[ -]+|100[ \\t]*%[ \\t]*)remote\\b"
                     + "(?![ \\t]+(?:video[ \\t]+)?(?:interview|screening|test|assessment|technical[ \\t]+support))");
     private static final String EN_REMOTE_VERB =

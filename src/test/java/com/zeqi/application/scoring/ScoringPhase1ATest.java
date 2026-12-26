@@ -29,6 +29,8 @@ import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.sqlite.SQLiteDataSource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
@@ -379,6 +381,65 @@ class ScoringPhase1ATest {
         assertEquals(96.0, stored.getTotalScore());
         assertEquals("S", stored.getGrade());
         verify(mockMapper, times(1)).updateById(stored);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"20K,74", "24万/年,74", "24万/年·13薪,74", "36万/年·13薪,90"})
+    void equivalentAnnualPayUsesTheSameSalaryBand(String quote, double expected) {
+        var rules = new HardVetoRules();
+        rules.setVetoBelowFloorSalary(false);
+        var profile = PreferenceProfileDto.builder().expectedSalaryMinK(20).expectedSalaryMaxK(30)
+                .hardFloorSalaryK(20).hardVetoRules(rules).build();
+        var job = new BossJobDataEntity();
+        job.setSalary(quote);
+        var evaluation = new PreScreenScoringService(null, null).evaluateSingleBossJob(
+                job, profile, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var salary = PreScreenScoringService.parseDimensions(evaluation.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(expected, salary.getScore(), salary.getReason());
+    }
+
+    @Test
+    void salaryAtDerivedFloorAndExactMonthlyBoundsAvoidRoundingDrift() {
+        var scorer = new PreScreenScoringService(null, null);
+
+        // 1. 推导底薪 24 * 0.8 = 19.2K 恰好达底薪线时不得因浮点误差落入低于底薪预期
+        var derivedProf = PreferenceProfileDto.builder().expectedSalaryMinK(24).expectedSalaryMaxK(30).build();
+        var job192 = new BossJobDataEntity();
+        job192.setSalary("19.2K");
+        var eval192 = scorer.evaluateSingleBossJob(job192, derivedProf, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+        var sal192 = PreScreenScoringService.parseDimensions(eval192.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+        assertEquals(46.0, sal192.getScore(), sal192.getReason());
+        assertTrue(sal192.getReason().contains("略低于期望下限"), sal192.getReason());
+
+        // 2. 底薪红线 8K 必须拦截 7500元/月 与 6000-7999元/月，放行 8000元/月
+        var floorProf = PreferenceProfileDto.builder().hardFloorSalaryK(8).hardVetoRules(new HardVetoRules()).build();
+        for (String[] tc : new String[][]{{"7500元/月", "7.5K"}, {"6000-7999元/月", "7.9K"}}) {
+            var lowJob = new BossJobDataEntity();
+            lowJob.setSalary(tc[0]);
+            lowJob.setJobDescription("负责产品与运营");
+            var evalLow = scorer.evaluateSingleBossJob(lowJob, floorProf, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+            var blockReasons = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                    lowJob, floorProf, Set.of(), Set.of(), Set.of(), Set.of());
+            String expectedMsg = "薪资上限(" + tc[1] + ")低于底薪红线(8K)";
+            assertEquals(1, evalLow.getVetoTriggered(), evalLow.getVetoReasonsJson());
+            assertTrue(blockReasons.contains(expectedMsg), blockReasons.toString());
+        }
+        var okJob = new BossJobDataEntity();
+        okJob.setSalary("8000元/月");
+        okJob.setJobDescription("负责产品与运营");
+        assertEquals(0, scorer.evaluateSingleBossJob(okJob, floorProf, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now()).getVetoTriggered());
+
+        // 3. 1.8 倍宽薪资跨度按原始未取整上下限精确判定
+        var spreadProf = PreferenceProfileDto.builder().expectedSalaryMinK(10).expectedSalaryMaxK(20).build();
+        for (Object[] tc : new Object[][]{
+                {"7.5-13.5K", true}, {"7.4-13K", false}, {"9-16.2K", true},
+                {"9000-16199元/月", false}, {"11-19.8万/年·13薪", true}}) {
+            var sJob = new BossJobDataEntity();
+            sJob.setSalary((String) tc[0]);
+            var evalS = scorer.evaluateSingleBossJob(sJob, spreadProf, Set.of(), Set.of(), Set.of(), null, LocalDateTime.now());
+            var salS = PreScreenScoringService.parseDimensions(evalS.getDimensionScoresJson()).get(ScoringModels.DIM_SALARY_FIT);
+            assertEquals(tc[1], salS.getReason().contains("跨度偏宽"), tc[0] + " => " + salS.getReason());
+        }
     }
 
     @Test
