@@ -826,9 +826,9 @@ class DeliveryJournalTest {
         ReflectionTestUtils.setField(queue, "coordinator", coordinator);
         queue.recoverJournal();
         try {
-            var itemA = queue.enqueue("boss", "mix_img_item_a", item(801));
-            queue.enqueue("boss", "mix_img_item_b", item(802));
-            queue.enqueue("boss", "mix_img_item_c", item(803));
+            // A 可以立即完成。一次提交三个岗位，保证 B、C 与 A 属于同一批次。
+            var batch = queue.startBatch("boss", List.of(item(801), item(802), item(803)), "mix_img_batch");
+            var itemA = batch.items().getFirst();
             assertTimeoutPreemptively(Duration.ofSeconds(6), () -> {
                 while ("RUNNING".equals(queue.getStatus("boss").state())) Thread.sleep(10);
             });
