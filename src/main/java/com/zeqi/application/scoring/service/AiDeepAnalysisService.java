@@ -6,6 +6,8 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.Phase3Models;
 import com.zeqi.application.scoring.dto.Phase3Models.*;
@@ -89,8 +91,17 @@ public class AiDeepAnalysisService {
     @Autowired(required = false)
     private JobIntelService jobIntelService;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
+    private volatile boolean customCallerInjected;
+
     public void setJobIntelServiceForTesting(JobIntelService jobIntelService) {
         this.jobIntelService = jobIntelService;
+    }
+
+    public void setRouteResolverServiceForTesting(AiRouteResolverService routeResolverService) {
+        this.routeResolverService = routeResolverService;
     }
 
     public void setAdapterRegistry(PlatformJobAdapterRegistry adapterRegistry) {
@@ -172,12 +183,16 @@ public class AiDeepAnalysisService {
         this.evaluationMapper = evaluationMapper;
         this.companyResearchService = companyResearchService;
         this.webSearchService = webSearchService;
-        this.llmCaller = aiService != null ? aiService::sendChatCompletion : null;
+        this.llmCaller = aiService != null
+                ? (sys, usr, expectJson, timeout) -> aiService.sendChatCompletion(AiScene.DEEP_ANALYSIS, sys, usr, expectJson, timeout)
+                : null;
+        this.customCallerInjected = false;
     }
 
     /** 便于单元测试注入自定义 LLM 桩 */
     public void setLlmCallerForTesting(LlmCaller caller) {
         this.llmCaller = caller;
+        this.customCallerInjected = (caller != null);
     }
 
     public void setJobChangeLogService(JobChangeLogService jobChangeLogService) {
@@ -189,10 +204,7 @@ public class AiDeepAnalysisService {
     }
 
     public boolean isAiConfigured() {
-        if (configService == null) return false;
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.DEEP_ANALYSIS);
     }
 
     /**
@@ -714,8 +726,11 @@ public class AiDeepAnalysisService {
         String userPrompt = buildResumeTailorUserPrompt(job, resumeFacts, sanitizedResume, structuredProjects, eval,
                 useStageOneDetails ? stage1Signals : null, useStageOneDetails ? redFlags : List.of());
 
-        AiService.AiChatResult chatResult = llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
-        JSONObject root = parseOrRepairJson(chatResult.content(), "简历微调方案", AiDeepAnalysisService::validateResumeTailor);
+        AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
+                ? aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS)
+                : llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
+        JSONObject root = parseOrRepairJson(chatResult.content(), "简历微调方案",
+                AiDeepAnalysisService::validateResumeTailor, AiScene.RESUME_OPTIMIZE);
 
         LocalDateTime now = LocalDateTime.now();
         ResumeTailorPackDto pack = parseResumeTailorResponse(root, chatResult.modelUsed(), now);
@@ -831,6 +846,10 @@ public class AiDeepAnalysisService {
     }
 
     private JSONObject parseOrRepairJson(String rawContent, String reportName, Consumer<JSONObject> validate) {
+        return parseOrRepairJson(rawContent, reportName, validate, AiScene.DEEP_ANALYSIS);
+    }
+
+    private JSONObject parseOrRepairJson(String rawContent, String reportName, Consumer<JSONObject> validate, AiScene scene) {
         try {
             JSONObject parsed = AiService.extractJsonObject(rawContent);
             validate.accept(parsed);
@@ -841,7 +860,9 @@ public class AiDeepAnalysisService {
             String repairUser = "请将以下" + reportName + "输出修复为单个 JSON 对象。保留原有业务内容，禁止补造缺失的评分、经历或证据。只返回 JSON。\n\n"
                     + truncate(rawContent, 12000);
             try {
-                AiService.AiChatResult repaired = llmCaller.call(repairSys, repairUser, true, 60);
+                AiService.AiChatResult repaired = (!customCallerInjected && aiService != null && scene != null)
+                        ? aiService.sendChatCompletion(scene, repairSys, repairUser, true, 60)
+                        : llmCaller.call(repairSys, repairUser, true, 60);
                 JSONObject parsed = AiService.extractJsonObject(repaired.content());
                 validate.accept(parsed);
                 return parsed;

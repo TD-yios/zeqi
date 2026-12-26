@@ -129,10 +129,11 @@ type Props = {
 }
 
 const LLM_PROVIDER_PRESETS = [
-  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat' },
-  { id: 'qwen', label: '通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
-  { id: 'zhipu', label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4-plus' },
-  { id: 'moonshot', label: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
+  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', protocol: 'OPENAI_COMPAT' as const },
+  { id: 'qwen', label: '通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', protocol: 'OPENAI_COMPAT' as const },
+  { id: 'zhipu', label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.5', protocol: 'OPENAI_COMPAT' as const },
+  { id: 'moonshot', label: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', protocol: 'OPENAI_COMPAT' as const },
+  { id: 'ollama', label: '本地 Ollama（免 Key）', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b', protocol: 'OLLAMA' as const },
 ] as const
 
 const FALLBACK_PRESETS: ScoringPresetOption[] = [
@@ -245,14 +246,31 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   }
 }
 
-  // Step 1: 大模型 API 配置（支持 0-Key 跳过）
+  // Step 1: 大模型 API 配置（统一接入 T-31 模型池，全掩码零明文回传，支持 0-Key 跳过与本地 Ollama 免密）
+  const [primaryProviderId, setPrimaryProviderId] = useState<string | null>(null)
+  const [primaryProviderVersion, setPrimaryProviderVersion] = useState<number | null>(null)
+  const [primaryProviderMeta, setPrimaryProviderMeta] = useState<{
+    name?: string
+    proxyMode?: string
+    proxyUrl?: string
+    reasoningEffort?: string
+    capabilities?: Record<string, unknown>
+    currency?: string
+    inputPricePer1m?: number | null
+    outputPricePer1m?: number | null
+    allowAsFallback?: boolean
+    enabled?: boolean
+  } | null>(null)
+  const [aiProtocol, setAiProtocol] = useState<'OPENAI_COMPAT' | 'OLLAMA'>('OPENAI_COMPAT')
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
+  const [savedApiKeyMasked, setSavedApiKeyMasked] = useState('')
+  const [hasSavedApiKey, setHasSavedApiKey] = useState(false)
   const [model, setModel] = useState('')
-  const [savedAiSnapshot, setSavedAiSnapshot] = useState<{ baseUrl: string; apiKey: string; model: string }>({
+  const [savedAiSnapshot, setSavedAiSnapshot] = useState<{ baseUrl: string; model: string; protocol: 'OPENAI_COMPAT' | 'OLLAMA' }>({
     baseUrl: '',
-    apiKey: '',
     model: '',
+    protocol: 'OPENAI_COMPAT',
   })
   const [showApiKey, setShowApiKey] = useState(false)
   const [aiConfigured, setAiConfigured] = useState(false)
@@ -469,8 +487,8 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const refreshWizardData = useCallback(async () => {
     try {
       const autoSeq = autoSyncSavingRef.current ? -1 : ++autoSyncSeqRef.current
-      const [cfgRes, resumeRes, trackRes, profRes, autoSyncRes, blacklistRes] = await Promise.allSettled([
-        fetch(`${API_BASE}/api/config`, { cache: 'no-store' }).then((r) => r.json()),
+      const [routingRes, resumeRes, trackRes, profRes, autoSyncRes, blacklistRes] = await Promise.allSettled([
+        fetch(`${API_BASE}/api/ai/routing/overview`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/resumes`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' }).then((r) => r.json()),
         fetch(`${API_BASE}/api/scoring/profile`, { cache: 'no-store' }).then((r) => r.json()),
@@ -478,20 +496,40 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
         fetch(`${API_BASE}/api/boss/config/blacklist`, { cache: 'no-store' }).then((r) => r.json()),
       ])
 
-      if (cfgRes.status === 'fulfilled' && cfgRes.value?.success && cfgRes.value.data) {
-        const d = cfgRes.value.data as Record<string, string>
-        const b = (d.BASE_URL || '').trim()
-        const k = (d.API_KEY || '').trim()
-        const m = (d.MODEL || '').trim()
-        setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+      if (routingRes.status === 'fulfilled' && routingRes.value?.success) {
+        const list = Array.isArray(routingRes.value.providers) ? routingRes.value.providers : []
+        const primary = list.find((p: { primary?: boolean }) => p?.primary) ?? list[0] ?? null
+        const b = String(primary?.baseUrl || '').trim()
+        const m = String(primary?.defaultModel || '').trim()
+        const proto: 'OPENAI_COMPAT' | 'OLLAMA' = primary?.protocol === 'OLLAMA' ? 'OLLAMA' : 'OPENAI_COMPAT'
+        const hasKey = Boolean(primary?.hasApiKey)
+        const masked = String(primary?.apiKeyMasked || '')
+        setPrimaryProviderId(primary?.id ?? null)
+        setPrimaryProviderVersion(typeof primary?.version === 'number' ? primary.version : null)
+        setPrimaryProviderMeta(primary ? {
+          name: typeof primary.name === 'string' ? primary.name : undefined,
+          proxyMode: typeof primary.proxyMode === 'string' ? primary.proxyMode : undefined,
+          proxyUrl: typeof primary.proxyUrl === 'string' ? primary.proxyUrl : undefined,
+          reasoningEffort: typeof primary.reasoningEffort === 'string' ? primary.reasoningEffort : undefined,
+          capabilities: primary.capabilities && typeof primary.capabilities === 'object' ? primary.capabilities : undefined,
+          currency: typeof primary.currency === 'string' ? primary.currency : undefined,
+          inputPricePer1m: typeof primary.inputPricePer1m === 'number' ? primary.inputPricePer1m : null,
+          outputPricePer1m: typeof primary.outputPricePer1m === 'number' ? primary.outputPricePer1m : null,
+          allowAsFallback: typeof primary.allowAsFallback === 'boolean' ? primary.allowAsFallback : undefined,
+          enabled: typeof primary.enabled === 'boolean' ? primary.enabled : undefined,
+        } : null)
+        setHasSavedApiKey(hasKey)
+        setSavedApiKeyMasked(masked)
+        setSavedAiSnapshot({ baseUrl: b, model: m, protocol: proto })
         if (!aiDraftTouched.current) {
           setBaseUrl(b)
-          setApiKey(k)
+          setApiKey('')
           setModel(m)
-          setKeySourceOrigin(k ? gatewayOrigin(b) : null)
+          setAiProtocol(proto)
+          setKeySourceOrigin(hasKey ? gatewayOrigin(b) : null)
           setConfirmedKeyOrigin(null)
         }
-        setAiConfigured(Boolean(b && k && m))
+        setAiConfigured(Boolean(routingRes.value.anyConfigured))
       }
 
       if (resumeRes.status === 'fulfilled' && resumeRes.value?.success) {
@@ -644,48 +682,98 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
     }
   }, [syncCompletedSeq, refreshWizardData])
 
-  // Step 1 handlers
+  // Step 1 handlers（全掩码态 + 三态密钥提交）
+  const isLocalGatewayUrl = (rawUrl: string): boolean => {
+    try {
+      const u = new URL(rawUrl.trim())
+      const h = u.hostname.toLowerCase()
+      return h === 'localhost'
+        || h === '::1'
+        || h === 'ollama'
+        || h === 'host.docker.internal'
+        || h.startsWith('127.')
+        || u.port === '11434'
+    } catch {
+      return false
+    }
+  }
   const draftGatewayOrigin = gatewayOrigin(baseUrl)
-  const needsKeyConfirmation = needsGatewayKeyConfirmation({
+  const savedOrigin = gatewayOrigin(savedAiSnapshot.baseUrl)
+  const isOllamaOrLocal = aiProtocol === 'OLLAMA' || isLocalGatewayUrl(baseUrl)
+  const originChangedWithSavedKey = Boolean(
+    !isOllamaOrLocal && primaryProviderId && hasSavedApiKey && savedOrigin && draftGatewayOrigin && draftGatewayOrigin !== savedOrigin && !apiKey.trim()
+  )
+  const needsKeyConfirmation = originChangedWithSavedKey || (!isOllamaOrLocal && needsGatewayKeyConfirmation({
     draftBaseUrl: baseUrl,
     draftApiKey: apiKey,
     savedBaseUrl: savedAiSnapshot.baseUrl,
-    savedApiKey: savedAiSnapshot.apiKey,
+    savedApiKey: '',
     keySourceOrigin,
     confirmedKeyOrigin,
-  })
+  }))
 
-  const updateAiConnection = (patch: { baseUrl?: string; apiKey?: string; model?: string }) => {
+  const resolveStep1KeyAction = (): 'KEEP' | 'REPLACE' | 'CLEAR' => {
+    if (aiProtocol === 'OLLAMA') return 'CLEAR'
+    if (apiKey.trim()) return 'REPLACE'
+    if (primaryProviderId && hasSavedApiKey && !originChangedWithSavedKey) return 'KEEP'
+    return isOllamaOrLocal ? 'CLEAR' : 'REPLACE'
+  }
+
+  const updateAiConnection = (patch: { baseUrl?: string; apiKey?: string; model?: string; protocol?: 'OPENAI_COMPAT' | 'OLLAMA' }) => {
     aiDraftTouched.current = true
-    if (patch.baseUrl !== undefined || patch.apiKey !== undefined) {
+    const nextBaseUrl = patch.baseUrl ?? baseUrl
+    const switchingToOllama = patch.protocol === 'OLLAMA'
+    const inferredProtocol: 'OPENAI_COMPAT' | 'OLLAMA' =
+      patch.protocol !== undefined
+        ? patch.protocol
+        : (patch.baseUrl !== undefined && aiProtocol === 'OLLAMA' && Boolean(gatewayOrigin(patch.baseUrl)) && !isLocalGatewayUrl(patch.baseUrl)
+            ? 'OPENAI_COMPAT'
+            : aiProtocol)
+
+    if (switchingToOllama) {
       connectionEditVersion.current += 1
+      modelRequest.current += 1
+      setFetchingModels(false)
+      setAvailableModels([])
+      setApiKey('')
+      setKeySourceOrigin(null)
+      setConfirmedKeyOrigin(null)
+    } else if (patch.baseUrl !== undefined || patch.apiKey !== undefined) {
+      connectionEditVersion.current += 1
+      const nextKey = patch.apiKey ?? apiKey
       setKeySourceOrigin((source) =>
-        resolveDraftKeySourceOrigin(patch.baseUrl ?? baseUrl, apiKey, patch.apiKey ?? apiKey, source)
+        resolveDraftKeySourceOrigin(nextBaseUrl, apiKey, nextKey, source)
       )
       modelRequest.current += 1
       setFetchingModels(false)
       setAvailableModels([])
     }
     if (patch.baseUrl !== undefined) setBaseUrl(patch.baseUrl)
-    if (patch.apiKey !== undefined) {
+    if (!switchingToOllama && patch.apiKey !== undefined) {
       setConfirmedKeyOrigin(null)
       setApiKey(patch.apiKey)
     }
     if (patch.model !== undefined) setModel(patch.model)
+    if (inferredProtocol !== aiProtocol) setAiProtocol(inferredProtocol)
     setStep1Notice(null)
   }
 
   const handleFetchModels = async () => {
-    if (!baseUrl.trim() || !apiKey.trim()) {
-      setStep1Notice({ ok: false, text: '请先填写接口地址（Base URL）和 API Key' })
+    const keyAction = resolveStep1KeyAction()
+    if (!baseUrl.trim() || (keyAction === 'REPLACE' && !apiKey.trim())) {
+      setStep1Notice({ ok: false, text: '请先填写接口地址（Base URL）和 API Key（本地 Ollama 免填 Key）' })
       return
     }
     if (!draftGatewayOrigin) {
       setStep1Notice({ ok: false, text: '接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址' })
       return
     }
+    if (originChangedWithSavedKey) {
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，为防密钥泄漏禁止复用旧密钥，请填写新网关的 API Key` })
+      return
+    }
     if (needsKeyConfirmation) {
-      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前输入的 Key` })
       return
     }
     setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
@@ -693,10 +781,16 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
     setFetchingModels(true)
     setStep1Notice(null)
     try {
-      const res = await fetch(`${API_BASE}/api/config/ai/models`, {
+      const res = await fetch(`${API_BASE}/api/ai/routing/providers/models`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim() }),
+        body: JSON.stringify({
+          id: primaryProviderId,
+          protocol: aiProtocol,
+          baseUrl: baseUrl.trim(),
+          apiKeyAction: keyAction,
+          apiKey: keyAction === 'REPLACE' ? apiKey.trim() : null,
+        }),
       })
       const data = await res.json().catch(() => ({}))
       if (request !== modelRequest.current) return
@@ -720,26 +814,39 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   }
 
   const handleTestAi = async () => {
-    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
-      setStep1Notice({ ok: false, text: '请完整填写接口地址、API Key 和模型名后再测试' })
+    const keyAction = resolveStep1KeyAction()
+    if (!baseUrl.trim() || !model.trim() || (keyAction === 'REPLACE' && !apiKey.trim())) {
+      setStep1Notice({ ok: false, text: '请完整填写接口地址、API Key 和模型名后再测试（本地 Ollama 免填 Key）' })
       return
     }
     if (!draftGatewayOrigin) {
       setStep1Notice({ ok: false, text: '接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址' })
       return
     }
+    if (originChangedWithSavedKey) {
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，为防密钥泄漏禁止复用旧密钥，请填写新网关的 API Key` })
+      return
+    }
     if (needsKeyConfirmation) {
-      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前输入的 Key` })
       return
     }
     setKeySourceOrigin((prev) => prev ?? draftGatewayOrigin)
     setTestingAi(true)
     setStep1Notice(null)
     try {
-      const res = await fetch(`${API_BASE}/api/config/ai/test`, {
+      const res = await fetch(`${API_BASE}/api/ai/routing/providers/test`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ baseUrl: baseUrl.trim(), apiKey: apiKey.trim(), model: model.trim() }),
+        body: JSON.stringify({
+          id: primaryProviderId,
+          mode: 'chat',
+          protocol: aiProtocol,
+          baseUrl: baseUrl.trim(),
+          apiKeyAction: keyAction,
+          apiKey: keyAction === 'REPLACE' ? apiKey.trim() : null,
+          model: model.trim(),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       setStep1Notice({
@@ -754,35 +861,93 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   }
 
   const handleSaveAiAndNext = async () => {
-    if (!baseUrl.trim() || !apiKey.trim() || !model.trim()) {
+    const keyAction = resolveStep1KeyAction()
+    if (!baseUrl.trim() || !model.trim() || (keyAction === 'REPLACE' && !apiKey.trim())) {
       setStep1Notice({ ok: false, text: '请填写完整的接口地址、API Key 与模型名，或点击「暂不配置，0-Key 跳过」' })
+      return
+    }
+    if (keyAction === 'REPLACE' && apiKey.includes('****')) {
+      setStep1Notice({ ok: false, text: '检测到掩码占位值，请填写新的真实 API Key，或留空以保留原密钥' })
       return
     }
     if (!draftGatewayOrigin) {
       setStep1Notice({ ok: false, text: '接口地址格式无效，请填写以 http:// 或 https:// 开头的完整地址' })
       return
     }
+    if (originChangedWithSavedKey) {
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，为防密钥泄漏禁止复用旧密钥，请填写新网关的 API Key` })
+      return
+    }
     if (needsKeyConfirmation) {
-      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前 Key` })
+      setStep1Notice({ ok: false, text: `网关已改为 ${draftGatewayOrigin}，请填写新的 API Key，或先确认在此地址使用当前输入的 Key` })
       return
     }
     const submittedVersion = connectionEditVersion.current
     setSavingAi(true)
     setStep1Notice(null)
     try {
-      const res = await fetch(`${API_BASE}/api/config`, {
+      const sameProviderAsSaved = Boolean(
+        primaryProviderId && savedOrigin && draftGatewayOrigin
+        && savedOrigin === draftGatewayOrigin && aiProtocol === savedAiSnapshot.protocol
+      )
+      const preservedMeta = primaryProviderId ? primaryProviderMeta : null
+      const res = await fetch(`${API_BASE}/api/ai/routing/providers`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ BASE_URL: baseUrl.trim(), API_KEY: apiKey.trim(), MODEL: model.trim() }),
+        body: JSON.stringify({
+          id: primaryProviderId,
+          version: primaryProviderVersion,
+          ...(sameProviderAsSaved && preservedMeta?.name ? { name: preservedMeta.name } : {}),
+          protocol: aiProtocol,
+          baseUrl: baseUrl.trim(),
+          apiKeyAction: keyAction,
+          apiKey: keyAction === 'REPLACE' ? apiKey.trim() : null,
+          defaultModel: model.trim(),
+          proxyMode: aiProtocol === 'OLLAMA'
+            ? 'DIRECT'
+            : (sameProviderAsSaved && preservedMeta?.proxyMode ? preservedMeta.proxyMode : 'FOLLOW_GLOBAL'),
+          proxyUrl: aiProtocol === 'OLLAMA'
+            ? ''
+            : (sameProviderAsSaved && preservedMeta?.proxyMode === 'CUSTOM' ? (preservedMeta.proxyUrl || '') : ''),
+          ...(preservedMeta?.reasoningEffort ? { reasoningEffort: preservedMeta.reasoningEffort } : {}),
+          ...(sameProviderAsSaved && preservedMeta?.capabilities ? { capabilities: preservedMeta.capabilities } : {}),
+          ...(sameProviderAsSaved && preservedMeta?.currency ? { currency: preservedMeta.currency } : {}),
+          ...(sameProviderAsSaved && preservedMeta ? {
+            inputPricePer1m: preservedMeta.inputPricePer1m ?? null,
+            outputPricePer1m: preservedMeta.outputPricePer1m ?? null,
+          } : {}),
+          ...(preservedMeta?.allowAsFallback !== undefined ? { allowAsFallback: preservedMeta.allowAsFallback } : {}),
+          primary: true,
+          enabled: true,
+        }),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
-        const b = baseUrl.trim()
-        const k = apiKey.trim()
-        const m = model.trim()
-        setSavedAiSnapshot({ baseUrl: b, apiKey: k, model: m })
+        const saved = data.provider
+        const b = String(saved?.baseUrl || baseUrl.trim())
+        const m = String(saved?.defaultModel || model.trim())
+        setPrimaryProviderId(saved?.id ?? primaryProviderId)
+        setPrimaryProviderVersion(typeof saved?.version === 'number' ? saved.version : primaryProviderVersion)
+        if (saved) {
+          setPrimaryProviderMeta({
+            name: typeof saved.name === 'string' ? saved.name : undefined,
+            proxyMode: typeof saved.proxyMode === 'string' ? saved.proxyMode : undefined,
+            proxyUrl: typeof saved.proxyUrl === 'string' ? saved.proxyUrl : undefined,
+            reasoningEffort: typeof saved.reasoningEffort === 'string' ? saved.reasoningEffort : undefined,
+            capabilities: saved.capabilities && typeof saved.capabilities === 'object' ? saved.capabilities : undefined,
+            currency: typeof saved.currency === 'string' ? saved.currency : undefined,
+            inputPricePer1m: typeof saved.inputPricePer1m === 'number' ? saved.inputPricePer1m : null,
+            outputPricePer1m: typeof saved.outputPricePer1m === 'number' ? saved.outputPricePer1m : null,
+            allowAsFallback: typeof saved.allowAsFallback === 'boolean' ? saved.allowAsFallback : undefined,
+            enabled: typeof saved.enabled === 'boolean' ? saved.enabled : undefined,
+          })
+        }
+        setHasSavedApiKey(Boolean(saved?.hasApiKey))
+        setSavedApiKeyMasked(String(saved?.apiKeyMasked || ''))
+        setSavedAiSnapshot({ baseUrl: b, model: m, protocol: aiProtocol })
+        setApiKey('')
         if (connectionEditVersion.current === submittedVersion) {
-          setKeySourceOrigin(gatewayOrigin(b))
+          setKeySourceOrigin(saved?.hasApiKey ? gatewayOrigin(b) : null)
           setConfirmedKeyOrigin(null)
         }
         setAiConfigured(true)
@@ -1327,8 +1492,9 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const aiDirty =
     !aiConfigured ||
     baseUrl.trim() !== savedAiSnapshot.baseUrl ||
-    apiKey.trim() !== savedAiSnapshot.apiKey ||
-    model.trim() !== savedAiSnapshot.model
+    apiKey.trim() !== '' ||
+    model.trim() !== savedAiSnapshot.model ||
+    aiProtocol !== savedAiSnapshot.protocol
 
   const activePresetMeta = presets.find((p) => p.code === presetMode) ?? presets[0]
   const selectedResumeObj = masterResumes.find((r) => r.id === selectedResumeId) ?? null
@@ -1396,7 +1562,7 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                 key={p.id}
                 type="button"
                 onClick={() => {
-                  updateAiConnection({ baseUrl: p.baseUrl, model: p.model })
+                  updateAiConnection({ baseUrl: p.baseUrl, model: p.model, protocol: p.protocol })
                 }}
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
                   baseUrl.trim() === p.baseUrl
@@ -1438,11 +1604,18 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                   data-lpignore="true"
                   data-1p-ignore="true"
                   data-form-type="other"
+                  disabled={aiProtocol === 'OLLAMA'}
                   value={apiKey}
                   onChange={(e) => {
                     updateAiConnection({ apiKey: e.target.value })
                   }}
-                  placeholder="sk-..."
+                  placeholder={
+                    aiProtocol === 'OLLAMA'
+                      ? '本地 Ollama 免填密钥'
+                      : hasSavedApiKey && !originChangedWithSavedKey
+                      ? `已存 ${savedApiKeyMasked || 'sk-****'}（不改留空）`
+                      : 'sk-...'
+                  }
                   className="h-9 pr-9 text-xs privacy-mask-strong"
                 />
                 <button
@@ -1510,19 +1683,25 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200"
             >
-              <span>网关已改为 {draftGatewayOrigin}。可填写新的 API Key，或确认在此地址使用当前 Key。</span>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => {
-                  setConfirmedKeyOrigin(draftGatewayOrigin)
-                  setStep1Notice(null)
-                }}
-                className="h-7 rounded-full px-3 text-[11px] shrink-0"
-              >
-                使用当前 Key
-              </Button>
+              <span>
+                {originChangedWithSavedKey
+                  ? `网关已改为 ${draftGatewayOrigin}。为防旧密钥泄露，已禁止复用已存密钥，请填写新网关的 API Key。`
+                  : `网关已改为 ${draftGatewayOrigin}。可填写新的 API Key，或确认在此地址使用当前输入的 Key。`}
+              </span>
+              {!originChangedWithSavedKey && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    setConfirmedKeyOrigin(draftGatewayOrigin)
+                    setStep1Notice(null)
+                  }}
+                  className="h-7 rounded-full px-3 text-[11px] shrink-0"
+                >
+                  使用当前 Key
+                </Button>
+              )}
             </div>
           )}
 

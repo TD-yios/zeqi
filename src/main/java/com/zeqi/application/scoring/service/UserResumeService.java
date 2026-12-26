@@ -32,6 +32,7 @@ import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.mapper.UserResumeMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossResumeImageService;
 import com.zeqi.application.service.BossService;
@@ -2109,7 +2110,7 @@ public class UserResumeService {
         String sanitizedPrompt = ResumeSanitizer.sanitizeForExternalAi(userPrompt);
         AiService.AiChatResult res = llmCallerOverrideForTesting != null
                 ? llmCallerOverrideForTesting.call(sysPrompt, sanitizedPrompt, true, 60)
-                : aiService.sendChatCompletion(sysPrompt, sanitizedPrompt, true, 60);
+                : aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, sanitizedPrompt, true, 60);
         JSONObject root = parseLenientJsonObject(res != null ? res.content() : null);
         if (root == null) return null;
         String summary = truncateLen(root.optString("executiveSummary", "").trim(), 220);
@@ -2237,7 +2238,7 @@ public class UserResumeService {
 
         AiService.AiChatResult res = llmCallerOverrideForTesting != null
                 ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, 60)
-                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, 60);
+                : aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, true, 60);
         JSONObject root = parseLenientJsonObject(res != null ? res.content() : null);
         if (root == null) return null;
         JSONArray arr = root.optJSONArray("versions");

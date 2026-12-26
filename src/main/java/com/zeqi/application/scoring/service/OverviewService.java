@@ -1,5 +1,6 @@
 package com.zeqi.application.scoring.service;
 
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.MarketInsightModels;
 import com.zeqi.application.scoring.dto.MarketInsightModels.MarketInsightResponse;
@@ -60,6 +61,9 @@ public class OverviewService {
     private final GeoLocationService geoLocationService;
     private final BossMonitorScheduler bossMonitorScheduler;
     private final BossService bossService;
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     private final ConfigService configService;
     private final DataSource dataSource;
     private final PlaywrightManager playwrightManager;
@@ -597,9 +601,7 @@ public class OverviewService {
         // 5. 全局配置缺失告警
         Map<String, String> allConfigs = configService != null ? configService.getAllConfigsAsMap() : Collections.emptyMap();
         boolean preferenceReady = isProfileConfigured(profile);
-        boolean aiConfigured = isNonBlank(allConfigs.get("API_KEY"))
-                && isNonBlank(allConfigs.get("BASE_URL"))
-                && isNonBlank(allConfigs.get("MODEL"));
+        boolean aiConfigured = AiRouteResolverService.isAnyConfiguredOrLegacyFallback(routeResolverService, allConfigs);
         boolean amapConfigured = geoLocationService != null
                 ? geoLocationService.isAmapKeyConfigured()
                 : isNonBlank(allConfigs.get(GeoLocationService.CONFIG_KEY_AMAP_WEB_KEY));

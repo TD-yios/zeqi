@@ -1,5 +1,8 @@
 package com.zeqi.application.scoring.service;
 
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.AiRoutingModels.ResolvedAiTarget;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.ConfigService;
 import lombok.extern.slf4j.Slf4j;
@@ -65,6 +68,13 @@ public class WebSearchService {
     @Autowired(required = false)
     private AiService aiService;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
+    public void setRouteResolverServiceForTesting(AiRouteResolverService routeResolverService) {
+        this.routeResolverService = routeResolverService;
+    }
+
     @Autowired
     public WebSearchService(ConfigService configService) {
         this.configService = configService;
@@ -98,10 +108,7 @@ public class WebSearchService {
     public boolean isConfigured() {
         String provider = getConfiguredProvider();
         if (PROVIDER_LLM_NATIVE.equals(provider)) {
-            return configService != null
-                    && !safeTrim(configService.getConfigValue("BASE_URL")).isBlank()
-                    && !safeTrim(configService.getConfigValue("API_KEY")).isBlank()
-                    && !safeTrim(configService.getConfigValue("MODEL")).isBlank();
+            return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.WEB_SEARCH);
         }
         return !PROVIDER_NONE.equals(provider) && !getConfiguredApiKey().isBlank();
     }
@@ -172,10 +179,19 @@ public class WebSearchService {
                 String targetBaseUrl = null;
                 AiService.AiChatResult res;
                 if (draft == null) {
-                    targetBaseUrl = configService != null ? configService.getConfigValue("BASE_URL") : null;
+                    if (routeResolverService != null) {
+                        targetBaseUrl = routeResolverService.resolve(AiScene.WEB_SEARCH)
+                                .map(r -> r.primary().baseUrl())
+                                .orElse(null);
+                    }
+                    if (targetBaseUrl == null && configService != null) {
+                        targetBaseUrl = configService.getAiGatewaySettings().get("BASE_URL");
+                    }
                     res = aiService.sendWebSearchCompletion(systemPrompt, userPrompt, 45);
                 } else {
-                    if (safeTrim(draft.baseUrl()).isEmpty() || safeTrim(draft.apiKey()).isEmpty() || safeTrim(draft.model()).isEmpty()) {
+                    boolean allowBlank = AiRouteResolverService.isBlankKeyAllowedByUrl(draft.baseUrl());
+                    if (safeTrim(draft.baseUrl()).isEmpty() || safeTrim(draft.model()).isEmpty()
+                            || (!allowBlank && safeTrim(draft.apiKey()).isEmpty())) {
                         throw new IllegalArgumentException("请先填写当前表单的大模型网关地址、API Key 和模型");
                     }
                     AiService.GatewayConfig gateway = AiService.resolveGateway(configService.getAiGatewaySettings(),
@@ -184,44 +200,7 @@ public class WebSearchService {
                     res = aiService.sendWebSearchCompletionWithConfig(gateway.baseUrl(), gateway.apiKey(), gateway.model(),
                             draft.proxy(), draft.reasoningEffort(), systemPrompt, userPrompt, 45);
                 }
-                long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
-                if (!res.webSearchApplied()) {
-                    AiService.NativeWebSearchFailure failure = res.webSearchFailure();
-                    resp.put("success", false);
-                    resp.put("provider", provider);
-                    resp.put("elapsedMs", elapsedMs);
-                    if (failure != null) {
-                        resp.put("failureKind", failure.failureKind());
-                        if (failure.httpStatus() > 0) resp.put("httpStatus", failure.httpStatus());
-                        if (failure.providerErrorCode() != null && !failure.providerErrorCode().isBlank()) {
-                            resp.put("providerErrorCode", failure.providerErrorCode());
-                        }
-                        if (failure.dialect() != null) resp.put("dialect", failure.dialect().name());
-                    }
-                    resp.put("message", buildNativeSearchFailureMessage(failure, targetBaseUrl, elapsedMs));
-                    return resp;
-                }
-                List<AiService.WebCitation> usable = res.citations().stream()
-                        .filter(citation -> normalizeValidHttpUrl(citation.url()) != null).toList();
-                if (usable.isEmpty()) {
-                    resp.put("success", false);
-                    resp.put("provider", provider);
-                    resp.put("elapsedMs", elapsedMs);
-                    resp.put("failureKind", AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED);
-                    resp.put("message", "原生联网返回 0 条有效网页引用（为防止编造来源，深度研判时将退回纯本地分析，请检查当前模型与网关是否支持返回溯源链接）");
-                    return resp;
-                }
-                resp.put("success", true);
-                resp.put("provider", provider);
-                resp.put("hitCount", usable.size());
-                resp.put("elapsedMs", elapsedMs);
-                String sample = usable.getFirst().title();
-                resp.put("sampleTitle", sample);
-                resp.put("message", String.format(
-                        "模型原生联网搜索连通成功！模型 %s 返回 %d 条可溯源网页引用，耗时 %dms",
-                        res.modelUsed(), usable.size(), elapsedMs
-                ));
-                return resp;
+                return formatNativeWebSearchProbeResult(provider, res, targetBaseUrl, startMs);
             } catch (Exception e) {
                 resp.put("success", false);
                 resp.put("provider", provider);
@@ -259,6 +238,88 @@ public class WebSearchService {
             resp.put("message", providerDisplayName(provider) + " 测试失败：" + truncate(e.getMessage(), 200));
             return resp;
         }
+    }
+
+    public Map<String, Object> testNativeWebSearchTarget(ResolvedAiTarget target) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        if (aiService == null) {
+            resp.put("success", false);
+            resp.put("provider", PROVIDER_LLM_NATIVE);
+            resp.put("message", "AI 服务未初始化，无法测试模型原生联网搜索");
+            return resp;
+        }
+        long startMs = System.currentTimeMillis();
+        try {
+            int currentYear = LocalDate.now().getYear();
+            String systemPrompt = "你必须先执行实时联网搜索，再基于最新公开网页简短回答问题，并保留网页来源引用。";
+            String userPrompt = String.format(
+                    "请立即联网检索 %d 年最新公开新闻：中国人工智能大模型行业近期动态或招聘趋势（限 80 字以内）。",
+                    currentYear
+            );
+            AiService.AiChatResult res = aiService.sendWebSearchCompletionWithDirective(
+                    target.baseUrl(), target.apiKey(), target.model(),
+                    target.proxyDirective(), target.reasoningEffort(),
+                    systemPrompt, userPrompt, 45, null, target.allowsBlankKey()
+            );
+            return formatNativeWebSearchProbeResult(PROVIDER_LLM_NATIVE, res, target.baseUrl(), startMs);
+        } catch (Exception e) {
+            resp.put("success", false);
+            resp.put("provider", PROVIDER_LLM_NATIVE);
+            resp.put("message", "模型原生联网测试失败：" + truncate(e.getMessage(), 200));
+            return resp;
+        }
+    }
+
+    private Map<String, Object> formatNativeWebSearchProbeResult(
+            String provider,
+            AiService.AiChatResult res,
+            String targetBaseUrl,
+            long startMs
+    ) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+        if (!res.webSearchApplied()) {
+            AiService.NativeWebSearchFailure failure = res.webSearchFailure();
+            resp.put("success", false);
+            resp.put("provider", provider);
+            resp.put("elapsedMs", elapsedMs);
+            if (failure != null) {
+                resp.put("failureKind", failure.failureKind());
+                if (failure.httpStatus() > 0) resp.put("httpStatus", failure.httpStatus());
+                if (failure.providerErrorCode() != null && !failure.providerErrorCode().isBlank()) {
+                    resp.put("providerErrorCode", failure.providerErrorCode());
+                }
+                if (failure.dialect() != null) resp.put("dialect", failure.dialect().name());
+            }
+            String diagnosticUrl = (failure != null && !safeTrim(failure.endpoint()).isEmpty())
+                    ? failure.endpoint()
+                    : (!safeTrim(res.endpointUsed()).isEmpty() ? res.endpointUsed() : targetBaseUrl);
+            resp.put("message", buildNativeSearchFailureMessage(failure, diagnosticUrl, elapsedMs));
+            return resp;
+        }
+        List<AiService.WebCitation> usable = res.citations().stream()
+                .filter(citation -> normalizeValidHttpUrl(citation.url()) != null).toList();
+        if (usable.isEmpty()) {
+            resp.put("success", false);
+            resp.put("provider", provider);
+            resp.put("elapsedMs", elapsedMs);
+            resp.put("failureKind", AiService.NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED);
+            resp.put("message", "原生联网返回 0 条有效网页引用（为防止编造来源，深度研判时将退回纯本地分析，请检查当前模型与网关是否支持返回溯源链接）");
+            return resp;
+        }
+        resp.put("success", true);
+        resp.put("provider", provider);
+        resp.put("hitCount", usable.size());
+        resp.put("citationCount", usable.size());
+        resp.put("modelUsed", res.modelUsed());
+        resp.put("elapsedMs", elapsedMs);
+        String sample = usable.getFirst().title();
+        resp.put("sampleTitle", sample);
+        resp.put("message", String.format(
+                "模型原生联网搜索连通成功！模型 %s 返回 %d 条可溯源网页引用，耗时 %dms",
+                res.modelUsed(), usable.size(), elapsedMs
+        ));
+        return resp;
     }
 
     private List<SearchHit> executeHttpSearch(String provider, String apiKey, String query, int maxResults) throws Exception {

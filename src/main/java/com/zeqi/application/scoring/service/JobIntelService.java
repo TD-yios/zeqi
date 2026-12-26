@@ -23,6 +23,8 @@ import com.zeqi.application.scoring.mapper.JobEvaluationHistoryMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.JobIntelLogMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
@@ -119,6 +121,9 @@ public class JobIntelService {
     @Autowired(required = false)
     private AiService aiService;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     private volatile Path imageDirOverride;
 
     public void setImageDirOverride(Path imageDirOverride) {
@@ -135,11 +140,12 @@ public class JobIntelService {
         return Paths.get(System.getProperty("user.dir", "."), "data", "intel-images").toAbsolutePath().normalize();
     }
 
-    private boolean isAiConfigured() {
-        if (configService == null) return false;
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+    private boolean isVisionAiConfigured() {
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.VISION_EXTRACT);
+    }
+
+    private boolean isDeepAnalysisConfigured() {
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.DEEP_ANALYSIS);
     }
 
     @Autowired
@@ -427,7 +433,7 @@ public class JobIntelService {
         if (fileNames.size() > MAX_IMAGES_PER_EXTRACTION) {
             throw new IllegalArgumentException("每次识别最多 4 张截图，可以分批识别");
         }
-        if (!isAiConfigured() || aiService == null) {
+        if (!isVisionAiConfigured() || aiService == null) {
             throw new IllegalStateException("尚未配置 AI 模型，请先在「设置 → AI 模型」中填写模型接口与密钥（截图仍可正常本地存档）");
         }
         List<String> dataUrls = new ArrayList<>();
@@ -505,7 +511,8 @@ public class JobIntelService {
                 .hasUnappliedIntel(hasUnapplied)
                 .lastIntelAt(lastIntelAt)
                 .lastAnalyzedAt(lastAnalyzedAt)
-                .aiConfigured(isAiConfigured())
+                .aiConfigured(isDeepAnalysisConfigured())
+                .visionAiConfigured(isVisionAiConfigured())
                 .build();
     }
 

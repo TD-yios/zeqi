@@ -336,6 +336,7 @@ public final class M3DecisionModels {
         private String lastIntelAt;
         private String lastAnalyzedAt;
         private boolean aiConfigured;
+        private boolean visionAiConfigured;
     }
 
     // ==================== T-11：谈薪参考卡 & 多 Offer 决策台 ====================

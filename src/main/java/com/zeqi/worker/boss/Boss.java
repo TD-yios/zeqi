@@ -7,6 +7,7 @@ import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.ResumeResolutionService;
 import com.zeqi.application.scoring.service.ResumeResolutionService.PreviewSelection;
 import com.zeqi.application.scoring.service.ResumeSanitizer;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossResumeImageService;
 import com.zeqi.application.service.BossService;
@@ -6823,7 +6824,7 @@ public class Boss {
                     : (aiConfig != null ? aiConfig.getIntroduce() : null);
             String prompt = aiConfig != null ? aiConfig.getPrompt() : null;
             String requestMessage = buildSanitizedAiGreetingPrompt(rawIntroduce, prompt, keyword, jobName, jd, fallbackSayHi);
-            String result = aiService.sendRequest(requestMessage);
+            String result = aiService.sendRequest(AiScene.QUICK_ASSIST, requestMessage);
             if (result == null || result.isBlank()) {
                 return new AiMessageDecision(false, fallbackSayHi);
             }

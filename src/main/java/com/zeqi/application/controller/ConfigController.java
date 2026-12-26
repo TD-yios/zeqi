@@ -1,5 +1,7 @@
 package com.zeqi.application.controller;
 
+import com.zeqi.application.ai.service.AiRouteResolverService;
+import com.zeqi.application.entity.ConfigEntity;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.worker.utils.Bot;
@@ -41,6 +43,11 @@ public class ConfigController {
         try {
             Map<String, String> configs = configService.getAllConfigsAsMap();
             configs.keySet().removeIf(ConfigService.KEY_BROWSER_CUSTOM_PATH::equalsIgnoreCase);
+            // T-31 全站零明文 API_KEY 回传：剥离明文，仅暴露掩码与状态位
+            String rawApiKey = configs.remove("API_KEY");
+            boolean hasApiKey = rawApiKey != null && !rawApiKey.isBlank();
+            configs.put("API_KEY_MASKED", hasApiKey ? AiRouteResolverService.maskApiKey(rawApiKey) : "");
+            configs.put("HAS_API_KEY", String.valueOf(hasApiKey));
 
             response.put("success", true);
             response.put("data", configs);
@@ -72,8 +79,21 @@ public class ConfigController {
             var config = configService.getConfigByKey(key);
 
             if (config != null) {
+                Object dataToReturn = config;
+                if ("API_KEY".equalsIgnoreCase(key)) {
+                    ConfigEntity masked = new ConfigEntity();
+                    masked.setId(config.getId());
+                    masked.setConfigKey(config.getConfigKey());
+                    masked.setConfigValue(AiRouteResolverService.maskApiKey(config.getConfigValue()));
+                    masked.setConfigType(config.getConfigType());
+                    masked.setCategory(config.getCategory());
+                    masked.setDescription(config.getDescription());
+                    masked.setCreatedAt(config.getCreatedAt());
+                    masked.setUpdatedAt(config.getUpdatedAt());
+                    dataToReturn = masked;
+                }
                 response.put("success", true);
-                response.put("data", config);
+                response.put("data", dataToReturn);
                 response.put("message", "获取配置成功");
                 return ResponseEntity.ok(response);
             } else {

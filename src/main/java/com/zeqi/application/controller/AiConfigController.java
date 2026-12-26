@@ -1,5 +1,6 @@
 package com.zeqi.application.controller;
 
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
 import com.zeqi.application.entity.AiEntity;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -259,17 +260,28 @@ public class AiConfigController {
                 return ResponseEntity.ok(resp);
             }
 
-            // 3. 试跑真实 LLM（优先使用当前表单未保存的网关/模型/强度覆盖值）
-            AiService.GatewayConfig gateway = aiService.resolveGateway(strOpt(body, "baseUrl"), strOpt(body, "apiKey"), strOpt(body, "model"));
-            String aiProxy = body != null && body.containsKey("aiProxy") ? strOpt(body, "aiProxy") : null;
-            String effort = body != null && body.containsKey("reasoningEffort")
-                    ? strOpt(body, "reasoningEffort")
-                    : (configService != null ? configService.getConfigValue(AiService.CONFIG_KEY_REASONING_EFFORT) : null);
+            // 3. 试跑真实 LLM（无显式草稿覆盖时走 QUICK_ASSIST 场景路由，与真实打招呼 100% 同源）
+            String draftBaseUrl = strOpt(body, "baseUrl");
+            String draftApiKey = strOpt(body, "apiKey");
+            String draftModel = strOpt(body, "model");
+            boolean hasDraftOverride = (draftBaseUrl != null && !draftBaseUrl.isBlank())
+                    || (draftApiKey != null && !draftApiKey.isBlank())
+                    || (draftModel != null && !draftModel.isBlank());
+            AiService.AiChatResult chatResult;
+            if (!hasDraftOverride) {
+                chatResult = aiService.sendChatCompletion(AiScene.QUICK_ASSIST, null, renderedPrompt, false, 60);
+            } else {
+                AiService.GatewayConfig gateway = aiService.resolveGateway(draftBaseUrl, draftApiKey, draftModel);
+                String aiProxy = body != null && body.containsKey("aiProxy") ? strOpt(body, "aiProxy") : null;
+                String effort = body != null && body.containsKey("reasoningEffort")
+                        ? strOpt(body, "reasoningEffort")
+                        : (configService != null ? configService.getConfigValue(AiService.CONFIG_KEY_REASONING_EFFORT) : null);
 
-            AiService.AiChatResult chatResult = aiService.sendChatCompletionWithConfig(
-                    gateway.baseUrl(), gateway.apiKey(), gateway.model(), aiProxy, effort,
-                    null, renderedPrompt, false, 60
-            );
+                chatResult = aiService.sendChatCompletionWithConfig(
+                        gateway.baseUrl(), gateway.apiKey(), gateway.model(), aiProxy, effort,
+                        null, renderedPrompt, false, 60
+                );
+            }
             String reply = chatResult.content() != null ? chatResult.content().trim() : "";
             boolean wouldSkip = Boss.isAiRejectResponse(reply);
 
@@ -345,7 +357,7 @@ public class AiConfigController {
                 return ResponseEntity.badRequest().body(response);
             }
 
-            String reply = aiService.sendRequest(content.trim());
+            String reply = aiService.sendRequest(AiScene.QUICK_ASSIST, content.trim());
             response.put("success", true);
             response.put("data", reply);
             response.put("message", "AI 请求成功");

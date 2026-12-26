@@ -4,6 +4,8 @@ import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.MarketInsightModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
@@ -65,6 +67,9 @@ public class MarketSampleSummaryService {
     private volatile LlmCaller llmCaller;
     private volatile boolean customCallerInjected;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     @Autowired
     public MarketSampleSummaryService(
             MarketInsightService marketInsightService,
@@ -73,7 +78,9 @@ public class MarketSampleSummaryService {
     ) {
         this.marketInsightService = marketInsightService;
         this.configService = configService;
-        this.llmCaller = aiService != null ? aiService::sendChatCompletion : null;
+        this.llmCaller = aiService != null
+                ? (sys, usr, expectJson, timeout) -> aiService.sendChatCompletion(AiScene.QUICK_ASSIST, sys, usr, expectJson, timeout)
+                : null;
         this.customCallerInjected = false;
     }
 
@@ -87,12 +94,10 @@ public class MarketSampleSummaryService {
         if (customCallerInjected && llmCaller != null) {
             return true;
         }
-        if (configService == null || llmCaller == null) {
+        if (llmCaller == null) {
             return false;
         }
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.QUICK_ASSIST);
     }
 
     /**

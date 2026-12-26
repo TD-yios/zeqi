@@ -20,6 +20,8 @@ import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
@@ -96,6 +98,9 @@ public class ResumeTailorService {
     @Autowired(required = false)
     private AiDeepAnalysisService aiDeepAnalysisService;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     private record SuggestionKey(String platform, Long jobId, Long trackId) {}
 
     @Autowired
@@ -107,7 +112,9 @@ public class ResumeTailorService {
         this.userResumeService = userResumeService;
         this.aiService = aiService;
         this.configService = configService;
-        this.llmCaller = aiService != null ? aiService::sendChatCompletion : null;
+        this.llmCaller = aiService != null
+                ? (sys, usr, expectJson, timeout) -> aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sys, usr, expectJson, timeout)
+                : null;
     }
 
     public void setLlmCaller(LlmCaller llmCaller) {
@@ -115,16 +122,11 @@ public class ResumeTailorService {
     }
 
     public boolean isAiConfigured() {
-        if (configService == null) {
+        if (configService == null && routeResolverService == null) {
             return llmCaller != null;
         }
         try {
-            String baseUrl = configService.getConfigValue("BASE_URL");
-            String apiKey = configService.getConfigValue("API_KEY");
-            String model = configService.getConfigValue("MODEL");
-            return baseUrl != null && !baseUrl.isBlank()
-                    && apiKey != null && !apiKey.isBlank()
-                    && model != null && !model.isBlank();
+            return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.RESUME_OPTIMIZE);
         } catch (Exception e) {
             return false;
         }

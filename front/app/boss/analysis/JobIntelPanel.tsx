@@ -145,6 +145,7 @@ export type JobIntelBundle = {
   lastIntelAt?: string | null
   lastAnalyzedAt?: string | null
   aiConfigured: boolean
+  visionAiConfigured?: boolean
 }
 
 const SOURCE_TYPES = [
@@ -871,7 +872,7 @@ export default function JobIntelPanel({
                   </span>
                 </div>
 
-                {draftImages.length > 0 && bundle?.aiConfigured && (
+                {draftImages.length > 0 && (bundle?.visionAiConfigured ?? bundle?.aiConfigured) && (
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span id={recognitionNoteId} className="text-[10.5px] text-muted-foreground">原图会发送给当前视觉模型{hasMoreImages ? "（仅发送前 4 张）" : ""}，请先裁剪或遮挡敏感区域。</span>
                     <button

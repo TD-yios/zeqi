@@ -3,6 +3,8 @@ package com.zeqi.application.scoring.service;
 import com.zeqi.application.scoring.dto.ResumeModels;
 import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeDraftDto;
 import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeProjectDto;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.ConfigService;
 import lombok.extern.slf4j.Slf4j;
@@ -117,10 +119,15 @@ public class ResumeParserService {
     private volatile LlmCaller llmCaller;
     private volatile boolean customCallerInjected;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     @Autowired
     public ResumeParserService(AiService aiService, ConfigService configService) {
         this.configService = configService;
-        this.llmCaller = aiService != null ? aiService::sendChatCompletion : null;
+        this.llmCaller = aiService != null
+                ? (sys, usr, expectJson, timeout) -> aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sys, usr, expectJson, timeout)
+                : null;
         this.customCallerInjected = false;
     }
 
@@ -134,12 +141,10 @@ public class ResumeParserService {
         if (customCallerInjected && llmCaller != null) {
             return true;
         }
-        if (configService == null || llmCaller == null) {
+        if (llmCaller == null) {
             return false;
         }
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.RESUME_OPTIMIZE);
     }
 
     /**

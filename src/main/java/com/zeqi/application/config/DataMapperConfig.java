@@ -10,6 +10,7 @@ import org.springframework.context.annotation.Configuration;
 @Configuration
 @MapperScan({
         "com.zeqi.application.mapper",
+        "com.zeqi.application.ai.mapper",
         "com.zeqi.application.scoring.mapper",
         "com.zeqi.application.notification.mapper",
         "com.zeqi.application.soe.mapper",

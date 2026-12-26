@@ -1,6 +1,8 @@
 package com.zeqi.application.scoring.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.scoring.dto.MarketInsightModels;
 import com.zeqi.application.scoring.dto.MarketInsightModels.*;
@@ -136,20 +138,15 @@ public class MarketInsightService {
         this.adapterRegistry = adapterRegistry;
     }
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     public void setConfigService(ConfigService configService) {
         this.configService = configService;
     }
 
     public boolean isAiConfigured() {
-        if (configService == null) {
-            return false;
-        }
-        String baseUrl = configService.getConfigValue("BASE_URL");
-        String apiKey = configService.getConfigValue("API_KEY");
-        String model = configService.getConfigValue("MODEL");
-        return baseUrl != null && !baseUrl.isBlank()
-                && apiKey != null && !apiKey.isBlank()
-                && model != null && !model.isBlank();
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.QUICK_ASSIST);
     }
 
     private List<BossJobDataEntity> loadPlatformJobs(String platform) {

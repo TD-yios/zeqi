@@ -80,6 +80,7 @@ public class ScoringSchemaInitializer {
             ensureWpinTables(stmt);
             ensureGxrcTables(stmt);
             ensureExploreAndStarTables(stmt);
+            ensureAiRoutingTables(stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -2098,6 +2099,96 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_tsh_last_searched ON targeted_search_history (last_searched_at DESC)");
+    }
+
+    /**
+     * T-31：统一 AI 模型池、分场景路由与本地用量账本（均属个人数据表，严禁加入 BuildCleanTemplateDb 保留白名单）。
+     */
+    public static void ensureAiRoutingTables(Statement stmt) throws SQLException {
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS ai_provider_profile (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    protocol TEXT NOT NULL DEFAULT 'OPENAI_COMPAT'
+                        CHECK (protocol IN ('OPENAI_COMPAT', 'OLLAMA', 'ANTHROPIC', 'GEMINI')),
+                    base_url TEXT NOT NULL DEFAULT '',
+                    api_key TEXT NOT NULL DEFAULT '',
+                    default_model TEXT NOT NULL DEFAULT '',
+                    cached_models_json TEXT NOT NULL DEFAULT '[]',
+                    proxy_mode TEXT NOT NULL DEFAULT 'FOLLOW_GLOBAL'
+                        CHECK (proxy_mode IN ('FOLLOW_GLOBAL', 'DIRECT', 'CUSTOM')),
+                    proxy_url TEXT NOT NULL DEFAULT '',
+                    reasoning_effort TEXT NOT NULL DEFAULT 'auto',
+                    capabilities_json TEXT NOT NULL DEFAULT '{}',
+                    extra_params_json TEXT NOT NULL DEFAULT '{}',
+                    input_price_per_1m REAL,
+                    output_price_per_1m REAL,
+                    currency TEXT NOT NULL DEFAULT 'CNY'
+                        CHECK (currency IN ('CNY', 'USD')),
+                    is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0, 1)),
+                    allow_as_fallback INTEGER NOT NULL DEFAULT 0 CHECK (allow_as_fallback IN (0, 1)),
+                    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    last_test_status TEXT,
+                    last_test_message TEXT,
+                    last_test_latency_ms INTEGER,
+                    last_tested_at TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        Set<String> providerCols = loadTableColumns(stmt, "ai_provider_profile");
+        addColumnIfMissing(stmt, providerCols, "ai_provider_profile", "cached_models_json", "TEXT NOT NULL DEFAULT '[]'");
+        addColumnIfMissing(stmt, providerCols, "ai_provider_profile", "allow_as_fallback", "INTEGER NOT NULL DEFAULT 0");
+        addColumnIfMissing(stmt, providerCols, "ai_provider_profile", "version", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, providerCols, "ai_provider_profile", "last_test_latency_ms", "INTEGER");
+        stmt.executeUpdate("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uq_ai_provider_single_primary
+                    ON ai_provider_profile(is_primary) WHERE is_primary = 1
+                """);
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS ai_scene_route (
+                    scene_key TEXT PRIMARY KEY,
+                    provider_id TEXT,
+                    model_override TEXT,
+                    reasoning_effort_override TEXT,
+                    fallback_mode TEXT NOT NULL DEFAULT 'OFF'
+                        CHECK (fallback_mode IN ('OFF', 'SPECIFIC', 'POOL_AUTO')),
+                    fallback_provider_id TEXT,
+                    fallback_model_override TEXT,
+                    max_tokens_budget INTEGER,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS ai_token_usage_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    day_key TEXT NOT NULL,
+                    scene_key TEXT NOT NULL,
+                    provider_id TEXT NOT NULL DEFAULT 'primary',
+                    provider_name TEXT NOT NULL DEFAULT '',
+                    model_name TEXT NOT NULL DEFAULT '',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    total_tokens INTEGER NOT NULL DEFAULT 0,
+                    usage_known INTEGER NOT NULL DEFAULT 1 CHECK (usage_known IN (0, 1)),
+                    estimated_cost REAL,
+                    currency TEXT NOT NULL DEFAULT 'CNY' CHECK (currency IN ('CNY', 'USD')),
+                    elapsed_ms INTEGER NOT NULL DEFAULT 0,
+                    success INTEGER NOT NULL DEFAULT 1 CHECK (success IN (0, 1)),
+                    fallback_used INTEGER NOT NULL DEFAULT 0 CHECK (fallback_used IN (0, 1)),
+                    error_code TEXT,
+                    session_id TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ai_token_usage_day ON ai_token_usage_log(day_key DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ai_token_usage_scene_day ON ai_token_usage_log(scene_key, day_key DESC)");
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_ai_token_usage_session ON ai_token_usage_log(session_id) WHERE session_id IS NOT NULL");
     }
 
     /**

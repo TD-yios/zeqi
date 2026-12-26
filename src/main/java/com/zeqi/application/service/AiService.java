@@ -1,6 +1,10 @@
 package com.zeqi.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.zeqi.application.ai.AiRoutingModels.*;
+import com.zeqi.application.ai.service.AiProviderHealthTracker;
+import com.zeqi.application.ai.service.AiRouteResolverService;
+import com.zeqi.application.ai.service.AiTokenUsageService;
 import com.zeqi.application.entity.AiEntity;
 import com.zeqi.application.mapper.AiMapper;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
@@ -75,6 +79,64 @@ public class AiService {
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
+    @Autowired(required = false)
+    private AiProviderHealthTracker healthTracker;
+
+    @Autowired(required = false)
+    private AiTokenUsageService tokenUsageService;
+
+    /** 便于单元测试注入路由、健康冷却与账本协作者。 */
+    public void setRoutingCollaboratorsForTesting(
+            AiRouteResolverService routeResolverService,
+            AiProviderHealthTracker healthTracker,
+            AiTokenUsageService tokenUsageService
+    ) {
+        this.routeResolverService = routeResolverService;
+        this.healthTracker = healthTracker;
+        this.tokenUsageService = tokenUsageService;
+    }
+
+    /**
+     * 结构化 AI 调用异常：区分可兜底故障（429/402/502-504/超时/网络）与不可兜底错误（400/401/403/404/422/中断）。
+     */
+    public static class AiInvocationException extends RuntimeException {
+        private final int httpStatus;
+        private final String errorCode;
+        private final boolean retryable;
+        private final boolean quotaExhausted;
+        private final String providerId;
+        private final String modelName;
+
+        public AiInvocationException(
+                int httpStatus,
+                String errorCode,
+                boolean retryable,
+                boolean quotaExhausted,
+                String providerId,
+                String modelName,
+                String message,
+                Throwable cause
+        ) {
+            super(message, cause);
+            this.httpStatus = httpStatus;
+            this.errorCode = errorCode;
+            this.retryable = retryable;
+            this.quotaExhausted = quotaExhausted;
+            this.providerId = providerId;
+            this.modelName = modelName;
+        }
+
+        public int getHttpStatus() { return httpStatus; }
+        public String getErrorCode() { return errorCode; }
+        public boolean isRetryable() { return retryable; }
+        public boolean isQuotaExhausted() { return quotaExhausted; }
+        public String getProviderId() { return providerId; }
+        public String getModelName() { return modelName; }
+    }
 
     public enum NativeWebSearchDialect {
         OPENAI_RESPONSES,
@@ -158,7 +220,8 @@ public class AiService {
             String reasoningEffortApplied,
             boolean webSearchApplied,
             List<WebCitation> citations,
-            NativeWebSearchFailure webSearchFailure
+            NativeWebSearchFailure webSearchFailure,
+            int cachedTokens
     ) {
         public AiChatResult(
                 String content,
@@ -169,7 +232,7 @@ public class AiService {
                 int totalTokens,
                 long elapsedMs
         ) {
-            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, null, false, List.of(), null);
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, null, false, List.of(), null, 0);
         }
 
         public AiChatResult(
@@ -182,7 +245,7 @@ public class AiService {
                 long elapsedMs,
                 String reasoningEffortApplied
         ) {
-            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, reasoningEffortApplied, false, List.of(), null);
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens, elapsedMs, reasoningEffortApplied, false, List.of(), null, 0);
         }
 
         public AiChatResult(
@@ -198,7 +261,24 @@ public class AiService {
                 List<WebCitation> citations
         ) {
             this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens,
-                    elapsedMs, reasoningEffortApplied, webSearchApplied, citations, null);
+                    elapsedMs, reasoningEffortApplied, webSearchApplied, citations, null, 0);
+        }
+
+        public AiChatResult(
+                String content,
+                String modelUsed,
+                String endpointUsed,
+                int promptTokens,
+                int completionTokens,
+                int totalTokens,
+                long elapsedMs,
+                String reasoningEffortApplied,
+                boolean webSearchApplied,
+                List<WebCitation> citations,
+                NativeWebSearchFailure webSearchFailure
+        ) {
+            this(content, modelUsed, endpointUsed, promptTokens, completionTokens, totalTokens,
+                    elapsedMs, reasoningEffortApplied, webSearchApplied, citations, webSearchFailure, 0);
         }
     }
 
@@ -206,7 +286,11 @@ public class AiService {
      * 发送 AI 请求（非流式）并返回回复内容（向后兼容旧打招呼调用）。
      */
     public String sendRequest(String content) {
-        return sendChatCompletion(null, content, false, DEFAULT_TIMEOUT_SECONDS).content();
+        return sendRequest(AiScene.QUICK_ASSIST, content);
+    }
+
+    public String sendRequest(AiScene scene, String content) {
+        return sendChatCompletion(scene, null, content, false, DEFAULT_TIMEOUT_SECONDS).content();
     }
 
     /**
@@ -219,12 +303,18 @@ public class AiService {
             String userPrompt,
             int timeoutSeconds
     ) {
-        var cfg = configService.getAiConfigs();
-        String baseUrl = cfg.get("BASE_URL");
-        String apiKey = cfg.get("API_KEY");
-        String model = cfg.get("MODEL");
-        String reasoningEffort = normalizeReasoningEffort(configService.getConfigValue(CONFIG_KEY_REASONING_EFFORT));
-        return sendWebSearchCompletionWithConfig(baseUrl, apiKey, model, null, reasoningEffort, systemPrompt, userPrompt, timeoutSeconds);
+        return sendWebSearchCompletion(AiScene.WEB_SEARCH, systemPrompt, userPrompt, timeoutSeconds);
+    }
+
+    public AiChatResult sendWebSearchCompletion(
+            AiScene scene,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds
+    ) {
+        int effectiveTimeout = Math.max(15, timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT_SECONDS);
+        ResolvedAiRoute route = resolveSceneRouteOrLegacy(scene != null ? scene : AiScene.WEB_SEARCH, "原生联网背调");
+        return executeWebSearchWithSceneFallback(route, systemPrompt, userPrompt, effectiveTimeout);
     }
 
     public AiChatResult sendWebSearchCompletionWithConfig(
@@ -237,15 +327,55 @@ public class AiService {
             String userPrompt,
             int timeoutSeconds
     ) {
-        if (baseUrl == null || baseUrl.isBlank() || apiKey == null || apiKey.isBlank() || model == null || model.isBlank()) {
+        return sendWebSearchCompletionWithDirective(
+                baseUrl, apiKey, model, ProxyDirective.fromLegacyOverride(overrideProxy),
+                reasoningEffort, systemPrompt, userPrompt, timeoutSeconds, null
+        );
+    }
+
+    public AiChatResult sendWebSearchCompletionWithDirective(
+            String baseUrl,
+            String apiKey,
+            String model,
+            ProxyDirective proxyDirective,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds,
+            Long explicitDeadlineNanos
+    ) {
+        return sendWebSearchCompletionWithDirective(
+                baseUrl, apiKey, model, proxyDirective, reasoningEffort,
+                systemPrompt, userPrompt, timeoutSeconds, explicitDeadlineNanos, false
+        );
+    }
+
+    public AiChatResult sendWebSearchCompletionWithDirective(
+            String baseUrl,
+            String apiKey,
+            String model,
+            ProxyDirective proxyDirective,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds,
+            Long explicitDeadlineNanos,
+            boolean allowBlankKey
+    ) {
+        boolean allowBlank = allowBlankKey || AiRouteResolverService.isBlankKeyAllowedByUrl(baseUrl);
+        if (baseUrl == null || baseUrl.isBlank() || model == null || model.isBlank()
+                || (!allowBlank && (apiKey == null || apiKey.isBlank()))) {
             throw new IllegalStateException("模型尚未配置（BASE_URL / API_KEY / MODEL），无法执行原生联网背调");
         }
         int effectiveTimeout = Math.max(15, timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_TIMEOUT_SECONDS);
         String trimmedModel = model.trim();
-        String trimmedKey = apiKey.trim();
+        String trimmedKey = apiKey != null ? apiKey.trim() : "";
         String normalizedEffort = normalizeReasoningEffort(reasoningEffort);
         long startMs = System.currentTimeMillis();
-        long deadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(effectiveTimeout);
+        long deadlineNanos = explicitDeadlineNanos != null
+                ? explicitDeadlineNanos
+                : (nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(effectiveTimeout));
+        String overrideProxyCompat = toLegacyProxyCompat(proxyDirective);
 
         List<NativeWebSearchDialect> plan = resolveNativeWebSearchPlan(baseUrl, trimmedModel);
         AiChatResult bestNoCitationResult = null;
@@ -269,7 +399,7 @@ public class AiService {
             }
             try {
                 DialectAttempt attempt = executeNativeWebSearchDialect(
-                        dialect, baseUrl, trimmedKey, trimmedModel, overrideProxy, normalizedEffort,
+                        dialect, baseUrl, trimmedKey, trimmedModel, overrideProxyCompat, proxyDirective, normalizedEffort,
                         systemPrompt, userPrompt, effectiveTimeout, startMs, deadlineNanos
                 );
                 if (attempt != null && attempt.endpoint() != null && !attempt.endpoint().isBlank()) {
@@ -285,6 +415,11 @@ public class AiService {
                     }
                 } else if (attempt != null && attempt.failure() != null) {
                     failures.add(attempt.failure());
+                    if (isRetryableWebSearchFailure(attempt.failure())) {
+                        log.warn("模型原生联网命中可重试故障(status={}, kind={})，立即早退交由外层单跳兜底: dialect={}, model={}",
+                                attempt.failure().httpStatus(), attempt.failure().failureKind(), dialect, trimmedModel);
+                        break;
+                    }
                 }
             } catch (InterruptedException ie) {
                 Thread.currentThread().interrupt();
@@ -298,7 +433,13 @@ public class AiService {
                     break;
                 }
                 log.warn("模型原生联网协议调用异常 (dialect={}, model={}): {}", dialect, trimmedModel, e.getMessage());
-                failures.add(classifyNativeSearchException(dialect, lastEndpoint, trimmedKey, e));
+                NativeWebSearchFailure classified = classifyNativeSearchException(dialect, lastEndpoint, trimmedKey, e);
+                failures.add(classified);
+                if (isRetryableWebSearchFailure(classified)) {
+                    log.warn("模型原生联网命中可重试异常(status={}, kind={})，立即早退交由外层单跳兜底: dialect={}, model={}",
+                            classified.httpStatus(), classified.failureKind(), dialect, trimmedModel);
+                    break;
+                }
             }
         }
 
@@ -310,7 +451,7 @@ public class AiService {
                 ? primaryFailure.endpoint()
                 : lastEndpoint;
         return new AiChatResult("", trimmedModel, finalEndpoint, -1, -1, -1,
-                Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of(), primaryFailure);
+                Math.max(1L, System.currentTimeMillis() - startMs), null, false, List.of(), primaryFailure, 0);
     }
 
     /**
@@ -374,16 +515,17 @@ public class AiService {
             String endpoint,
             String apiKey,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             JSONObject payload,
             long deadlineNanos,
             int maxSeconds
     ) throws Exception {
         if (Thread.currentThread().isInterrupted()) {
-            throw new InterruptedException("模型原生联网请求已中断");
+            throw new InterruptedException("模型请求已中断");
         }
         long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoClock.getAsLong());
         if (remainingMs < 1_000L) {
-            log.warn("模型原生联网剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
+            log.warn("模型请求剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
             return null;
         }
         long maxMs = TimeUnit.SECONDS.toMillis(Math.max(1, maxSeconds));
@@ -392,12 +534,12 @@ public class AiService {
         if (overrideTransport != null) {
             int remainingSec = (int) Math.min(maxSeconds, boundedMs / 1_000L);
             if (remainingSec <= 0) {
-                log.warn("模型原生联网剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
+                log.warn("模型请求剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
                 return null;
             }
             return overrideTransport.send(endpoint, apiKey, overrideProxy, payload, remainingSec);
         }
-        HttpResponse<String> resp = sendRawJsonWithBudgetMs(endpoint, apiKey, overrideProxy, payload, boundedMs);
+        HttpResponse<String> resp = sendRawJsonWithDirectiveAndBudgetMs(endpoint, apiKey, proxyDirective, payload, boundedMs);
         return new RawJsonResponse(resp.statusCode(), resp.body());
     }
 
@@ -407,6 +549,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String reasoningEffort,
             String systemPrompt,
             String userPrompt,
@@ -416,17 +559,17 @@ public class AiService {
     ) throws Exception {
         return switch (dialect) {
             case OPENAI_RESPONSES -> executeOpenAiResponsesWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, reasoningEffort, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, reasoningEffort, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
             case DASHSCOPE_NATIVE -> executeDashScopeNativeWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
             case ZHIPU_CHAT -> executeZhipuWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
             case HUNYUAN_CHAT -> executeHunyuanWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
             case QIANFAN_CHAT -> executeQianfanWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
             case OPENROUTER_CHAT -> executeOpenRouterWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
         };
     }
 
@@ -470,6 +613,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String reasoningEffort,
             String systemPrompt,
             String userPrompt,
@@ -479,12 +623,12 @@ public class AiService {
     ) throws Exception {
         String endpoint = buildResponsesEndpoint(baseUrl);
         JSONObject payload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, reasoningEffort);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.OPENAI_RESPONSES, endpoint));
         String appliedEffort = reasoningEffort;
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
             JSONObject plainPayload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, null);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, plainPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, plainPayload, deadlineNanos, maxTimeoutSeconds);
             if (retryResp != null) {
                 resp = retryResp;
                 appliedEffort = null;
@@ -499,6 +643,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String systemPrompt,
             String userPrompt,
             int maxTimeoutSeconds,
@@ -512,12 +657,12 @@ public class AiService {
         }
         boolean disableThinking = isQwenThinkingSensitiveModel(model);
         JSONObject payload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, true, disableThinking);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.DASHSCOPE_NATIVE, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isDashScopeRetryableParamError(resp.body())) {
             boolean needDisableThinking = disableThinking || mentionsEnableThinkingError(resp.body());
             JSONObject retryPayload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, false, needDisableThinking);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -531,6 +676,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String systemPrompt,
             String userPrompt,
             int maxTimeoutSeconds,
@@ -539,11 +685,11 @@ public class AiService {
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, true);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.ZHIPU_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isZhipuRetryableSearchParamError(resp.body())) {
             JSONObject retryPayload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, false);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -557,6 +703,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String systemPrompt,
             String userPrompt,
             int maxTimeoutSeconds,
@@ -565,11 +712,11 @@ public class AiService {
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, true);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.HUNYUAN_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
             JSONObject retryPayload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, false);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -583,6 +730,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String systemPrompt,
             String userPrompt,
             int maxTimeoutSeconds,
@@ -591,11 +739,11 @@ public class AiService {
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, true);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.QIANFAN_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
             JSONObject retryPayload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, false);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -609,6 +757,7 @@ public class AiService {
             String apiKey,
             String model,
             String overrideProxy,
+            ProxyDirective proxyDirective,
             String systemPrompt,
             String userPrompt,
             int maxTimeoutSeconds,
@@ -617,11 +766,11 @@ public class AiService {
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, false);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.OPENROUTER_CHAT, endpoint));
         if (resp.statusCode() == 400 || resp.statusCode() == 422) {
             JSONObject legacyPayload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, true);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, legacyPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, legacyPayload, deadlineNanos, maxTimeoutSeconds);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -1005,17 +1154,27 @@ public class AiService {
             JSONObject payload,
             long timeoutMillis
     ) throws Exception {
+        return sendRawJsonWithDirectiveAndBudgetMs(endpoint, apiKey, ProxyDirective.fromLegacyOverride(overrideProxy), payload, timeoutMillis);
+    }
+
+    HttpResponse<String> sendRawJsonWithDirectiveAndBudgetMs(
+            String endpoint,
+            String apiKey,
+            ProxyDirective proxyDirective,
+            JSONObject payload,
+            long timeoutMillis
+    ) throws Exception {
         long effectiveMs = Math.max(1L, timeoutMillis);
         URI uri = URI.create(endpoint);
         int connectSec = (int) Math.max(1L, Math.min(30L, (effectiveMs + 999L) / 1_000L));
-        HttpClient client = buildHttpClient(uri, overrideProxy, connectSec);
-        HttpRequest request = HttpRequest.newBuilder()
+        HttpClient client = buildHttpClient(uri, proxyDirective, connectSec);
+        HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                 .uri(uri)
                 .timeout(Duration.ofMillis(effectiveMs))
                 .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .header("Authorization", "Bearer " + apiKey)
-                .header("api-key", apiKey)
+                .header("Accept", "application/json");
+        applyAuthHeaders(reqBuilder, apiKey);
+        HttpRequest request = reqBuilder
                 .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
                 .build();
         CompletableFuture<HttpResponse<String>> future =
@@ -1039,7 +1198,7 @@ public class AiService {
     }
 
     /**
-     * 发送系统+用户双角色结构化请求，自动适配 Chat Completions / Responses API、推理强度与模型参数差异。
+     * 发送系统+用户双角色结构化请求（向后兼容旧无场景调用，默认归口 QUICK_ASSIST）。
      */
     public AiChatResult sendChatCompletion(
             String systemPrompt,
@@ -1047,24 +1206,27 @@ public class AiService {
             boolean expectJson,
             int timeoutSeconds
     ) {
-        var cfg = configService.getAiConfigs();
-        String reasoningEffort = configService.getConfigValue(CONFIG_KEY_REASONING_EFFORT);
-        return sendChatCompletionWithConfig(
-                cfg.get("BASE_URL"),
-                cfg.get("API_KEY"),
-                cfg.get("MODEL"),
-                null,
-                reasoningEffort,
-                systemPrompt,
-                userPrompt,
-                expectJson,
-                timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_DEEP_TIMEOUT_SECONDS
-        );
+        return sendChatCompletion(AiScene.QUICK_ASSIST, systemPrompt, userPrompt, expectJson, timeoutSeconds);
     }
 
     /**
-     * 发送多模态识图请求（同时兼容 Chat Completions image_url 与 Responses API input_image）。
-     * 若当前模型为纯文本模型不支持识图，抛出明确提示而非模糊底层错误。
+     * 按语义场景路由执行对话补全：统一 deadlineNanos、健康冷却跳过、单跳安全兜底与逐次落账。
+     */
+    public AiChatResult sendChatCompletion(
+            AiScene scene,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds
+    ) {
+        AiScene effectiveScene = scene != null ? scene : AiScene.QUICK_ASSIST;
+        int effectiveTimeout = Math.max(10, timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_DEEP_TIMEOUT_SECONDS);
+        ResolvedAiRoute route = resolveSceneRouteOrLegacy(effectiveScene, "AI 对话调用");
+        return executeChatWithSceneFallback(route, systemPrompt, userPrompt, expectJson, effectiveTimeout);
+    }
+
+    /**
+     * 发送多模态识图请求（向后兼容旧无场景调用，默认归口 VISION_EXTRACT）。
      */
     public AiChatResult sendVisionCompletion(
             String systemPrompt,
@@ -1072,18 +1234,36 @@ public class AiService {
             List<String> imageDataUrls,
             int timeoutSeconds
     ) {
-        var cfg = configService.getAiConfigs();
-        String baseUrl = cfg.get("BASE_URL");
-        String apiKey = cfg.get("API_KEY");
-        String model = cfg.get("MODEL");
-        if (baseUrl == null || baseUrl.isBlank() || apiKey == null || apiKey.isBlank() || model == null || model.isBlank()) {
-            throw new IllegalStateException("尚未配置 AI 模型（BASE_URL / API_KEY / MODEL）");
-        }
+        return sendVisionCompletion(AiScene.VISION_EXTRACT, systemPrompt, userPrompt, imageDataUrls, timeoutSeconds);
+    }
+
+    public AiChatResult sendVisionCompletion(
+            AiScene scene,
+            String systemPrompt,
+            String userPrompt,
+            List<String> imageDataUrls,
+            int timeoutSeconds
+    ) {
         if (imageDataUrls == null || imageDataUrls.isEmpty()) {
             throw new IllegalArgumentException("请至少提供一张需要识别的图片");
         }
-
+        AiScene effectiveScene = scene != null ? scene : AiScene.VISION_EXTRACT;
         int effectiveTimeout = Math.max(20, timeoutSeconds > 0 ? timeoutSeconds : 90);
+        ResolvedAiRoute route = resolveSceneRouteOrLegacy(effectiveScene, "AI 识图");
+        return executeVisionWithSceneFallback(route, systemPrompt, userPrompt, imageDataUrls, effectiveTimeout);
+    }
+
+    private AiChatResult sendVisionCompletionWithTarget(
+            ResolvedAiTarget target,
+            String systemPrompt,
+            String userPrompt,
+            List<String> imageDataUrls,
+            int timeoutSeconds,
+            long deadlineNanos
+    ) {
+        String baseUrl = target.baseUrl();
+        String apiKey = target.apiKey() != null ? target.apiKey().trim() : "";
+        String model = target.model().trim();
         boolean preferResponses = shouldPreferResponsesEndpoint(baseUrl, model);
         String primaryEndpoint = preferResponses
                 ? buildResponsesEndpoint(baseUrl)
@@ -1092,39 +1272,55 @@ public class AiService {
                 ? buildChatCompletionsEndpoint(baseUrl)
                 : buildResponsesEndpoint(baseUrl);
         long startMs = System.currentTimeMillis();
+        String proxyCompat = toLegacyProxyCompat(target.proxyDirective());
 
         try {
-            JSONObject primaryPayload = buildVisionPayload(model.trim(), systemPrompt, userPrompt, imageDataUrls, preferResponses);
-            HttpResponse<String> resp = sendRawJson(primaryEndpoint, apiKey.trim(), null, primaryPayload, effectiveTimeout);
+            JSONObject primaryPayload = buildVisionPayload(model, systemPrompt, userPrompt, imageDataUrls, preferResponses);
+            RawJsonResponse resp = sendWithinDeadline(primaryEndpoint, apiKey, proxyCompat, target.proxyDirective(), primaryPayload, deadlineNanos, timeoutSeconds);
+            if (resp == null) {
+                throw new AiInvocationException(-1, "TIMEOUT", true, false, target.providerId(), model,
+                        "AI 识图请求超时（预算耗尽）", null);
+            }
             if (resp.statusCode() == 200) {
-                return parseSuccessResponse(resp.body(), primaryEndpoint, preferResponses, model.trim(), startMs, null);
+                return parseSuccessResponse(resp.body(), primaryEndpoint, preferResponses, model, startMs, null);
             }
 
             int status = resp.statusCode();
             String errBody = resp.body();
+            if (isRetryableHttpStatus(status)) {
+                throw buildHttpInvocationException(status, errBody, apiKey, target.providerId(), model, "AI 识图请求失败");
+            }
+
             if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
                 boolean fbResponses = isResponsesEndpoint(fallbackEndpoint);
-                JSONObject fbPayload = buildVisionPayload(model.trim(), systemPrompt, userPrompt, imageDataUrls, fbResponses);
-                HttpResponse<String> fbResp = sendRawJson(fallbackEndpoint, apiKey.trim(), null, fbPayload, effectiveTimeout);
+                JSONObject fbPayload = buildVisionPayload(model, systemPrompt, userPrompt, imageDataUrls, fbResponses);
+                RawJsonResponse fbResp = sendWithinDeadline(fallbackEndpoint, apiKey, proxyCompat, target.proxyDirective(), fbPayload, deadlineNanos, timeoutSeconds);
+                if (fbResp == null) {
+                    throw new AiInvocationException(-1, "TIMEOUT", true, false, target.providerId(), model,
+                            "AI 识图请求超时（预算耗尽）", null);
+                }
                 if (fbResp.statusCode() == 200) {
-                    return parseSuccessResponse(fbResp.body(), fallbackEndpoint, fbResponses, model.trim(), startMs, null);
+                    return parseSuccessResponse(fbResp.body(), fallbackEndpoint, fbResponses, model, startMs, null);
                 }
                 status = fbResp.statusCode();
                 errBody = fbResp.body();
+                if (isRetryableHttpStatus(status)) {
+                    throw buildHttpInvocationException(status, errBody, apiKey, target.providerId(), model, "AI 识图请求失败");
+                }
             }
 
             String lower = errBody != null ? errBody.toLowerCase(Locale.ROOT) : "";
             if (status == 400 || status == 415 || status == 422
                     || lower.contains("image") || lower.contains("vision") || lower.contains("multimodal")) {
-                throw new IllegalStateException("当前模型（" + model.trim()
+                throw new IllegalStateException("当前模型（" + model
                         + "）暂不支持识图。截图仍可正常本地存档，如需自动识图请切换多模态模型（如 GPT-4o / Gemini / Claude / Qwen-VL）。");
             }
-            throw new RuntimeException("AI 识图请求失败（HTTP " + status + "）：" + truncate(errBody, 300));
-        } catch (IllegalStateException | IllegalArgumentException e) {
+            throw buildHttpInvocationException(status, errBody, apiKey, target.providerId(), model, "AI 识图请求失败");
+        } catch (AiInvocationException | IllegalStateException | IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
-            log.warn("AI 识图调用异常 (model={}): {}", model, e.getMessage());
-            throw new RuntimeException("AI 识图调用失败：" + summarizeError(e.getMessage()), e);
+            log.warn("AI 识图调用异常 (model={}): {}", model, sanitizeDiagnosticText(e.getMessage(), apiKey, 200));
+            throw classifyExceptionToInvocation(e, apiKey, target.providerId(), model, "AI 识图调用失败");
         }
     }
 
@@ -1188,27 +1384,54 @@ public class AiService {
             resp.put("message", e.getMessage());
             return resp;
         }
+        AiProtocol proto = AiRouteResolverService.isBlankKeyAllowedByUrl(gateway.baseUrl()) && gateway.apiKey().isBlank()
+                ? AiProtocol.OLLAMA : AiProtocol.OPENAI_COMPAT;
+        ResolvedAiTarget target = new ResolvedAiTarget(
+                "legacy", "legacy", proto, gateway.baseUrl(), gateway.apiKey(), "",
+                ProxyDirective.fromLegacyOverride(overrideProxy), null,
+                ProviderCapabilities.empty(), null, null, "CNY"
+        );
+        return fetchAvailableModels(target);
+    }
 
-        String endpoint = buildModelsEndpoint(gateway.baseUrl());
+    public Map<String, Object> fetchAvailableModels(ResolvedAiTarget target) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        String endpoint = buildModelsEndpoint(target.baseUrl());
         long startMs = System.currentTimeMillis();
         try {
             URI uri = URI.create(endpoint);
-            HttpClient client = buildHttpClient(uri, overrideProxy, 20);
-            HttpRequest req = HttpRequest.newBuilder()
+            HttpClient client = buildHttpClient(uri, target.proxyDirective(), 20);
+            HttpRequest.Builder reqBuilder = HttpRequest.newBuilder()
                     .uri(uri)
                     .timeout(Duration.ofSeconds(20))
-                    .header("Accept", "application/json")
-                    .header("Authorization", "Bearer " + gateway.apiKey())
-                    .header("api-key", gateway.apiKey())
-                    .GET()
-                    .build();
-            HttpResponse<String> httpResp = client.send(req, HttpResponse.BodyHandlers.ofString());
+                    .header("Accept", "application/json");
+            applyAuthHeaders(reqBuilder, target.apiKey());
+            HttpResponse<String> httpResp = client.send(reqBuilder.GET().build(), HttpResponse.BodyHandlers.ofString());
+
+            // Ollama 部分部署未启用 /v1/models 时自动回退 /api/tags
+            if (httpResp.statusCode() == 404 && target.protocol() == AiProtocol.OLLAMA) {
+                String ollamaTags = buildOllamaTagsEndpoint(target.baseUrl());
+                if (ollamaTags != null && !ollamaTags.equals(endpoint)) {
+                    URI tagsUri = URI.create(ollamaTags);
+                    HttpRequest.Builder tagsReq = HttpRequest.newBuilder()
+                            .uri(tagsUri)
+                            .timeout(Duration.ofSeconds(20))
+                            .header("Accept", "application/json");
+                    applyAuthHeaders(tagsReq, target.apiKey());
+                    HttpResponse<String> tagsResp = client.send(tagsReq.GET().build(), HttpResponse.BodyHandlers.ofString());
+                    if (tagsResp.statusCode() == 200) {
+                        endpoint = ollamaTags;
+                        httpResp = tagsResp;
+                    }
+                }
+            }
+
             long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
             if (httpResp.statusCode() != 200) {
                 resp.put("success", false);
                 resp.put("endpointUsed", endpoint);
                 resp.put("message", String.format("获取模型列表失败（HTTP %d）：%s",
-                        httpResp.statusCode(), summarizeError(httpResp.body())));
+                        httpResp.statusCode(), sanitizeDiagnosticText(httpResp.body(), target.apiKey(), 200)));
                 return resp;
             }
 
@@ -1223,10 +1446,10 @@ public class AiService {
                     : String.format("成功获取 %d 个可用模型（耗时 %dms）", models.size(), elapsedMs));
             return resp;
         } catch (Exception e) {
-            log.warn("拉取可用模型列表异常 (endpoint={}): {}", endpoint, e.getMessage());
+            log.warn("拉取可用模型列表异常 (endpoint={}): {}", endpoint, sanitizeDiagnosticText(e.getMessage(), target.apiKey(), 200));
             resp.put("success", false);
             resp.put("endpointUsed", endpoint);
-            resp.put("message", "获取模型列表失败：" + summarizeError(e.getMessage()));
+            resp.put("message", "获取模型列表失败：" + sanitizeDiagnosticText(e.getMessage(), target.apiKey(), 200));
             return resp;
         }
     }
@@ -1270,20 +1493,36 @@ public class AiService {
             resp.put("message", "请先填写 AI 模型名称");
             return resp;
         }
+        AiProtocol proto = AiRouteResolverService.isBlankKeyAllowedByUrl(gateway.baseUrl()) && gateway.apiKey().isBlank()
+                ? AiProtocol.OLLAMA : AiProtocol.OPENAI_COMPAT;
+        ResolvedAiTarget target = new ResolvedAiTarget(
+                "legacy", "legacy", proto, gateway.baseUrl(), gateway.apiKey(), model,
+                ProxyDirective.fromLegacyOverride(overrideProxy), requestedEffort,
+                ProviderCapabilities.empty(), null, null, "CNY"
+        );
+        return testTargetConnection(target);
+    }
 
+    public Map<String, Object> testTargetConnection(ResolvedAiTarget target) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        String requestedEffort = normalizeReasoningEffort(target.reasoningEffort());
         try {
-            AiChatResult result = sendChatCompletionWithConfig(
-                    gateway.baseUrl(),
-                    gateway.apiKey(),
-                    model,
-                    overrideProxy,
+            long deadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(30);
+            AiChatResult result = sendChatCompletionWithDirective(
+                    target.baseUrl(),
+                    target.apiKey(),
+                    target.model(),
+                    target.proxyDirective(),
                     requestedEffort,
                     "You are a concise connectivity probe. Reply with valid JSON only.",
                     "请仅回复 JSON: {\"ok\":true,\"reply\":\"pong\"}",
                     true,
-                    30
+                    30,
+                    deadlineNanos,
+                    target.allowsBlankKey() || AiRouteResolverService.isBlankKeyAllowedByUrl(target.baseUrl()),
+                    target.providerId()
             );
-            String resolvedModel = firstNonBlank(result.modelUsed(), model);
+            String resolvedModel = firstNonBlank(result.modelUsed(), target.model());
             String effortHint = "";
             if (requestedEffort != null) {
                 effortHint = result.reasoningEffortApplied() != null
@@ -1306,7 +1545,7 @@ public class AiService {
             return resp;
         } catch (Exception e) {
             resp.put("success", false);
-            resp.put("message", "LLM 连接失败：" + summarizeError(e.getMessage()));
+            resp.put("message", "LLM 连接失败：" + sanitizeDiagnosticText(e.getMessage(), target.apiKey(), 220));
             return resp;
         }
     }
@@ -1344,17 +1583,50 @@ public class AiService {
             boolean expectJson,
             int timeoutSeconds
     ) {
+        int effectiveTimeout = Math.max(10, timeoutSeconds);
+        long deadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(effectiveTimeout);
+        return sendChatCompletionWithDirective(
+                baseUrl,
+                apiKey,
+                model,
+                ProxyDirective.fromLegacyOverride(overrideProxy),
+                reasoningEffort,
+                systemPrompt,
+                userPrompt,
+                expectJson,
+                effectiveTimeout,
+                deadlineNanos,
+                AiRouteResolverService.isBlankKeyAllowedByUrl(baseUrl),
+                "direct"
+        );
+    }
+
+    private AiChatResult sendChatCompletionWithDirective(
+            String baseUrl,
+            String apiKey,
+            String model,
+            ProxyDirective proxyDirective,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds,
+            long deadlineNanos,
+            boolean allowBlankKey,
+            String providerId
+    ) {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new IllegalStateException("缺少必要配置: BASE_URL");
         }
-        if (apiKey == null || apiKey.isBlank()) {
+        String trimmedKey = apiKey != null ? apiKey.trim() : "";
+        if (trimmedKey.isEmpty() && !allowBlankKey) {
             throw new IllegalStateException("缺少必要配置: API_KEY");
         }
         if (model == null || model.isBlank()) {
             throw new IllegalStateException("缺少必要配置: MODEL");
         }
 
-        int effectiveTimeout = Math.max(10, timeoutSeconds);
+        int effectiveTimeout = Math.max(5, timeoutSeconds);
         String normalizedEffort = normalizeReasoningEffort(reasoningEffort);
         boolean preferResponses = shouldPreferResponsesEndpoint(baseUrl, model);
         String primaryEndpoint = preferResponses
@@ -1372,20 +1644,25 @@ public class AiService {
             return executeWithFallbacks(
                     primaryEndpoint,
                     fallbackEndpoint,
-                    apiKey.trim(),
+                    trimmedKey,
                     model.trim(),
-                    overrideProxy,
+                    proxyDirective,
                     normalizedEffort,
                     systemPrompt,
                     userPrompt,
                     allowTemperature,
                     allowResponseFormat,
                     effectiveTimeout,
-                    startMs
+                    startMs,
+                    deadlineNanos,
+                    providerId
             );
+        } catch (AiInvocationException e) {
+            throw e;
         } catch (Exception e) {
-            log.error("调用 AI 服务异常 (model={}, endpoint={})", model, primaryEndpoint, e);
-            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+            log.error("调用 AI 服务异常 (model={}, endpoint={}): {}", model, primaryEndpoint,
+                    sanitizeDiagnosticText(e.getMessage(), trimmedKey, 240));
+            throw classifyExceptionToInvocation(e, trimmedKey, providerId, model.trim(), "AI请求失败");
         }
     }
 
@@ -1394,20 +1671,26 @@ public class AiService {
             String fallbackEndpoint,
             String apiKey,
             String model,
-            String overrideProxy,
+            ProxyDirective proxyDirective,
             String reasoningEffort,
             String systemPrompt,
             String userPrompt,
             boolean allowTemperature,
             boolean allowResponseFormat,
             int timeoutSeconds,
-            long startMs
+            long startMs,
+            long deadlineNanos,
+            String providerId
     ) throws Exception {
         boolean isPrimaryResponses = isResponsesEndpoint(primaryEndpoint);
-        HttpResponse<String> response = invokeHttp(
-                primaryEndpoint, apiKey, model, overrideProxy, reasoningEffort, systemPrompt, userPrompt,
-                isPrimaryResponses, allowTemperature, allowResponseFormat, timeoutSeconds
+        RawJsonResponse response = invokeHttpWithDeadline(
+                primaryEndpoint, apiKey, model, proxyDirective, reasoningEffort, systemPrompt, userPrompt,
+                isPrimaryResponses, allowTemperature, allowResponseFormat, timeoutSeconds, deadlineNanos
         );
+        if (response == null) {
+            throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
+                    "AI 请求超时（剩余预算不足）", null);
+        }
 
         if (response.statusCode() == 200) {
             return parseSuccessResponse(response.body(), primaryEndpoint, isPrimaryResponses, model, startMs, reasoningEffort);
@@ -1415,82 +1698,93 @@ public class AiService {
 
         int status = response.statusCode();
         String errBody = response.body();
-        log.warn("AI 主端点返回非 200: status={}, endpoint={}, body={}", status, primaryEndpoint, truncate(errBody, 600));
+        log.warn("AI 主端点返回非 200: status={}, endpoint={}, body={}", status, primaryEndpoint,
+                sanitizeDiagnosticText(errBody, apiKey, 360));
+
+        // 遇可兜底错误（429 / 402 / 502 / 503 / 504）立即早退给外层单跳兜底，严禁在内层切换端点放大请求
+        if (isRetryableHttpStatus(status)) {
+            throw buildHttpInvocationException(status, errBody, apiKey, providerId, model, "AI请求失败");
+        }
 
         // 1) 参数不兼容（如 temperature / response_format / reasoning_effort / reasoning 限制，兼容 400 与 422）先在同端点剥离可选参数重试
         if ((status == 400 || status == 422) && (allowTemperature || allowResponseFormat || reasoningEffort != null) && isParameterCompatibilityError(errBody)) {
             log.warn("检测到参数兼容性错误，剥离 temperature/response_format/reasoning 重试同一端点: {}", primaryEndpoint);
-            HttpResponse<String> strippedResp = invokeHttp(
-                    primaryEndpoint, apiKey, model, overrideProxy, null, systemPrompt, userPrompt,
-                    isPrimaryResponses, false, false, timeoutSeconds
+            RawJsonResponse strippedResp = invokeHttpWithDeadline(
+                    primaryEndpoint, apiKey, model, proxyDirective, null, systemPrompt, userPrompt,
+                    isPrimaryResponses, false, false, timeoutSeconds, deadlineNanos
             );
+            if (strippedResp == null) {
+                throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
+                        "AI 请求超时（参数降级重试预算耗尽）", null);
+            }
             if (strippedResp.statusCode() == 200) {
                 return parseSuccessResponse(strippedResp.body(), primaryEndpoint, isPrimaryResponses, model, startMs, null);
             }
             status = strippedResp.statusCode();
             errBody = strippedResp.body();
+            if (isRetryableHttpStatus(status)) {
+                throw buildHttpInvocationException(status, errBody, apiKey, providerId, model, "AI请求失败");
+            }
         }
 
-        // 2) 端点协议不兼容（Chat Completions ↔ Responses API）时自动切换备用端点重试一次（先尝试保留 reasoningEffort，失败再剥离）
+        // 2) 端点协议不兼容（Chat Completions ↔ Responses API）时自动切换备用端点重试一次
         if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
             boolean isFallbackResponses = isResponsesEndpoint(fallbackEndpoint);
             log.warn("自动切换兼容端点重试: {} -> {}", primaryEndpoint, fallbackEndpoint);
-            HttpResponse<String> fbResp = invokeHttp(
-                    fallbackEndpoint, apiKey, model, overrideProxy, reasoningEffort, systemPrompt, userPrompt,
-                    isFallbackResponses, false, false, timeoutSeconds
+            RawJsonResponse fbResp = invokeHttpWithDeadline(
+                    fallbackEndpoint, apiKey, model, proxyDirective, reasoningEffort, systemPrompt, userPrompt,
+                    isFallbackResponses, false, false, timeoutSeconds, deadlineNanos
             );
+            if (fbResp == null) {
+                throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
+                        "AI 请求超时（兼容端点切换预算耗尽）", null);
+            }
             if (fbResp.statusCode() == 200) {
                 return parseSuccessResponse(fbResp.body(), fallbackEndpoint, isFallbackResponses, model, startMs, reasoningEffort);
             }
+            if (isRetryableHttpStatus(fbResp.statusCode())) {
+                throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, providerId, model, "AI请求失败");
+            }
             if ((fbResp.statusCode() == 400 || fbResp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(fbResp.body())) {
-                HttpResponse<String> fbPlain = invokeHttp(
-                        fallbackEndpoint, apiKey, model, overrideProxy, null, systemPrompt, userPrompt,
-                        isFallbackResponses, false, false, timeoutSeconds
+                RawJsonResponse fbPlain = invokeHttpWithDeadline(
+                        fallbackEndpoint, apiKey, model, proxyDirective, null, systemPrompt, userPrompt,
+                        isFallbackResponses, false, false, timeoutSeconds, deadlineNanos
                 );
-                if (fbPlain.statusCode() == 200) {
+                if (fbPlain != null && fbPlain.statusCode() == 200) {
                     return parseSuccessResponse(fbPlain.body(), fallbackEndpoint, isFallbackResponses, model, startMs, null);
                 }
-                fbResp = fbPlain;
+                if (fbPlain != null) {
+                    fbResp = fbPlain;
+                }
             }
-            log.error("AI 备用端点仍失败: status={}, endpoint={}, body={}", fbResp.statusCode(), fallbackEndpoint, truncate(fbResp.body(), 600));
-            throw new RuntimeException("AI请求失败，状态码: " + fbResp.statusCode() + ", 详情: " + truncate(fbResp.body(), 500));
+            log.error("AI 备用端点仍失败: status={}, endpoint={}, body={}", fbResp.statusCode(), fallbackEndpoint,
+                    sanitizeDiagnosticText(fbResp.body(), apiKey, 360));
+            throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, providerId, model, "AI请求失败");
         }
 
-        throw new RuntimeException("AI请求失败，状态码: " + status + ", 详情: " + truncate(errBody, 500));
+        throw buildHttpInvocationException(status, errBody, apiKey, providerId, model, "AI请求失败");
     }
 
-    private HttpResponse<String> invokeHttp(
+    private RawJsonResponse invokeHttpWithDeadline(
             String endpoint,
             String apiKey,
             String model,
-            String overrideProxy,
+            ProxyDirective proxyDirective,
             String reasoningEffort,
             String systemPrompt,
             String userPrompt,
             boolean useResponsesFormat,
             boolean includeTemperature,
             boolean includeJsonResponseFormat,
-            int timeoutSeconds
+            int timeoutSeconds,
+            long deadlineNanos
     ) throws Exception {
-        URI uri = URI.create(endpoint);
-        HttpClient client = buildHttpClient(uri, overrideProxy, timeoutSeconds);
-
         JSONObject requestData = buildRequestPayload(
                 model, systemPrompt, userPrompt, useResponsesFormat,
                 includeTemperature, includeJsonResponseFormat, reasoningEffort
         );
-
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(uri)
-                .timeout(Duration.ofSeconds(timeoutSeconds))
-                .header("Content-Type", "application/json")
-                .header("Accept", "application/json")
-                .header("Authorization", "Bearer " + apiKey)
-                .header("api-key", apiKey)
-                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString()))
-                .build();
-
-        return client.send(request, HttpResponse.BodyHandlers.ofString());
+        return sendWithinDeadline(endpoint, apiKey, toLegacyProxyCompat(proxyDirective),
+                proxyDirective, requestData, deadlineNanos, timeoutSeconds);
     }
 
     /**
@@ -1589,20 +1883,40 @@ public class AiService {
         if (totalTokens < 0 && promptTokens >= 0 && completionTokens >= 0) {
             totalTokens = promptTokens + completionTokens;
         }
+        int cachedTokens = extractCachedTokens(usageObject);
 
         long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
         LocalDateTime createdTime = created > 0
                 ? Instant.ofEpochSecond(created).atZone(ZoneId.systemDefault()).toLocalDateTime()
                 : LocalDateTime.now();
         DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-        log.info("AI响应: id={}, time={}, model={}, endpoint={}, effort={}, webSearch={}({}), elapsedMs={}, tokens={}/{}/{}",
+        log.info("AI响应: id={}, time={}, model={}, endpoint={}, effort={}, webSearch={}({}), elapsedMs={}, tokens={}/{}/{} (cached={})",
                 requestId, createdTime.format(formatter), usedModel, shortEndpointMode(endpoint),
                 appliedEffort != null ? appliedEffort : "auto",
                 searchExecuted, citations.size(),
-                elapsedMs, promptTokens, completionTokens, totalTokens);
+                elapsedMs, promptTokens, completionTokens, totalTokens, cachedTokens);
 
         return new AiChatResult(responseContent, usedModel, endpoint, promptTokens, completionTokens, totalTokens,
-                elapsedMs, appliedEffort, searchExecuted, citations);
+                elapsedMs, appliedEffort, searchExecuted, citations, null, cachedTokens);
+    }
+
+    public static int extractCachedTokens(JSONObject usageObject) {
+        if (usageObject == null) return 0;
+        JSONObject promptDetails = usageObject.optJSONObject("prompt_tokens_details");
+        if (promptDetails != null && promptDetails.has("cached_tokens")) {
+            return Math.max(0, promptDetails.optInt("cached_tokens", 0));
+        }
+        JSONObject inputDetails = usageObject.optJSONObject("input_tokens_details");
+        if (inputDetails != null && inputDetails.has("cached_tokens")) {
+            return Math.max(0, inputDetails.optInt("cached_tokens", 0));
+        }
+        if (usageObject.has("prompt_cache_hit_tokens")) {
+            return Math.max(0, usageObject.optInt("prompt_cache_hit_tokens", 0));
+        }
+        if (usageObject.has("cache_read_input_tokens")) {
+            return Math.max(0, usageObject.optInt("cache_read_input_tokens", 0));
+        }
+        return 0;
     }
 
     /**
@@ -2118,8 +2432,17 @@ public class AiService {
         return false;
     }
 
+    HttpClient buildHttpClientForTesting(URI targetUri, ProxyDirective proxyDirective, int timeoutInSeconds) {
+        return buildHttpClient(targetUri, proxyDirective, timeoutInSeconds);
+    }
+
     private HttpClient buildHttpClient(URI targetUri, String overrideProxy, int timeoutInSeconds) {
+        return buildHttpClient(targetUri, ProxyDirective.fromLegacyOverride(overrideProxy), timeoutInSeconds);
+    }
+
+    private HttpClient buildHttpClient(URI targetUri, ProxyDirective proxyDirective, int timeoutInSeconds) {
         HttpClient.Builder builder = HttpClient.newBuilder()
+                .followRedirects(HttpClient.Redirect.NEVER)
                 .connectTimeout(Duration.ofSeconds(Math.min(30, Math.max(5, timeoutInSeconds))));
 
         if (targetUri != null && isLocalOrPrivateHost(targetUri.getHost())) {
@@ -2127,9 +2450,20 @@ public class AiService {
             return builder.build();
         }
 
-        String proxyUrl = overrideProxy != null ? overrideProxy : configService.getConfigValue("AI_PROXY");
-        if (proxyUrl == null || proxyUrl.isBlank()) {
-            proxyUrl = System.getenv("AI_PROXY");
+        ProxyDirective directive = proxyDirective != null ? proxyDirective : ProxyDirective.followGlobal();
+        if (directive.mode() == ProxyMode.DIRECT) {
+            log.debug("凭证显式配置强制直连，跳过 AI_PROXY 与环境变量代理");
+            return builder.build();
+        }
+
+        String proxyUrl;
+        if (directive.mode() == ProxyMode.CUSTOM) {
+            proxyUrl = directive.customProxyUrl();
+        } else {
+            proxyUrl = configService != null ? configService.getConfigValue("AI_PROXY") : null;
+            if (proxyUrl == null || proxyUrl.isBlank()) {
+                proxyUrl = System.getenv("AI_PROXY");
+            }
         }
         if (proxyUrl != null && !proxyUrl.isBlank()) {
             try {
@@ -2138,15 +2472,430 @@ public class AiService {
                     normalized = "http://" + normalized;
                 }
                 URI proxyUri = URI.create(normalized);
-                if (proxyUri.getHost() != null && proxyUri.getPort() > 0) {
+                String scheme = proxyUri.getScheme() != null ? proxyUri.getScheme().toLowerCase(Locale.ROOT) : "";
+                boolean validScheme = "http".equals(scheme) || "https".equals(scheme);
+                if (validScheme && proxyUri.getHost() != null && !proxyUri.getHost().isBlank()
+                        && proxyUri.getPort() > 0 && proxyUri.getPort() <= 65535) {
                     builder.proxy(ProxySelector.of(new InetSocketAddress(proxyUri.getHost(), proxyUri.getPort())));
                     log.debug("AI 请求使用显式代理: {}:{}", proxyUri.getHost(), proxyUri.getPort());
+                } else if (directive.mode() == ProxyMode.CUSTOM) {
+                    throw new IllegalArgumentException("自定义代理地址无效，请检查协议、主机与端口设置（例如 http://127.0.0.1:7897）");
+                } else {
+                    log.warn("全局 AI_PROXY 格式不完整（将回退默认网络出口）: {}", sanitizeProxyForLog(proxyUrl));
                 }
+            } catch (IllegalArgumentException e) {
+                if (directive.mode() == ProxyMode.CUSTOM) {
+                    throw new IllegalArgumentException("自定义代理地址无效，请检查协议、主机与端口设置（例如 http://127.0.0.1:7897）");
+                }
+                log.warn("解析全局 AI_PROXY 失败（将回退默认网络出口）: {}", sanitizeProxyForLog(proxyUrl));
             } catch (Exception e) {
-                log.warn("解析 AI_PROXY 失败（将回退默认网络出口）: {} -> {}", proxyUrl, e.getMessage());
+                if (directive.mode() == ProxyMode.CUSTOM) {
+                    throw new IllegalArgumentException("自定义代理地址无效，请检查协议、主机与端口设置（例如 http://127.0.0.1:7897）");
+                }
+                log.warn("解析全局 AI_PROXY 失败（将回退默认网络出口）: {}", sanitizeProxyForLog(proxyUrl));
             }
         }
         return builder.build();
+    }
+
+    private static String sanitizeProxyForLog(String rawProxy) {
+        if (rawProxy == null || rawProxy.isBlank()) return "";
+        return rawProxy.trim().replaceAll("://[^/@\\s]+@", "://***@");
+    }
+
+    private static void applyAuthHeaders(HttpRequest.Builder reqBuilder, String apiKey) {
+        if (apiKey != null && !apiKey.isBlank()) {
+            String trimmed = apiKey.trim();
+            reqBuilder.header("Authorization", "Bearer " + trimmed);
+            reqBuilder.header("api-key", trimmed);
+        }
+    }
+
+    private static String toLegacyProxyCompat(ProxyDirective directive) {
+        if (directive == null) return null;
+        return directive.mode() == ProxyMode.CUSTOM ? directive.customProxyUrl() : null;
+    }
+
+    private static String buildOllamaTagsEndpoint(String baseUrl) {
+        String normalized = normalizeBaseUrl(baseUrl);
+        if (normalized.isBlank()) return null;
+        try {
+            URI uri = URI.create(normalized);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isBlank()) return null;
+            int port = uri.getPort();
+            String origin = port >= 0 ? (scheme + "://" + host + ":" + port) : (scheme + "://" + host);
+            return origin + "/api/tags";
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    // ================= T-31 场景路由执行、单跳安全兜底与记账 =================
+
+    private ResolvedAiRoute resolveSceneRouteOrLegacy(AiScene scene, String actionLabel) {
+        if (routeResolverService != null) {
+            return routeResolverService.resolve(scene)
+                    .orElseThrow(() -> new IllegalStateException(
+                            "尚未配置可用于「" + scene.displayName() + "」的 AI 模型，请先前往「设置 → 模型与服务」接入模型"));
+        }
+        if (configService == null) {
+            throw new IllegalStateException("AI 配置服务未初始化，无法执行" + actionLabel);
+        }
+        Map<String, String> cfg = configService.getAiGatewaySettings();
+        if (cfg == null || cfg.isEmpty()) {
+            cfg = configService.getAiConfigs();
+        }
+        String baseUrl = Objects.toString(cfg.get("BASE_URL"), "").trim();
+        String apiKey = Objects.toString(cfg.get("API_KEY"), "").trim();
+        String model = Objects.toString(cfg.get("MODEL"), "").trim();
+        boolean allowBlank = AiRouteResolverService.isBlankKeyAllowedByUrl(baseUrl);
+        if (baseUrl.isEmpty() || model.isEmpty() || (apiKey.isEmpty() && !allowBlank)) {
+            cfg = configService.getAiConfigs();
+            baseUrl = Objects.toString(cfg.get("BASE_URL"), "").trim();
+            apiKey = Objects.toString(cfg.get("API_KEY"), "").trim();
+            model = Objects.toString(cfg.get("MODEL"), "").trim();
+        }
+        String effort = normalizeReasoningEffort(configService.getConfigValue(CONFIG_KEY_REASONING_EFFORT));
+        AiProtocol proto = allowBlank && apiKey.isEmpty() ? AiProtocol.OLLAMA : AiProtocol.OPENAI_COMPAT;
+        ResolvedAiTarget legacyTarget = new ResolvedAiTarget(
+                "primary", "默认主力模型", proto, baseUrl, apiKey, model,
+                allowBlank ? ProxyDirective.direct() : ProxyDirective.followGlobal(),
+                effort, ProviderCapabilities.empty(), null, null, "CNY"
+        );
+        return new ResolvedAiRoute(scene, legacyTarget, null, false, false);
+    }
+
+    private AiChatResult executeChatWithSceneFallback(
+            ResolvedAiRoute route,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds
+    ) {
+        ResolvedAiTarget primary = route.primary();
+        ResolvedAiTarget fallback = route.fallback();
+        boolean hasFallback = fallback != null;
+
+        if (route.skipPrimaryToFallback() && hasFallback) {
+            log.info("主模型 {} 处于短时冷却，场景 {} 直接切换健康兜底模型 {}",
+                    primary.providerId(), route.scene(), fallback.providerId());
+            long fbDeadline = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+            return invokeAndTrackChat(route.scene(), fallback, systemPrompt, userPrompt, expectJson, timeoutSeconds, fbDeadline, true);
+        }
+
+        int primaryBudgetSec = hasFallback ? Math.max(10, (int) Math.round(timeoutSeconds * 0.7)) : timeoutSeconds;
+        int totalBudgetSec = hasFallback ? (timeoutSeconds + Math.min(30, Math.max(15, (int) Math.ceil(timeoutSeconds * 0.3)))) : timeoutSeconds;
+        long totalDeadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(totalBudgetSec);
+        long primaryDeadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(primaryBudgetSec);
+
+        try {
+            return invokeAndTrackChat(route.scene(), primary, systemPrompt, userPrompt, expectJson, primaryBudgetSec, primaryDeadlineNanos, false);
+        } catch (AiInvocationException firstErr) {
+            if (!hasFallback || !firstErr.isRetryable() || Thread.currentThread().isInterrupted()) {
+                throw firstErr;
+            }
+            int remainingSec = remainingTimeoutSeconds(totalDeadlineNanos, totalBudgetSec);
+            if (remainingSec < 5) {
+                log.warn("场景 {} 主路失败({})但剩余总超时预算不足({}s)，跳过兜底", route.scene(), firstErr.getErrorCode(), remainingSec);
+                throw firstErr;
+            }
+            log.warn("场景 {} 主模型 {} 失败({})，触发单跳兜底 -> {} (model={}, 剩余预算={}s)",
+                    route.scene(), primary.providerId(), firstErr.getErrorCode(), fallback.providerId(), fallback.model(), remainingSec);
+            return invokeAndTrackChat(route.scene(), fallback, systemPrompt, userPrompt, expectJson, remainingSec, totalDeadlineNanos, true);
+        }
+    }
+
+    private AiChatResult invokeAndTrackChat(
+            AiScene scene,
+            ResolvedAiTarget target,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSec,
+            long deadlineNanos,
+            boolean fallbackUsed
+    ) {
+        long startMs = System.currentTimeMillis();
+        try {
+            AiChatResult res = sendChatCompletionWithDirective(
+                    target.baseUrl(), target.apiKey(), target.model(), target.proxyDirective(),
+                    target.reasoningEffort(), systemPrompt, userPrompt, expectJson,
+                    timeoutSec, deadlineNanos,
+                    target.allowsBlankKey() || AiRouteResolverService.isBlankKeyAllowedByUrl(target.baseUrl()),
+                    target.providerId()
+            );
+            recordHealthSuccess(target.providerId());
+            recordUsageSuccess(scene, target, res, fallbackUsed);
+            return res;
+        } catch (AiInvocationException err) {
+            long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+            recordHealthFailure(target.providerId(), err.isQuotaExhausted(), err.isRetryable(), err.getErrorCode());
+            recordUsageFailure(scene, target, elapsedMs, fallbackUsed, err.getErrorCode());
+            throw err;
+        }
+    }
+
+    private AiChatResult executeVisionWithSceneFallback(
+            ResolvedAiRoute route,
+            String systemPrompt,
+            String userPrompt,
+            List<String> imageDataUrls,
+            int timeoutSeconds
+    ) {
+        ResolvedAiTarget primary = route.primary();
+        ResolvedAiTarget fallback = route.fallback();
+        boolean hasFallback = fallback != null;
+
+        if (route.skipPrimaryToFallback() && hasFallback) {
+            long fbDeadline = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+            return invokeAndTrackVision(route.scene(), fallback, systemPrompt, userPrompt, imageDataUrls, timeoutSeconds, fbDeadline, true);
+        }
+
+        int primaryBudgetSec = hasFallback ? Math.max(15, (int) Math.round(timeoutSeconds * 0.7)) : timeoutSeconds;
+        int totalBudgetSec = hasFallback ? (timeoutSeconds + Math.min(30, Math.max(15, (int) Math.ceil(timeoutSeconds * 0.3)))) : timeoutSeconds;
+        long totalDeadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(totalBudgetSec);
+        long primaryDeadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(primaryBudgetSec);
+
+        try {
+            return invokeAndTrackVision(route.scene(), primary, systemPrompt, userPrompt, imageDataUrls, primaryBudgetSec, primaryDeadlineNanos, false);
+        } catch (AiInvocationException firstErr) {
+            if (!hasFallback || !firstErr.isRetryable() || Thread.currentThread().isInterrupted()) {
+                throw firstErr;
+            }
+            int remainingSec = remainingTimeoutSeconds(totalDeadlineNanos, totalBudgetSec);
+            if (remainingSec < 5) {
+                throw firstErr;
+            }
+            log.warn("场景 {} 主模型识图失败({})，触发单跳兜底 -> {}",
+                    route.scene(), firstErr.getErrorCode(), fallback.providerId());
+            return invokeAndTrackVision(route.scene(), fallback, systemPrompt, userPrompt, imageDataUrls, remainingSec, totalDeadlineNanos, true);
+        }
+    }
+
+    private AiChatResult invokeAndTrackVision(
+            AiScene scene,
+            ResolvedAiTarget target,
+            String systemPrompt,
+            String userPrompt,
+            List<String> imageDataUrls,
+            int timeoutSec,
+            long deadlineNanos,
+            boolean fallbackUsed
+    ) {
+        long startMs = System.currentTimeMillis();
+        try {
+            AiChatResult res = sendVisionCompletionWithTarget(target, systemPrompt, userPrompt, imageDataUrls, timeoutSec, deadlineNanos);
+            recordHealthSuccess(target.providerId());
+            recordUsageSuccess(scene, target, res, fallbackUsed);
+            return res;
+        } catch (AiInvocationException err) {
+            long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+            recordHealthFailure(target.providerId(), err.isQuotaExhausted(), err.isRetryable(), err.getErrorCode());
+            recordUsageFailure(scene, target, elapsedMs, fallbackUsed, err.getErrorCode());
+            throw err;
+        }
+    }
+
+    private AiChatResult executeWebSearchWithSceneFallback(
+            ResolvedAiRoute route,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds
+    ) {
+        ResolvedAiTarget primary = route.primary();
+        ResolvedAiTarget fallback = route.fallback();
+        boolean hasFallback = fallback != null;
+
+        if (route.skipPrimaryToFallback() && hasFallback) {
+            long fbDeadline = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(timeoutSeconds);
+            return invokeAndTrackWebSearch(route.scene(), fallback, systemPrompt, userPrompt, timeoutSeconds, fbDeadline, true);
+        }
+
+        int primaryBudgetSec = hasFallback ? Math.max(15, (int) Math.round(timeoutSeconds * 0.7)) : timeoutSeconds;
+        int totalBudgetSec = hasFallback ? (timeoutSeconds + Math.min(30, Math.max(15, (int) Math.ceil(timeoutSeconds * 0.3)))) : timeoutSeconds;
+        long totalDeadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(totalBudgetSec);
+        long primaryDeadlineNanos = nanoClock.getAsLong() + TimeUnit.SECONDS.toNanos(primaryBudgetSec);
+
+        AiChatResult first = invokeAndTrackWebSearch(route.scene(), primary, systemPrompt, userPrompt, primaryBudgetSec, primaryDeadlineNanos, false);
+        if (first.webSearchApplied() || !hasFallback || Thread.currentThread().isInterrupted()) {
+            return first;
+        }
+        NativeWebSearchFailure f = first.webSearchFailure();
+        if (!isRetryableWebSearchFailure(f)) {
+            return first;
+        }
+        int remainingSec = remainingTimeoutSeconds(totalDeadlineNanos, totalBudgetSec);
+        if (remainingSec < 5) {
+            return first;
+        }
+        log.warn("原生联网主模型 {} 失败(status={}, kind={})，触发单跳兜底 -> {}",
+                primary.providerId(), f.httpStatus(), f.failureKind(), fallback.providerId());
+        return invokeAndTrackWebSearch(route.scene(), fallback, systemPrompt, userPrompt, remainingSec, totalDeadlineNanos, true);
+    }
+
+    private AiChatResult invokeAndTrackWebSearch(
+            AiScene scene,
+            ResolvedAiTarget target,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSec,
+            long deadlineNanos,
+            boolean fallbackUsed
+    ) {
+        AiChatResult res = sendWebSearchCompletionWithDirective(
+                target.baseUrl(), target.apiKey(), target.model(), target.proxyDirective(),
+                target.reasoningEffort(), systemPrompt, userPrompt, timeoutSec, deadlineNanos, target.allowsBlankKey()
+        );
+        if (res.webSearchApplied()) {
+            recordHealthSuccess(target.providerId());
+            recordUsageSuccess(scene, target, res, fallbackUsed);
+        } else {
+            NativeWebSearchFailure f = res.webSearchFailure();
+            String errCode = classifyWebSearchFailureCode(f);
+            boolean quota = f != null && f.httpStatus() == 402;
+            boolean retryable = isRetryableWebSearchFailure(f);
+            recordHealthFailure(target.providerId(), quota, retryable, errCode);
+            recordUsageFailure(scene, target, res.elapsedMs(), fallbackUsed, errCode);
+        }
+        return res;
+    }
+
+    private void recordHealthSuccess(String providerId) {
+        if (healthTracker != null && providerId != null) {
+            healthTracker.recordSuccess(providerId);
+        }
+    }
+
+    private void recordHealthFailure(String providerId, boolean quotaExhausted, boolean retryable, String errorCode) {
+        if (healthTracker == null || providerId == null) return;
+        if (quotaExhausted) {
+            healthTracker.recordQuotaExhausted(providerId, errorCode);
+        } else if (retryable) {
+            healthTracker.recordRetryableFailure(providerId, errorCode);
+        }
+    }
+
+    private void recordUsageSuccess(AiScene scene, ResolvedAiTarget target, AiChatResult res, boolean fallbackUsed) {
+        if (tokenUsageService == null || res == null) return;
+        boolean usageKnown = res.totalTokens() >= 0 || res.promptTokens() >= 0 || res.completionTokens() >= 0;
+        tokenUsageService.record(new UsageRecordEvent(
+                scene,
+                target.providerId(),
+                target.providerName(),
+                firstNonBlank(res.modelUsed(), target.model()),
+                res.promptTokens(),
+                res.completionTokens(),
+                res.cachedTokens(),
+                res.totalTokens(),
+                usageKnown,
+                target.inputPricePer1m(),
+                target.outputPricePer1m(),
+                target.isFreeOrLocal(),
+                target.currency(),
+                res.elapsedMs(),
+                true,
+                fallbackUsed,
+                null,
+                null
+        ));
+    }
+
+    private void recordUsageFailure(AiScene scene, ResolvedAiTarget target, long elapsedMs, boolean fallbackUsed, String errorCode) {
+        if (tokenUsageService == null) return;
+        tokenUsageService.record(new UsageRecordEvent(
+                scene,
+                target.providerId(),
+                target.providerName(),
+                target.model(),
+                0,
+                0,
+                0,
+                0,
+                false,
+                target.inputPricePer1m(),
+                target.outputPricePer1m(),
+                target.isFreeOrLocal(),
+                target.currency(),
+                elapsedMs,
+                false,
+                fallbackUsed,
+                errorCode,
+                null
+        ));
+    }
+
+    static boolean isRetryableHttpStatus(int status) {
+        return status == 429 || status == 402 || status == 502 || status == 503 || status == 504;
+    }
+
+    private static boolean isRetryableWebSearchFailure(NativeWebSearchFailure f) {
+        if (f == null) return false;
+        if (NativeWebSearchFailure.KIND_HTTP_ERROR.equals(f.failureKind())) {
+            return isRetryableHttpStatus(f.httpStatus());
+        }
+        return NativeWebSearchFailure.KIND_TIMEOUT.equals(f.failureKind())
+                || NativeWebSearchFailure.KIND_NETWORK_ERROR.equals(f.failureKind());
+    }
+
+    private static String classifyWebSearchFailureCode(NativeWebSearchFailure f) {
+        if (f == null) return "WEB_SEARCH_UNAVAILABLE";
+        if (NativeWebSearchFailure.KIND_HTTP_ERROR.equals(f.failureKind()) && f.httpStatus() > 0) {
+            return "HTTP_" + f.httpStatus();
+        }
+        return f.failureKind() != null ? f.failureKind() : "WEB_SEARCH_FAILED";
+    }
+
+    private static AiInvocationException buildHttpInvocationException(
+            int status,
+            String rawBody,
+            String apiKey,
+            String providerId,
+            String model,
+            String prefix
+    ) {
+        boolean retryable = isRetryableHttpStatus(status);
+        boolean quota = (status == 402);
+        String sanitized = sanitizeDiagnosticText(rawBody, apiKey, 360);
+        return new AiInvocationException(
+                status,
+                "HTTP_" + status,
+                retryable,
+                quota,
+                providerId,
+                model,
+                prefix + "，状态码: " + status + ", 详情: " + sanitized,
+                null
+        );
+    }
+
+    private static AiInvocationException classifyExceptionToInvocation(
+            Exception e,
+            String apiKey,
+            String providerId,
+            String model,
+            String prefix
+    ) {
+        if (e instanceof AiInvocationException aie) {
+            return aie;
+        }
+        boolean interrupted = (e instanceof InterruptedException) || Thread.currentThread().isInterrupted();
+        if (interrupted) {
+            return new AiInvocationException(-1, "INTERRUPTED", false, false, providerId, model,
+                    prefix + "：请求已中断", e);
+        }
+        if (hasCauseOfType(e, HttpTimeoutException.class, SocketTimeoutException.class, TimeoutException.class)) {
+            return new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
+                    prefix + "：请求超时（" + sanitizeDiagnosticText(e.getMessage(), apiKey, 180) + "）", e);
+        }
+        if (hasCauseOfType(e, UnknownHostException.class, ConnectException.class, NoRouteToHostException.class,
+                SSLHandshakeException.class, IOException.class)) {
+            return new AiInvocationException(-1, "NETWORK_ERROR", true, false, providerId, model,
+                    prefix + "：网络连接失败（" + sanitizeDiagnosticText(e.getMessage(), apiKey, 180) + "）", e);
+        }
+        return new AiInvocationException(-1, "UNKNOWN", false, false, providerId, model,
+                prefix + "：" + sanitizeDiagnosticText(e.getMessage(), apiKey, 240), e);
     }
 
     public record GatewayConfig(String baseUrl, String apiKey, String model) {
@@ -2166,14 +2915,25 @@ public class AiService {
         if (baseUrl.isBlank()) throw new IllegalArgumentException("请先填写 API Base URL");
         gatewayOrigin(baseUrl);
         boolean sameOrigin = sameGatewayOrigin(baseUrl, savedUrl);
-        String apiKey = Objects.toString(overrideApiKey, "").trim();
-        if (apiKey.isEmpty()) apiKey = sameOrigin ? savedKey : "";
-        if (apiKey.isEmpty()) throw new IllegalArgumentException("请填写当前网关的 API Key");
+        String rawOverrideKey = Objects.toString(overrideApiKey, "").trim();
+        String apiKey;
+        if (rawOverrideKey.isEmpty() || AiRouteResolverService.isMaskedSentinel(rawOverrideKey, savedKey)) {
+            apiKey = sameOrigin ? savedKey : "";
+        } else {
+            apiKey = rawOverrideKey;
+        }
+        if (apiKey.isEmpty() && !AiRouteResolverService.isBlankKeyAllowedByUrl(baseUrl)) {
+            throw new IllegalArgumentException("请填写当前网关的 API Key");
+        }
         String model = firstNonBlank(overrideModel, sameOrigin ? saved.get("MODEL") : null);
         return new GatewayConfig(baseUrl, apiKey, model == null ? "" : model.trim());
     }
 
-    static boolean sameGatewayOrigin(String first, String second) {
+    public static void validateGatewayBaseUrl(String baseUrl) {
+        gatewayOrigin(baseUrl);
+    }
+
+    public static boolean sameGatewayOrigin(String first, String second) {
         if (first == null || second == null || first.isBlank() || second.isBlank()) return false;
         try {
             return gatewayOrigin(first).equals(gatewayOrigin(second));
@@ -2182,7 +2942,7 @@ public class AiService {
         }
     }
 
-    static String gatewayOrigin(String baseUrl) {
+    public static String gatewayOrigin(String baseUrl) {
         try {
             URI uri = URI.create(baseUrl.trim());
             String scheme = Objects.toString(uri.getScheme(), "").toLowerCase(Locale.ROOT);

@@ -5,6 +5,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
 import com.zeqi.application.scoring.service.*;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.ConfigService;
 import com.zeqi.application.soe.collector.SoeCollector.CollectedSoeItem;
@@ -79,6 +81,9 @@ public class SoeNoticeAttachmentService {
 
     @Autowired(required = false)
     private AiService aiService;
+
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
 
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(12))
@@ -490,7 +495,7 @@ public class SoeNoticeAttachmentService {
                 """;
         String userPrompt = ResumeSanitizer.sanitize("【公告标题】" + safe(title) + "\n\n【公告正文】\n" + safeText);
         try {
-            AiService.AiChatResult res = aiService.sendChatCompletion(systemPrompt, userPrompt, true, 60);
+            AiService.AiChatResult res = aiService.sendChatCompletion(AiScene.QUICK_ASSIST, systemPrompt, userPrompt, true, 60);
             if (res == null || res.content() == null || res.content().isBlank()) return List.of();
             return parseAiPositionsJson(res.content(), title);
         } catch (Exception e) {
@@ -694,11 +699,8 @@ public class SoeNoticeAttachmentService {
     }
 
     private boolean isAiConfigured() {
-        if (configService == null || aiService == null) return false;
-        String baseUrl = configService.getConfigValue("BASE_URL");
-        String apiKey = configService.getConfigValue("API_KEY");
-        String model = configService.getConfigValue("MODEL");
-        return baseUrl != null && !baseUrl.isBlank() && apiKey != null && !apiKey.isBlank() && model != null && !model.isBlank();
+        if (aiService == null) return false;
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.QUICK_ASSIST);
     }
 
     private static String buildUserKnowledgeHaystack(UserScreeningContext ctx) {

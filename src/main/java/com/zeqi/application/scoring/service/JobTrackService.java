@@ -22,6 +22,7 @@ import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.mapper.UserResumeMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.Job51Service;
@@ -2972,7 +2973,7 @@ public class JobTrackService {
 
         AiService.AiChatResult res = llmCallerOverrideForTesting != null
                 ? llmCallerOverrideForTesting.call(sysPrompt, userPrompt, true, AI_TRACK_MATCH_TIMEOUT_SECONDS)
-                : aiService.sendChatCompletion(sysPrompt, userPrompt, true, AI_TRACK_MATCH_TIMEOUT_SECONDS);
+                : aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, true, AI_TRACK_MATCH_TIMEOUT_SECONDS);
         if (res == null || res.content() == null || res.content().isBlank()) return null;
 
         String raw = res.content().trim();

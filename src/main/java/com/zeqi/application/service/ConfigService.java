@@ -2,6 +2,8 @@ package com.zeqi.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
+import com.zeqi.application.ai.service.AiGatewayMirrorStore;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.entity.ConfigEntity;
 import com.zeqi.application.mapper.ConfigMapper;
 import com.zeqi.application.scoring.service.AiAdvisorService;
@@ -63,6 +65,13 @@ public class ConfigService {
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
+
+    @Autowired(required = false)
+    private AiGatewayMirrorStore aiGatewayMirrorStore;
+
+    public void setAiGatewayMirrorStoreForTesting(AiGatewayMirrorStore mirrorStore) {
+        this.aiGatewayMirrorStore = mirrorStore;
+    }
 
     @PostConstruct
     public void syncRuntimePolicyFlags() {
@@ -209,6 +218,10 @@ public class ConfigService {
                         }
                     }
 
+                    if (aiGatewayMirrorStore != null) {
+                        aiGatewayMirrorStore.syncPrimaryFromLegacyConfigInCurrentTx(configMap);
+                    }
+
                     return updateCount;
                 },
                 afterCommit == null ? null : updated -> afterCommit.run()
@@ -248,13 +261,26 @@ public class ConfigService {
                 transactionManager,
                 this::lockConfigWrites,
                 () -> {
-                    if ("BASE_URL".equals(configKey)) validateAiGatewayUpdate(Map.of(configKey, configValue));
-                    return upsertConfig(configKey, configValue);
+                    if ("BASE_URL".equals(configKey) || "API_KEY".equals(configKey)) {
+                        validateAiGatewayUpdate(Map.of(configKey, configValue));
+                    }
+                    boolean ok = upsertConfig(configKey, configValue);
+                    if (ok && aiGatewayMirrorStore != null) {
+                        aiGatewayMirrorStore.syncPrimaryFromLegacyConfigInCurrentTx(Map.of(configKey, configValue));
+                    }
+                    return ok;
                 }
         );
     }
 
     private void validateAiGatewayUpdate(Map<String, String> changes) {
+        if (changes.containsKey("API_KEY")) {
+            String nextKey = changes.get("API_KEY");
+            String savedKey = getAiGatewaySettings().get("API_KEY");
+            if (nextKey != null && AiRouteResolverService.isMaskedSentinel(nextKey, savedKey)) {
+                throw new IllegalArgumentException("检测到掩码占位值，拒绝覆盖真实 API Key");
+            }
+        }
         if (!changes.containsKey("BASE_URL")) return;
         String nextUrl = changes.get("BASE_URL");
         if (nextUrl == null) throw new IllegalArgumentException("API Base URL 必须是字符串");

@@ -19,6 +19,8 @@ import com.zeqi.application.scoring.mapper.CommReplyDraftMapper;
 import com.zeqi.application.scoring.mapper.PlatformCommSnapshotMapper;
 import com.zeqi.application.scoring.platform.CanonicalJob;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.ConfigService;
 import lombok.extern.slf4j.Slf4j;
@@ -113,6 +115,9 @@ public class CommReplyAdvisorService {
     private final PlatformJobAdapterRegistry adapterRegistry;
     private volatile AiDeepAnalysisService.LlmCaller llmCallerOverride;
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     @Autowired
     public CommReplyAdvisorService(
             @Autowired(required = false) PlatformCommSnapshotMapper snapshotMapper,
@@ -138,10 +143,7 @@ public class CommReplyAdvisorService {
 
     public boolean isAiConfigured() {
         if (llmCallerOverride != null) return true;
-        if (configService == null) return false;
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.QUICK_ASSIST);
     }
 
     /**
@@ -451,7 +453,7 @@ public class CommReplyAdvisorService {
         if (aiService == null) {
             throw new IllegalStateException("AI 服务未配置，请先在「设置 → AI 模型」中填写接口与密钥");
         }
-        return aiService.sendChatCompletion(systemPrompt, safeUserPrompt, true, 60);
+        return aiService.sendChatCompletion(AiScene.QUICK_ASSIST, systemPrompt, safeUserPrompt, true, 60);
     }
 
     private GeneratedAiReply parseAiReplyJson(

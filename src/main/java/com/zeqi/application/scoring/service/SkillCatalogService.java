@@ -3,6 +3,8 @@ package com.zeqi.application.scoring.service;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.scoring.dto.SkillCatalogModels.*;
 import com.zeqi.application.scoring.entity.UserSkillCatalogEntryEntity;
 import com.zeqi.application.scoring.mapper.UserSkillCatalogEntryMapper;
@@ -92,11 +94,11 @@ public class SkillCatalogService {
         return new CatalogWrite<>(response, buildSnapshot(entries));
     }
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     public boolean isAiConfigured() {
-        if (configService == null) return false;
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.QUICK_ASSIST);
     }
 
     public SkillCatalogResponse getCatalog(String category, String statusFilter, String query) {

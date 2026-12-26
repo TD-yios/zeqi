@@ -24,6 +24,8 @@ import com.zeqi.application.scoring.mapper.JobApplicationTrackerMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapter;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.ConfigService;
@@ -111,12 +113,12 @@ public class OfferDecisionService {
         this.llmCallerOverride = caller;
     }
 
+    @Autowired(required = false)
+    private AiRouteResolverService routeResolverService;
+
     public boolean isAiConfigured() {
         if (llmCallerOverride != null) return true;
-        if (configService == null) return false;
-        return isNonBlank(configService.getConfigValue("BASE_URL"))
-                && isNonBlank(configService.getConfigValue("API_KEY"))
-                && isNonBlank(configService.getConfigValue("MODEL"));
+        return AiRouteResolverService.isConfiguredOrLegacyFallback(routeResolverService, configService, AiScene.OFFER_DECISION);
     }
 
     private AiService.AiChatResult callLlm(String systemPrompt, String userPrompt, boolean expectJson) {
@@ -125,9 +127,9 @@ public class OfferDecisionService {
             return llmCallerOverride.call(systemPrompt, safeUserPrompt, expectJson, 90);
         }
         if (aiService == null) {
-            throw new IllegalStateException("AI 服务未配置，请先在「设置 → AI 模型」中填写模型接口与密钥");
+            throw new IllegalStateException("AI 服务未配置，请先在「设置 → 模型与服务」中接入模型");
         }
-        return aiService.sendChatCompletion(systemPrompt, safeUserPrompt, expectJson, 90);
+        return aiService.sendChatCompletion(AiScene.OFFER_DECISION, systemPrompt, safeUserPrompt, expectJson, 90);
     }
 
     // ==================== 1. 「面试与 Offer」跨平台统一跟进工作台 ====================
