@@ -231,6 +231,52 @@ class SoePlatformM1Test {
     }
 
     @Test
+    void newerBuiltinCatalogSupersedesOldOfficialCacheWithoutChangingSubscriptions() {
+        var mapper = mock(com.zeqi.application.soe.mapper.SoeCatalogOverrideMapper.class);
+        var cached = new com.zeqi.application.soe.entity.SoeCatalogOverrideEntity();
+        cached.setSourceUrl(SoeSourceCatalogService.DEFAULT_REMOTE_CATALOG_URL);
+        cached.setCatalogVersion("2026.12.1");
+        cached.setCatalogJson("""
+                {"catalogVersion":"2026.12.1","sources":[{"id":"iguopin_cujiuye","engine":"IGUOPIN"}]}
+                """);
+        when(mapper.selectById(1L)).thenReturn(cached);
+        var subscriptions = mock(SoeSourceSubscriptionMapper.class);
+        var optedOut = new SoeSourceSubscriptionEntity();
+        optedOut.setSourceId("iguopin_cujiuye");
+        optedOut.setEnabled(0);
+        when(subscriptions.selectList(null)).thenReturn(List.of(optedOut));
+        var service = new SoeSourceCatalogService(subscriptions, mapper);
+
+        var effective = service.loadEffectiveCatalog();
+        assertEquals(service.loadBuiltinCatalog().getCatalogVersion(), effective.getCatalogVersion());
+        assertTrue(effective.getOfficialPortals().stream().anyMatch(p -> "portal_jobhb".equals(p.getId())));
+        var sources = service.listAllSources();
+        assertTrue(sources.stream().anyMatch(s -> "hubei_hongtai_recruit".equals(s.getId()) && !s.isEnabled()));
+        assertTrue(sources.stream().anyMatch(s -> "iguopin_cujiuye".equals(s.getId()) && !s.isEnabled()));
+        assertEquals("2026.12.1", cached.getCatalogVersion());
+    }
+
+    @Test
+    void keepSameOrNewerOfficialCacheAndCustomCatalog() {
+        var mapper = mock(com.zeqi.application.soe.mapper.SoeCatalogOverrideMapper.class);
+        var cached = new com.zeqi.application.soe.entity.SoeCatalogOverrideEntity();
+        when(mapper.selectById(1L)).thenReturn(cached);
+        var service = new SoeSourceCatalogService(null, mapper);
+        String builtinVersion = service.loadBuiltinCatalog().getCatalogVersion();
+        for (String version : List.of(builtinVersion, "2999.12.10", "unknown", "2026.12.1")) {
+            cached.setSourceUrl("2026.12.1".equals(version)
+                    ? "https://example.test/custom.json" : SoeSourceCatalogService.DEFAULT_REMOTE_CATALOG_URL);
+            cached.setCatalogVersion(version);
+            cached.setCatalogJson("""
+                    {"catalogVersion":"%s","sources":[{"id":"from_cache","engine":"IGUOPIN"}]}
+                    """.formatted(version));
+            var sources = service.loadEffectiveCatalog().getSources();
+            assertEquals(1, sources.size(), version);
+            assertEquals("from_cache", sources.getFirst().getId(), version);
+        }
+    }
+
+    @Test
     void legacyCatalogOverrideInheritsBuiltinAutoEnableByProvinceFalse() {
         var overrideMapper = mock(com.zeqi.application.soe.mapper.SoeCatalogOverrideMapper.class);
         var overrideEntity = new com.zeqi.application.soe.entity.SoeCatalogOverrideEntity();

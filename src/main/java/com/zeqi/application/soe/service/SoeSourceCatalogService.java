@@ -13,6 +13,7 @@ import com.zeqi.application.soe.entity.SoeCatalogOverrideEntity;
 import com.zeqi.application.soe.entity.SoeSourceSubscriptionEntity;
 import com.zeqi.application.soe.mapper.SoeCatalogOverrideMapper;
 import com.zeqi.application.soe.mapper.SoeSourceSubscriptionMapper;
+import com.zeqi.application.update.UpdateModels;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -79,7 +80,16 @@ public class SoeSourceCatalogService {
                 SourceCatalogFile parsed = MAPPER.readValue(override.getCatalogJson(), SourceCatalogFile.class);
                 if (parsed != null && parsed.getSources() != null && !parsed.getSources().isEmpty()) {
                     validateOfficialPortals(parsed);
-                    inheritBuiltinDefaults(parsed);
+                    SourceCatalogFile builtin = loadBuiltinCatalog();
+                    // 只有默认地址的旧官方快照应随应用升级。自定义目录和更新的在线目录仍优先。
+                    if (DEFAULT_REMOTE_CATALOG_URL.equals(override.getSourceUrl())
+                            && builtin.getSources() != null && !builtin.getSources().isEmpty()
+                            && UpdateModels.isValidVersion(builtin.getCatalogVersion())
+                            && UpdateModels.isValidVersion(parsed.getCatalogVersion())
+                            && UpdateModels.compareVersions(builtin.getCatalogVersion(), parsed.getCatalogVersion()) > 0) {
+                        return builtin;
+                    }
+                    inheritBuiltinDefaults(parsed, builtin);
                     return parsed;
                 }
             } catch (Exception e) {
@@ -90,10 +100,8 @@ public class SoeSourceCatalogService {
     }
 
     /** 旧版本在线刷新保存的目录缓存可能缺失新增的可选元数据字段，加载时按内置同 ID 定义补齐默认值。 */
-    private void inheritBuiltinDefaults(SourceCatalogFile effective) {
-        if (effective == null || effective.getSources() == null || effective.getSources().isEmpty()) return;
-        SourceCatalogFile builtin = loadBuiltinCatalog();
-        if (builtin == null || builtin.getSources() == null || builtin.getSources().isEmpty()) return;
+    private static void inheritBuiltinDefaults(SourceCatalogFile effective, SourceCatalogFile builtin) {
+        if (builtin.getSources() == null || builtin.getSources().isEmpty()) return;
         Map<String, CatalogSourceDef> builtinById = new HashMap<>();
         for (CatalogSourceDef def : builtin.getSources()) {
             if (def != null && def.getId() != null) {
