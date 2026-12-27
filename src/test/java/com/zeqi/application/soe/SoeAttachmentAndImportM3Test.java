@@ -1,5 +1,6 @@
 package com.zeqi.application.soe;
 
+import com.zeqi.application.ai.AiRoutingModels.AiScene;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.service.JobTrackService;
@@ -197,7 +198,8 @@ class SoeAttachmentAndImportM3Test {
         var extracted = mock(ResumeDocumentExtractor.ExtractionResult.class);
         when(extracted.rawText()).thenReturn("招聘单位|岗位名称|学历要求|专业要求\n示例单位|财务|本科或硕士|会计学");
         when(extractor.validateAndExtract(any(Path.class), anyString())).thenReturn(extracted);
-        when(ai.sendChatCompletion(anyString(), anyString(), eq(true), eq(60))).thenThrow(new IllegalStateException("offline"));
+        when(ai.sendChatCompletion(eq(AiScene.QUICK_ASSIST), anyString(), anyString(), eq(true), eq(60)))
+                .thenThrow(new IllegalStateException("offline"));
 
         var output = screening.screenAttachment(new byte[]{1}, "附件 hr@example.test 13800138000.pdf",
                 null, 7L, true, null, null, null);
@@ -208,7 +210,7 @@ class SoeAttachmentAndImportM3Test {
         verify(resume).resolve(resumeContext.capture());
         assertEquals("7", resumeContext.getValue().trackId());
         var prompt = ArgumentCaptor.forClass(String.class);
-        verify(ai).sendChatCompletion(anyString(), prompt.capture(), eq(true), eq(60));
+        verify(ai).sendChatCompletion(eq(AiScene.QUICK_ASSIST), anyString(), prompt.capture(), eq(true), eq(60));
         assertFalse(prompt.getValue().contains("hr@example.test"));
         assertFalse(prompt.getValue().contains("13800138000"));
     }
