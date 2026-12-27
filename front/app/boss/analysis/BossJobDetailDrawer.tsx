@@ -889,14 +889,17 @@ export default function BossJobDetailDrawer({
                     ? `在招 ${job.observedDays} 天`
                     : "首次采集"}
                 </span>
-                {job.linkInvalid && (
-                  <Tooltip content={job.linkInvalidNote || "实测原平台岗位链接返回 404（页面不存在），未能确认停招，原页入口已自动回退到平台进展页"}>
-                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-400/40 px-2 py-0.5 text-[11px] font-medium shrink-0">
-                      <AlertTriangle className="h-3 w-3" />
-                      原链失效(404)
-                    </span>
-                  </Tooltip>
-                )}
+                {job.linkInvalid && (() => {
+                  const isMissingJobNumber = Boolean(job.linkInvalidNote?.includes("缺少完整职位编号"))
+                  return (
+                    <Tooltip content={job.linkInvalidNote || "实测原平台岗位链接返回 404（页面不存在），未能确认停招，原页入口已自动回退到平台进展页"}>
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-400/40 px-2 py-0.5 text-[11px] font-medium shrink-0">
+                        <AlertTriangle className="h-3 w-3" />
+                        {isMissingJobNumber ? "缺职位编号" : "原链失效(404)"}
+                      </span>
+                    </Tooltip>
+                  )
+                })()}
                 {job.hasRecentChanges && (job.recentChanges?.length ?? 0) > 0 && (
                   <button
                     type="button"
@@ -1346,7 +1349,9 @@ export default function BossJobDetailDrawer({
                         : job.observationStatus === "CLOSED_CONFIRMED"
                         ? "原平台已确认该岗位停招或下线，暂无法拉取完整 JD 正文"
                         : job.linkInvalid
-                        ? "原平台链接已失效（404），未能确认停招，可前往原平台核对或重新核验原页"
+                        ? (job.linkInvalidNote?.includes("缺少完整职位编号")
+                          ? "该记录缺少完整职位编号，暂无法直接拉取原岗 JD，可先点击「同步进展」尝试补齐或前往原平台核对"
+                          : "原平台链接已失效（404），未能确认停招，可前往原平台核对或重新核验原页")
                         : job.userArchived && !job.staleArchived
                         ? "该岗位已手动标记为停招，暂未抓取到完整 JD 正文"
                         : (job.starred || (job.platformFavorite ?? (job.sourceType === "PLATFORM_FAVORITE")))

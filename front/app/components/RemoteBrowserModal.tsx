@@ -22,6 +22,80 @@ import {
 const MIN_MODAL_WIDTH = 640
 const MIN_MODAL_HEIGHT = 420
 
+// Ubuntu Jammy 内置 noVNC 1.0.0 仅附带繁体 zh_TW.json；隐藏与外层重复的原生全屏/断开键后，
+// 将保留的侧栏控制项（手机虚拟键盘/剪贴板/拖动/设置）文案统一归一化为简体中文。
+const NOVNC_TRADITIONAL_TO_SIMPLIFIED: ReadonlyArray<readonly [string, string]> = [
+  ['隱藏/顯示控制列', '隐藏/显示控制栏'],
+  ['移動/拖曳畫面', '移动/拖动画面'],
+  ['顯示額外按鍵', '显示辅助按键'],
+  ['顯示鍵盤', '显示虚拟键盘'],
+  ['中斷連線', '断开连接'],
+  ['剪貼簿', '剪贴板'],
+  ['全螢幕', '全屏'],
+  ['控制列', '控制栏'],
+  ['僅供檢視', '仅查看'],
+  ['按鍵', '按键'],
+  ['鍵盤', '键盘'],
+  ['設定', '设置'],
+  ['隱藏', '隐藏'],
+  ['顯示', '显示'],
+  ['移動', '移动'],
+  ['拖曳', '拖动'],
+  ['畫面', '画面'],
+  ['連線', '连接'],
+  ['斷線', '断线'],
+  ['遠端', '远程'],
+  ['縮放', '缩放'],
+  ['品質', '画质'],
+  ['壓縮', '压缩'],
+  ['進階', '高级'],
+  ['密碼', '密码'],
+  ['傳送', '发送'],
+  ['貼上', '粘贴'],
+  ['關閉', '关闭'],
+  ['視窗', '窗口'],
+  ['游標', '光标'],
+  ['共用', '共享'],
+  ['自動', '自动'],
+  ['調整', '调整'],
+  ['預設', '默认'],
+  ['紀錄', '日志'],
+]
+
+export function toNovncSimplifiedChinese(raw: string): string {
+  if (!raw) return raw
+  let out = raw
+  for (const [trad, simp] of NOVNC_TRADITIONAL_TO_SIMPLIFIED) {
+    if (out.includes(trad)) {
+      out = out.split(trad).join(simp)
+    }
+  }
+  return out
+}
+
+export function localizeNovncControlBar(doc: Document): void {
+  const root = doc.getElementById('noVNC_control_bar_anchor') || doc.getElementById('noVNC_control_bar')
+  if (!root) return
+  const targets: Element[] = [root, ...Array.from(root.querySelectorAll('*'))]
+  for (const el of targets) {
+    for (const attr of ['title', 'alt', 'aria-label', 'placeholder'] as const) {
+      const val = el.getAttribute(attr)
+      if (val) {
+        const next = toNovncSimplifiedChinese(val)
+        if (next !== val) el.setAttribute(attr, next)
+      }
+    }
+    if (el.childNodes && el.childNodes.length > 0) {
+      for (const child of Array.from(el.childNodes)) {
+        if (child.nodeType === 3 && child.nodeValue) {
+          const next = toNovncSimplifiedChinese(child.nodeValue)
+          if (next !== child.nodeValue) child.nodeValue = next
+        }
+      }
+    }
+  }
+}
+
 type ResizeDirection = 'right' | 'bottom' | 'corner'
 
 function clampModalSize(width: number, height: number): { width: number; height: number } {
@@ -168,14 +242,37 @@ export default function RemoteBrowserModal({
         style.id = 'zeqi-novnc-fit'
         // 1) 隐藏外层 _screen 在 Windows DPI 缩放下的 1px 子像素假滚动条（不改 <canvas> 宽高以保持键鼠坐标精准）；
         // 2) 重置 noVNC 1.0.0 base.css 自带的 #noVNC_container { border-bottom-right-radius: 800px 600px }，避免 overflow:hidden 裁出右下角大弧形黑边；
-        // 3) 隐藏正常连接态的繁体「未加密連線到 容器ID」提示条，保留 warn/error 真实异常报错条。
+        // 3) 隐藏正常连接态的繁体「未加密連線到 容器ID」提示条，保留 warn/error 真实异常报错条；
+        // 4) 隐藏与外层弹窗顶栏重复的原生全屏/断开键，保留移动/虚拟键盘/剪贴板等触屏辅助按钮。
         style.textContent =
           'html, body, #noVNC_container, #noVNC_container > div { overflow: hidden !important; border-radius: 0 !important; background-color: #020617 !important; } ' +
-          '#noVNC_status.noVNC_status_normal { display: none !important; }'
+          '#noVNC_status.noVNC_status_normal, #noVNC_fullscreen_button, #noVNC_disconnect_button { display: none !important; }'
         doc.head.appendChild(style)
       }
+      let observer: MutationObserver | null = null
+      if (doc) {
+        localizeNovncControlBar(doc)
+        const barRoot = doc.getElementById('noVNC_control_bar_anchor') || doc.getElementById('noVNC_control_bar')
+        if (barRoot && typeof MutationObserver !== 'undefined') {
+          observer = new MutationObserver(() => {
+            localizeNovncControlBar(doc)
+          })
+          observer.observe(barRoot, {
+            subtree: true,
+            childList: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['title', 'alt', 'aria-label', 'placeholder'],
+          })
+        }
+      }
       const win = iframeRef.current?.contentWindow
-      if (!win) return
+      if (!win) {
+        if (observer) {
+          iframeKeyCleanupRef.current = () => observer?.disconnect()
+        }
+        return
+      }
       const onIframeKeyDown = (event: KeyboardEvent) => {
         if (isPrivacyShortcutEvent(event)) {
           event.preventDefault()
@@ -195,6 +292,7 @@ export default function RemoteBrowserModal({
       win.addEventListener('keyup', onIframeKeyUp, true)
       iframeKeyCleanupRef.current = () => {
         try {
+          observer?.disconnect()
           win.removeEventListener('keydown', onIframeKeyDown, true)
           win.removeEventListener('keyup', onIframeKeyUp, true)
         } catch {

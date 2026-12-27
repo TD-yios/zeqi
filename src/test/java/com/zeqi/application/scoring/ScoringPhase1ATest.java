@@ -1012,13 +1012,29 @@ class ScoringPhase1ATest {
 
         var deep = service.listRecommendations(null, null, null, null, null, null, null, false,
                 null, "DEFAULT", false, "ai_score", 1, 10);
-        assertEquals(1, deep.getTotal());
+        // 选「AI 深度分 ↓」排序时保留全部岗位（已 AI 研判置顶，未研判按规则分排后），避免搜索静默变 0 岗
+        assertEquals(2, deep.getTotal());
         assertEquals(1L, deep.getGradeCounts().get("A"));
-        assertEquals(0L, deep.getGradeCounts().get("S"));
-        var filtered = service.listRecommendations(null, null, null, null, null, null, null, false,
-                List.of("S"), "DEFAULT", false, "ai_score", 1, 10);
+        assertEquals(1L, deep.getGradeCounts().get("S"));
+        assertEquals(1L, deep.getItems().get(0).getId());
+        assertEquals(2L, deep.getItems().get(1).getId());
+
+        // 显式开启「仅看已 AI 研判」时才过滤未研判岗位，且等级计数同步排除未研判岗位
+        var analyzedOnly = service.listPlatformRecommendations(
+                ScoringModels.PLATFORM_BOSS,
+                null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, false, false, false, true,
+                "ai_score", 1, 10, null, null, null, null, null, null, null, null, false, null);
+        assertEquals(1, analyzedOnly.getTotal());
+        assertEquals(1L, analyzedOnly.getGradeCounts().get("A"));
+        assertEquals(0L, analyzedOnly.getGradeCounts().get("S"));
+        var filtered = service.listPlatformRecommendations(
+                ScoringModels.PLATFORM_BOSS,
+                null, null, null, null, null, null, null, false,
+                List.of("S"), "DEFAULT", false, false, false, false, true,
+                "ai_score", 1, 10, null, null, null, null, null, null, null, null, false, null);
         assertEquals(0, filtered.getTotal());
-        assertEquals(deep.getGradeCounts(), filtered.getGradeCounts());
+        assertEquals(analyzedOnly.getGradeCounts(), filtered.getGradeCounts());
     }
 
     @Test
@@ -2096,6 +2112,26 @@ class ScoringPhase1ATest {
                 salesDataJob, Set.of(), Set.of(), Set.of("招转培"), Set.of()));
         assertEquals("命中岗位正文黑名单", BossRecommendationService.stripBlacklistHitDetail("命中岗位正文黑名单（招转培）"));
         assertTrue(BossRecommendationService.isBlacklistVetoReason("命中岗位正文黑名单（招转培）"));
+
+        // 同类正文黑名单同时命中多词时按最长+字典序取代表词并标注「等 N 项」，外发脱敏仍能完整剥离明细
+        BossJobDataEntity idcJob = new BossJobDataEntity();
+        idcJob.setCompanyName("某数据中心");
+        idcJob.setJobName("机房运维工程师");
+        idcJob.setJobDescription("负责机房供配电、制冷、UPS、PDU、蓄电池与配电柜日常巡检维护。");
+        assertEquals(List.of("命中岗位正文黑名单（PDU 等 5 项）"), BossRecommendationService.liveBlacklistHits(
+                idcJob, Set.of(), Set.of(), Set.of("PDU", "UPS", "制冷", "蓄电池", "配电柜"), Set.of()));
+        assertEquals("命中岗位正文黑名单",
+                BossRecommendationService.stripBlacklistHitDetail("命中岗位正文黑名单（PDU 等 5 项）"));
+
+        // ASCII 词边界独立词对（Java/JavaScript、C/C++）同时独立命中时不得被裸 contains 误归并为 1 项
+        BossJobDataEntity asciiPairJob = new BossJobDataEntity();
+        asciiPairJob.setCompanyName("某软件公司");
+        asciiPairJob.setJobName("全栈开发工程师");
+        asciiPairJob.setJobDescription("负责 Java 与 JavaScript 前端及后端开发，熟悉 C / C++ 底层模块优先。");
+        assertEquals(List.of("命中岗位正文黑名单（JavaScript 等 2 项）"), BossRecommendationService.liveBlacklistHits(
+                asciiPairJob, Set.of(), Set.of(), Set.of("Java", "JavaScript"), Set.of()));
+        assertEquals(List.of("命中岗位正文黑名单（C++ 等 2 项）"), BossRecommendationService.liveBlacklistHits(
+                asciiPairJob, Set.of(), Set.of(), Set.of("C", "C++"), Set.of()));
 
         // 3. 招聘者黑名单同时匹配 HR 姓名与职位（且大小写不敏感）
         assertEquals(List.of("命中招聘者黑名单（张代招）"), BossRecommendationService.liveBlacklistHits(

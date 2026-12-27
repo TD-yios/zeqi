@@ -1175,8 +1175,16 @@ function OffersWorkbenchInner() {
       focusAfterJoin.current = `${snap.platform}:${claimedJobKey}`
       setResumeFilter('ALL')
       setFollowKeyword('')
-      const titleLabel = snap.jobName || snap.companyName || snap.platformLabel
-      setNotice({ ok: true, text: `已将「${titleLabel}」纳入跟进，可随时切到「跟进与情报」查看` })
+      const claimedCompany = (data.tracker?.companyName || '').trim()
+      const snapCompany = (snap.companyName || '').trim()
+      const companyRenamed = Boolean(claimedCompany && snapCompany && claimedCompany !== snapCompany)
+      const titleLabel = snap.jobName || claimedCompany || snapCompany || snap.platformLabel
+      setNotice({
+        ok: true,
+        text: companyRenamed
+          ? `已将「${titleLabel}」纳入跟进（已按本地岗位库归并至公司「${claimedCompany}」），可随时切到「跟进与情报」查看`
+          : `已将「${titleLabel}」纳入跟进，可随时切到「跟进与情报」查看`,
+      })
       await Promise.all([
         stageFilterRef.current === 'ALL' ? loadWorkspace('ALL') : Promise.resolve(selectStageFilter('ALL')),
         loadCommFeed(),

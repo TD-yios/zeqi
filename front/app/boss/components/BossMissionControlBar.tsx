@@ -142,6 +142,7 @@ function extractTrackScope(summary?: string | null): string | null {
 function statusBadge(status: string) {
   switch (status) {
     case "COMPLETED":
+    case "SUCCESS":
       return { text: "已完成", cls: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" }
     case "STOPPED":
       return { text: "已手动停止", cls: "bg-slate-500/15 text-slate-700 dark:text-slate-300" }

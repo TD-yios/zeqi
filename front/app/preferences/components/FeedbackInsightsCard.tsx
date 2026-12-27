@@ -41,10 +41,12 @@ export interface FeedbackInsightsPayload {
   suggestions: FeedbackTuningSuggestion[]
 }
 
+export type AdoptSuggestionOutcome = 'saved' | 'draft' | false
+
 interface FeedbackInsightsCardProps {
   trackId: number | null
   adoptingId: string | null
-  onAdoptSuggestion: (suggestion: FeedbackTuningSuggestion) => Promise<boolean>
+  onAdoptSuggestion: (suggestion: FeedbackTuningSuggestion) => Promise<AdoptSuggestionOutcome>
   refreshSignal?: number
 }
 
@@ -59,6 +61,7 @@ export default function FeedbackInsightsCard({
   const [loading, setLoading] = useState(false)
   const [insights, setInsights] = useState<FeedbackInsightsPayload | null>(null)
   const [adoptedIds, setAdoptedIds] = useState<Record<string, boolean>>({})
+  const [adoptFeedback, setAdoptFeedback] = useState<{ text: string; isDraft: boolean } | null>(null)
   const requestSeq = useRef(0)
 
   const fetchInsights = useCallback(async () => {
@@ -83,7 +86,12 @@ export default function FeedbackInsightsCard({
   }, [trackId])
 
   useEffect(() => {
+    setAdoptFeedback(null)
+  }, [trackId])
+
+  useEffect(() => {
     setAdoptedIds({})
+    setAdoptFeedback((prev) => (prev?.isDraft ? null : prev))
     void fetchInsights()
     return () => { requestSeq.current++ }
   }, [fetchInsights, refreshSignal])
@@ -93,9 +101,27 @@ export default function FeedbackInsightsCard({
   const suggestions = insights?.suggestions ?? []
 
   const handleAdopt = async (sug: FeedbackTuningSuggestion) => {
-    const ok = await onAdoptSuggestion(sug)
-    if (ok && sug.actionType !== 'INFO') {
+    const outcome = await onAdoptSuggestion(sug)
+    if (outcome && sug.actionType !== 'INFO') {
       setAdoptedIds((prev) => ({ ...prev, [sug.id]: true }))
+      const isDraft = outcome === 'draft'
+      if (sug.actionType === 'ADD_EXCLUDE_KEYWORD') {
+        const kw = (sug.suggestedValue || '').trim()
+        setAdoptFeedback({
+          isDraft,
+          text: isDraft
+            ? `已将「${kw}」加入当前方向「扣分提醒词（仅降分标红、不拦投递）」草稿，点击下方保存按钮后生效。`
+            : `已将「${kw}」加入当前方向「扣分提醒词（仅降分标红、不拦投递）」并自动保存生效。`,
+        })
+      } else {
+        const label = privacyMode && sug.actionType === 'RAISE_HARD_FLOOR' ? '底薪红线调优建议' : `「${sug.title}」`
+        setAdoptFeedback({
+          isDraft,
+          text: isDraft
+            ? `已将${label}合入当前方向草稿，点击下方保存按钮后生效。`
+            : `已采纳${label}并自动保存生效。`,
+        })
+      }
     }
   }
 
@@ -252,6 +278,19 @@ export default function FeedbackInsightsCard({
               </div>
 
               {/* 确定性一键调优建议 */}
+              {adoptFeedback && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className={`rounded-lg border px-3 py-2 text-xs privacy-mask ${
+                    adoptFeedback.isDraft
+                      ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                      : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                  }`}
+                >
+                  {adoptFeedback.text}
+                </div>
+              )}
               {suggestions.length > 0 && (
                 <div className="space-y-2">
                   <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">

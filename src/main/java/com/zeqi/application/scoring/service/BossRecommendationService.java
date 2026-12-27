@@ -859,8 +859,8 @@ public class BossRecommendationService {
                 continue;
             }
 
-            // AI 深度分排序和「仅看已研判」展示相同的岗位范围，等级计数也应排除未研判岗位。
-            if ((aiAnalyzedOnly || "ai_score".equals(effectiveSort)) && ai == null) {
+            // 仅显式勾选「仅看已研判」时排除未研判岗位；选择「AI 深度分 ↓」排序时保留全部岗位（已研判置顶，未研判按规则分排后），避免搜索静默变 0 岗。
+            if (aiAnalyzedOnly && ai == null) {
                 continue;
             }
 
@@ -1629,7 +1629,7 @@ public class BossRecommendationService {
             case "ai_score" -> Comparator.comparing(
                     (RecommendationItemDto it) -> it.getAiDeep() != null ? it.getAiDeep().getTotalScore() : null,
                     Comparator.nullsLast(Comparator.reverseOrder())
-            ).thenComparing(byCreatedDesc);
+            ).thenComparing(byRuleScore);
             case "deadline" -> {
                 LocalDateTime refNow = LocalDateTime.now();
                 yield Comparator
@@ -2039,11 +2039,24 @@ public class BossRecommendationService {
         if (matchedTerm == null || matchedTerm.isBlank()) {
             return prefix;
         }
-        String trimmed = matchedTerm.trim();
+        return formatBlacklistVetoReason(prefix, List.of(matchedTerm));
+    }
+
+    static String formatBlacklistVetoReason(String prefix, List<String> matchedTerms) {
+        if (matchedTerms == null || matchedTerms.isEmpty()) {
+            return prefix;
+        }
+        String trimmed = matchedTerms.get(0).trim();
+        if (trimmed.isEmpty()) {
+            return prefix;
+        }
         String display = trimmed.length() > MAX_BLACKLIST_TERM_LABEL_LEN
                 ? trimmed.substring(0, MAX_BLACKLIST_TERM_LABEL_LEN) + "…"
                 : trimmed;
-        return prefix + "（" + display + "）";
+        if (matchedTerms.size() == 1) {
+            return prefix + "（" + display + "）";
+        }
+        return prefix + "（" + display + " 等 " + matchedTerms.size() + " 项）";
     }
 
     /**
@@ -2171,21 +2184,21 @@ public class BossRecommendationService {
     ) {
         if (job == null) return List.of();
         List<String> hits = new ArrayList<>(4);
-        String matchedCompany = findFirstMatchingTerm(job.getCompanyName(), companies);
-        if (matchedCompany != null) hits.add(formatBlacklistVetoReason("命中公司黑名单", matchedCompany));
+        List<String> matchedCompanies = findMatchingTerms(job.getCompanyName(), companies);
+        if (!matchedCompanies.isEmpty()) hits.add(formatBlacklistVetoReason("命中公司黑名单", matchedCompanies));
 
         String titleAndLabels = buildJobBlacklistHaystack(job.getJobName(), job.getJobLabels(), null);
-        String matchedJob = findFirstMatchingKeywordWithGuard(titleAndLabels, jobs);
-        if (matchedJob != null) hits.add(formatBlacklistVetoReason("命中职位黑名单", matchedJob));
+        List<String> matchedJobs = findMatchingKeywordsWithGuard(titleAndLabels, jobs);
+        if (!matchedJobs.isEmpty()) hits.add(formatBlacklistVetoReason("命中职位黑名单", matchedJobs));
 
         if (jobContents != null && !jobContents.isEmpty()) {
             String fullJobHaystack = buildJobBlacklistHaystack(job.getJobName(), job.getJobLabels(), job.getJobDescription());
-            String matchedContent = findFirstMatchingKeywordWithGuard(fullJobHaystack, jobContents);
-            if (matchedContent != null) hits.add(formatBlacklistVetoReason("命中岗位正文黑名单", matchedContent));
+            List<String> matchedContents = findMatchingKeywordsWithGuard(fullJobHaystack, jobContents);
+            if (!matchedContents.isEmpty()) hits.add(formatBlacklistVetoReason("命中岗位正文黑名单", matchedContents));
         }
 
-        String matchedRecruiter = findFirstMatchingTermAcross(recruiters, job.getHrPosition(), job.getHrName());
-        if (matchedRecruiter != null) hits.add(formatBlacklistVetoReason("命中招聘者黑名单", matchedRecruiter));
+        List<String> matchedRecruiters = findMatchingTermsAcross(recruiters, job.getHrPosition(), job.getHrName());
+        if (!matchedRecruiters.isEmpty()) hits.add(formatBlacklistVetoReason("命中招聘者黑名单", matchedRecruiters));
         return hits;
     }
 
@@ -2210,49 +2223,76 @@ public class BossRecommendationService {
         return sb.toString().toLowerCase(Locale.ROOT);
     }
 
-    private static String findFirstMatchingKeywordWithGuard(String haystackLower, Set<String> terms) {
-        if (haystackLower == null || haystackLower.isBlank() || terms == null || terms.isEmpty()) return null;
-        String best = null;
+    private static List<String> findMatchingKeywordsWithGuard(String haystackLower, Set<String> terms) {
+        if (haystackLower == null || haystackLower.isBlank() || terms == null || terms.isEmpty()) return List.of();
+        Map<String, String> dedup = new LinkedHashMap<>();
         for (String raw : terms) {
             if (raw == null || raw.isBlank()) continue;
             String trimmed = raw.trim();
             if (!PreScreenScoringService.matchesExcludeKeyword(haystackLower, trimmed)) continue;
-            if (best == null || trimmed.length() > best.length()
-                    || (trimmed.length() == best.length() && trimmed.compareTo(best) < 0)) {
-                best = trimmed;
-            }
+            dedup.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
         }
-        return best;
+        return sortMatchedBlacklistTerms(dedup.values(), true);
     }
 
-    private static String findFirstMatchingTermAcross(Set<String> terms, String... candidates) {
-        if (terms == null || terms.isEmpty() || candidates == null) return null;
-        String best = null;
+    private static List<String> findMatchingTermsAcross(Set<String> terms, String... candidates) {
+        if (terms == null || terms.isEmpty() || candidates == null) return List.of();
+        Map<String, String> dedup = new LinkedHashMap<>();
         for (String candidate : candidates) {
-            String matched = findFirstMatchingTerm(candidate, terms);
-            if (matched == null) continue;
-            if (best == null || matched.length() > best.length()
-                    || (matched.length() == best.length() && matched.compareTo(best) < 0)) {
-                best = matched;
+            for (String matched : findMatchingTerms(candidate, terms)) {
+                dedup.putIfAbsent(matched.toLowerCase(Locale.ROOT), matched);
             }
         }
-        return best;
+        return sortMatchedBlacklistTerms(dedup.values(), false);
     }
 
-    static String findFirstMatchingTerm(String text, Set<String> terms) {
-        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return null;
+    static List<String> findMatchingTerms(String text, Set<String> terms) {
+        if (text == null || text.isBlank() || terms == null || terms.isEmpty()) return List.of();
         String lowerText = text.toLowerCase(Locale.ROOT);
-        String best = null;
+        Map<String, String> dedup = new LinkedHashMap<>();
         for (String raw : terms) {
             if (raw == null || raw.isBlank()) continue;
             String trimmed = raw.trim();
             if (!lowerText.contains(trimmed.toLowerCase(Locale.ROOT))) continue;
-            if (best == null || trimmed.length() > best.length()
-                    || (trimmed.length() == best.length() && trimmed.compareTo(best) < 0)) {
-                best = trimmed;
+            dedup.putIfAbsent(trimmed.toLowerCase(Locale.ROOT), trimmed);
+        }
+        return sortMatchedBlacklistTerms(dedup.values(), false);
+    }
+
+    static String findFirstMatchingTerm(String text, Set<String> terms) {
+        List<String> matched = findMatchingTerms(text, terms);
+        return matched.isEmpty() ? null : matched.get(0);
+    }
+
+    private static List<String> sortMatchedBlacklistTerms(Collection<String> terms, boolean wordBoundaryGuard) {
+        if (terms == null || terms.isEmpty()) return List.of();
+        List<String> sorted = new ArrayList<>(terms);
+        sorted.sort((a, b) -> {
+            int lenCmp = Integer.compare(b.length(), a.length());
+            return lenCmp != 0 ? lenCmp : a.compareTo(b);
+        });
+        // 已按长度降序排好：过滤被更长命中词完全包含的冗余子词（如同时配了「猎头」与「猎头顾问」时只计「猎头顾问」）；
+        // 对走词边界保护的职位/正文黑名单，复用 matchesTerm 防止 Java/JavaScript、C/C++ 等独立词被裸 contains 误归并。
+        List<String> kept = new ArrayList<>(sorted.size());
+        List<String> keptLower = new ArrayList<>(sorted.size());
+        for (String term : sorted) {
+            String lower = term.toLowerCase(Locale.ROOT);
+            boolean subsumed = false;
+            for (String longer : keptLower) {
+                boolean matchedInLonger = wordBoundaryGuard
+                        ? PreScreenScoringService.matchesTerm(longer, lower)
+                        : longer.contains(lower);
+                if (matchedInLonger) {
+                    subsumed = true;
+                    break;
+                }
+            }
+            if (!subsumed) {
+                kept.add(term);
+                keptLower.add(lower);
             }
         }
-        return best;
+        return kept;
     }
 
     public record ResponseHeat(String code, String label) {}

@@ -114,6 +114,13 @@ class SoeCollectionScopeTest {
         assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
             while (scheduler.isRunning()) Thread.sleep(10);
         });
+        @SuppressWarnings("unchecked")
+        var recentRuns = (java.util.Deque<com.zeqi.worker.service.BossJobService.RunHistoryItem>)
+                ReflectionTestUtils.getField(scheduler, "recentRuns");
+        assertNotNull(recentRuns);
+        assertFalse(recentRuns.isEmpty());
+        assertEquals("COMPLETED", recentRuns.peekFirst().status(),
+                "央国企正常完成巡检必须写入与任务栏对齐的 COMPLETED 状态，不得显示异常结束");
         assertTrue(scheduler.runNowAsync(null, null, "MANUAL"));
         assertTimeoutPreemptively(Duration.ofSeconds(3), () -> {
             while (scheduler.isRunning()) Thread.sleep(10);

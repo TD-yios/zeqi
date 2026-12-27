@@ -217,7 +217,7 @@ public class SoeMonitorScheduler {
         if (result != null) {
             status = result.isStoppedEarly()
                     ? "STOPPED"
-                    : (result.getSourcesFailed() > 0 && result.getSourcesSucceeded() == 0 ? "FAILED" : "SUCCESS");
+                    : (result.getSourcesFailed() > 0 && result.getSourcesSucceeded() == 0 ? "FAILED" : "COMPLETED");
             summary = result.getSummaryMessage();
         } else {
             status = "FAILED";

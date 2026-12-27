@@ -50,7 +50,7 @@ import DuplicateJobTrackModal, { type DuplicateJobTrackPayload } from './compone
 import TrackBindingBar, { type TrackMetaDraft } from './components/TrackBindingBar'
 import PersonalBaselineCard, { type SavePersonalBaselinePayload } from './components/PersonalBaselineCard'
 import GlobalBlacklistPanel from './components/GlobalBlacklistPanel'
-import FeedbackInsightsCard, { type FeedbackTuningSuggestion } from './components/FeedbackInsightsCard'
+import FeedbackInsightsCard, { type AdoptSuggestionOutcome, type FeedbackTuningSuggestion } from './components/FeedbackInsightsCard'
 import {
   INDUSTRY_SKILL_GROUPS,
   type IndustryTrackPreset,
@@ -1541,13 +1541,13 @@ export default function PreferencesPage() {
     }
   }
 
-  const handleAdoptFeedbackSuggestion = async (suggestion: FeedbackTuningSuggestion): Promise<boolean> => {
+  const handleAdoptFeedbackSuggestion = async (suggestion: FeedbackTuningSuggestion): Promise<AdoptSuggestionOutcome> => {
     if (!profile || saving || switchingTrackId !== null || selectedTrackId !== selectedTrackIdRef.current) return false
     if (suggestion.actionType === 'INFO') {
       const targetTab = suggestion.suggestedValue === 'redlines' ? 'redlines' : 'filters'
       setActiveTab(targetTab)
       window.scrollTo({ top: 0, behavior: 'smooth' })
-      return true
+      return 'saved'
     }
     setAdoptingSuggestionId(suggestion.id)
     try {
@@ -1586,13 +1586,16 @@ export default function PreferencesPage() {
         setProfile(nextProfile)
         setSaveNotice({
           success: true,
-          text: `已将建议「${suggestion.title}」合并到当前配置草稿，点击右上角保存按钮后生效`,
+          text: `已将建议「${suggestion.title}」合并到当前配置草稿，点击保存按钮后生效`,
         })
-        return true
+        return 'draft'
       }
       const ok = await handleSave(nextProfile)
-      if (ok) setInsightsRefreshSignal((n) => n + 1)
-      return ok
+      if (ok) {
+        setInsightsRefreshSignal((n) => n + 1)
+        return 'saved'
+      }
+      return false
     } finally {
       setAdoptingSuggestionId(null)
     }

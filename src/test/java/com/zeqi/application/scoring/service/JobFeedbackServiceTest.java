@@ -695,6 +695,7 @@ class JobFeedbackServiceTest {
 
         List<JobFeedbackEntity> feedbacks = new ArrayList<>();
         List<CanonicalJob> jobs = new ArrayList<>();
+        // 前 10 条负样本同时包含 NPU、DPU硬盘 与共现泛词「时钟」——已被全局正文黑名单 NPU/DPU 覆盖，不应再顶出共现泛词「时钟」
         for (int i = 1; i <= 10; i++) {
             feedbacks.add(row((long) i, "boss", "IGNORE", "ROLE_MISMATCH", "IT", "500-999人", 18.0, now.minusDays(1)));
             jobs.add(CanonicalJob.builder()
@@ -702,14 +703,29 @@ class JobFeedbackServiceTest {
                     .id((long) i)
                     .jobKey("boss:k" + i)
                     .jobName("服务器运维工程师")
-                    .jobLabels("[\"NPU\",\"DPU硬盘\",\"驻场\"]")
-                    .jobDescription("需要熟悉 NPU 推理集群与 DPU硬盘 维护，长期客户现场驻场")
+                    .jobLabels("[\"NPU\",\"DPU硬盘\",\"时钟\"]")
+                    .jobDescription("需要熟悉 NPU 推理集群与 DPU硬盘 维护，涉及时钟同步")
                     .userIgnored(1)
                     .observationStatus("IGNORED")
                     .lastSeenAt(now.minusDays(1))
                     .build());
         }
-        for (int i = 11; i <= 25; i++) {
+        // 另 10 条未被黑名单覆盖的负样本包含「驻场」——仍应正常被挖掘并建议加入扣分提醒词
+        for (int i = 11; i <= 20; i++) {
+            feedbacks.add(row((long) i, "boss", "IGNORE", "ROLE_MISMATCH", "IT", "500-999人", 18.0, now.minusDays(1)));
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey("boss:k" + i)
+                    .jobName("实施运维工程师")
+                    .jobLabels("[\"驻场\"]")
+                    .jobDescription("长期客户现场驻场实施与维护")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        for (int i = 21; i <= 35; i++) {
             jobs.add(CanonicalJob.builder()
                     .platform(ScoringModels.PLATFORM_BOSS)
                     .id((long) i)
@@ -743,21 +759,129 @@ class JobFeedbackServiceTest {
         com.zeqi.application.service.BossService bossService = mock(com.zeqi.application.service.BossService.class);
         when(bossService.getBlacklistVersion()).thenReturn(2L);
         when(bossService.loadLiveBlacklistSnapshot()).thenReturn(new com.zeqi.application.service.BossService.BlacklistSnapshot(
-                Set.of(), Set.of(), Set.of("NPU", "DPU"), Set.of(), 2L
+                Set.of("无关公司黑名单"), Set.of(), Set.of("NPU", "DPU"), Set.of(), 2L
         ));
 
         JobFeedbackService svc = new JobFeedbackService(mapper, reg, profileSvc, null);
         svc.setBossServiceForTesting(bossService);
 
         JobFeedbackService.FeedbackInsightsDto insights = svc.getInsights(30, null);
-        List<String> suggestedValues = insights.getSuggestions().stream()
+        List<JobFeedbackService.TuningSuggestionDto> excludeSugs = insights.getSuggestions().stream()
                 .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .toList();
+        List<String> suggestedValues = excludeSugs.stream()
                 .map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue)
                 .toList();
 
         assertFalse(suggestedValues.contains("NPU"), "NPU 已在全局黑名单中，不应重复推荐");
         assertFalse(suggestedValues.contains("DPU硬盘"), "DPU 已在全局黑名单中且覆盖 DPU硬盘，不应重复推荐");
-        assertTrue(suggestedValues.contains("驻场"), "未在全局黑名单中的高频负特征仍应正常推荐");
+        assertFalse(suggestedValues.contains("时钟"), "仅在已被 NPU/DPU 覆盖的负样本中出现的共现词不应再顶上推荐");
+        assertTrue(suggestedValues.contains("驻场"), "未被现有规则覆盖的负样本中的高频特征仍应正常推荐");
+        JobFeedbackService.TuningSuggestionDto onsite = excludeSugs.stream()
+                .filter(s -> "驻场".equals(s.getSuggestedValue()))
+                .findFirst().orElseThrow();
+        assertEquals("加入扣分提醒词", onsite.getActionLabel());
+        assertEquals("考虑将「驻场」加入扣分提醒词", onsite.getTitle());
+    }
+
+    @Test
+    void roleMismatchEnforcesUncoveredBackgroundBaselineAndScopesContentBlacklistToJobFields() {
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        LocalDateTime now = LocalDateTime.now();
+
+        List<JobFeedbackEntity> feedbacks = new ArrayList<>();
+        List<CanonicalJob> jobs = new ArrayList<>();
+        // 10 条负样本：公司名与行业包含全局正文黑名单「通信」，但职位/标签/JD 仅含「驻场」不含「通信」-> 不得被正文黑名单误剔除
+        for (int i = 1; i <= 10; i++) {
+            feedbacks.add(row((long) i, "boss", "IGNORE", "ROLE_MISMATCH", "通信/网络设备", "500-999人", 18.0, now.minusDays(1)));
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey("boss:k" + i)
+                    .companyName("某通信科技有限公司")
+                    .industry("通信/网络设备")
+                    .jobName("实施工程师")
+                    .jobLabels("[\"驻场\",\"值班\"]")
+                    .jobDescription("长期客户现场驻场并轮流值班")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        // 35 条已被全局正文黑名单「NPU」覆盖的在招岗 + 15 条未覆盖在招岗（其中 9 条含「值班」=60%，0 条含「驻场」=0%）
+        // 若分母误用未过滤的 50 条，值班会被错算成 9/50=18% <= 20% 从而击穿误伤上限；分母对齐为 15 条时 9/15=60% 必须被拦截！
+        for (int i = 11; i <= 45; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey("boss:k" + i)
+                    .companyName("算力公司")
+                    .jobName("NPU 运维工程师")
+                    .jobDescription("负责 NPU 集群运维")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        for (int i = 46; i <= 60; i++) {
+            boolean hasShift = i <= 54; // 9/15 = 60%
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey("boss:k" + i)
+                    .companyName("正常互联网公司")
+                    .jobName("Linux 运维工程师")
+                    .jobLabels(hasShift ? "[\"Linux\",\"值班\"]" : "[\"Linux\"]")
+                    .jobDescription(hasShift ? "负责日常运维与值班响应" : "负责日常自动化运维")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        when(mapper.selectList(any())).thenReturn(feedbacks);
+
+        PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
+        when(bossAdapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
+        when(bossAdapter.listAllJobs()).thenReturn(jobs);
+        PlatformJobAdapterRegistry reg = mock(PlatformJobAdapterRegistry.class);
+        when(reg.listAllAdapters()).thenReturn(List.of(bossAdapter));
+        when(reg.find(ScoringModels.PLATFORM_BOSS)).thenReturn(Optional.of(bossAdapter));
+
+        PreferenceProfileService profileSvc = mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux"))
+                .excludeKeywords(List.of())
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        com.zeqi.application.service.BossService bossService = mock(com.zeqi.application.service.BossService.class);
+        when(bossService.getBlacklistVersion()).thenReturn(3L);
+        when(bossService.loadLiveBlacklistSnapshot()).thenReturn(new com.zeqi.application.service.BossService.BlacklistSnapshot(
+                Set.of(), Set.of(), Set.of("NPU", "通信"), Set.of(), 3L
+        ));
+
+        JobFeedbackService svc = new JobFeedbackService(mapper, reg, profileSvc, null);
+        svc.setBossServiceForTesting(bossService);
+
+        List<String> suggested = svc.getInsights(30, null).getSuggestions().stream()
+                .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue)
+                .toList();
+        assertTrue(suggested.contains("驻场"),
+                "全局正文黑名单「通信」仅出现在公司名/行业时不得误剔除未拦截负样本: " + suggested);
+        assertFalse(suggested.contains("值班"),
+                "bgRate 分母必须使用过滤后的 15 条未覆盖在招样本（9/15=60% > 20%），严禁击穿误伤红线: " + suggested);
+
+        // 当过滤后剩余未覆盖在招样本不足 10 条（这里把 15 条也覆盖掉，仅剩 0 条）时必须停止生成建议
+        when(bossService.loadLiveBlacklistSnapshot()).thenReturn(new com.zeqi.application.service.BossService.BlacklistSnapshot(
+                Set.of(), Set.of(), Set.of("NPU", "通信", "运维"), Set.of(), 4L
+        ));
+        List<String> belowFloor = svc.getInsights(30, null).getSuggestions().stream()
+                .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue)
+                .toList();
+        assertTrue(belowFloor.isEmpty(), "未覆盖在招背景样本不足 MIN_BACKGROUND_JOBS 时不得生成建议: " + belowFloor);
     }
 
     private static JobFeedbackEntity row(

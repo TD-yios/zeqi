@@ -225,3 +225,60 @@ test('RemoteBrowserModalHost ignores stale cancelled status callback so it canno
   assert.equal(stateValues[0], true, '已取消的旧请求不得关闭新打开的画布')
   assert.equal(stateValues[3], false, '新打开的画布必须处于展开态（minimized=false）')
 })
+
+test('localizeNovncControlBar converts Traditional Chinese noVNC toolbar labels to Simplified Chinese', () => {
+  const mod = loadTsModule(
+    '../app/components/RemoteBrowserModal.tsx',
+    {
+      react: { useState: (v) => [v, () => {}], useRef: (v) => ({ current: v }), useCallback: (fn) => fn, useEffect: () => {} },
+      'react-dom': { createPortal: (node) => node },
+      'react/jsx-runtime': { Fragment: 'Fragment', jsx: () => null, jsxs: () => null },
+      'next/link': { default: () => null },
+      'lucide-react': {},
+      '@/components/ui/button': { Button: () => null },
+      '@/app/components/AuthLockProvider': { useAuthLock: () => ({ phase: 'unlocked' }) },
+      '@/app/components/PrivacyProvider': {
+        isPrivacyShortcutEvent: () => false,
+        usePrivacy: () => ({ privacyMode: false, togglePrivacyMode: () => {} }),
+      },
+      '@/lib/remote-browser': {},
+    }
+  )
+
+  assert.equal(mod.toNovncSimplifiedChinese('全螢幕'), '全屏')
+  assert.equal(mod.toNovncSimplifiedChinese('顯示額外按鍵'), '显示辅助按键')
+  assert.equal(mod.toNovncSimplifiedChinese('剪貼簿'), '剪贴板')
+  assert.equal(mod.toNovncSimplifiedChinese('設定'), '设置')
+
+  const makeEl = (attrs, text) => {
+    const map = new Map(Object.entries(attrs))
+    const childNodes = text ? [{ nodeType: 3, nodeValue: text }] : []
+    return {
+      getAttribute: (k) => map.get(k) ?? null,
+      setAttribute: (k, v) => map.set(k, v),
+      childNodes,
+      querySelectorAll: () => [],
+    }
+  }
+  const btnKeys = makeEl({ title: '顯示額外按鍵', alt: '按鍵' })
+  const btnClip = makeEl({ title: '剪貼簿' }, '剪貼簿')
+  const btnSettings = makeEl({ title: '設定' }, '僅供檢視')
+  const anchor = {
+    getAttribute: (k) => (k === 'title' ? '隱藏/顯示控制列' : null),
+    setAttribute: (k, v) => { anchor.title = v },
+    childNodes: [],
+    querySelectorAll: () => [btnKeys, btnClip, btnSettings],
+  }
+  const fakeDoc = {
+    getElementById: (id) => (id === 'noVNC_control_bar_anchor' ? anchor : null),
+  }
+
+  mod.localizeNovncControlBar(fakeDoc)
+  assert.equal(anchor.title, '隐藏/显示控制栏')
+  assert.equal(btnKeys.getAttribute('title'), '显示辅助按键')
+  assert.equal(btnKeys.getAttribute('alt'), '按键')
+  assert.equal(btnClip.getAttribute('title'), '剪贴板')
+  assert.equal(btnClip.childNodes[0].nodeValue, '剪贴板')
+  assert.equal(btnSettings.getAttribute('title'), '设置')
+  assert.equal(btnSettings.childNodes[0].nodeValue, '仅查看')
+})

@@ -613,8 +613,36 @@ public class JobFeedbackService {
         Set<String> whitelistLower = buildUserProtectedTermsLower(profile, observedIndustries, globalBlacklist);
         List<String> userCoreAndRoleLower = buildUserRoleAndSkillLowerList(profile);
         List<String> activeExcludeRules = buildActiveExcludeRules(profile, globalBlacklist);
+        List<String> titleExcludeRules = collectGlobalTitleExcludeRules(globalBlacklist);
+        List<String> contentExcludeRules = collectGlobalContentExcludeRules(globalBlacklist);
+        List<String> trackExcludeRules = collectTrackExcludeRules(profile);
 
-        // 从有效负样本中提取候选词（岗位原生标签先按统一标签规则拆分再逐词验证，确保推荐核验与落库评分完全一致）。
+        // 先剔除已被当前方向扣分提醒词或全局职位/正文黑名单覆盖的负样本（不含公司/招聘者黑名单），
+        // 避免已被封禁的一簇岗位（如 NPU/DPU）继续把共现泛词顶上调优建议。
+        List<JobTextSample> uncoveredNegatives = new ArrayList<>(negativePool.size());
+        for (JobTextSample neg : negativePool) {
+            if (!isCoveredByActiveJobRules(neg, titleExcludeRules, contentExcludeRules, trackExcludeRules)) {
+                uncoveredNegatives.add(neg);
+            }
+        }
+        if (uncoveredNegatives.size() < MIN_ROLE_MISMATCH_NEGATIVES) {
+            return Collections.emptyList();
+        }
+        negativePool = uncoveredNegatives;
+
+        // 同步筛选尚未被现有职位/正文规则覆盖的在招样本，分子分母同口径并守住最小对照样本门槛
+        List<JobTextSample> uncoveredBackground = new ArrayList<>(backgroundPool.size());
+        for (JobTextSample bg : backgroundPool) {
+            if (!isCoveredByActiveJobRules(bg, titleExcludeRules, contentExcludeRules, trackExcludeRules)) {
+                uncoveredBackground.add(bg);
+            }
+        }
+        if (uncoveredBackground.size() < MIN_BACKGROUND_JOBS) {
+            return Collections.emptyList();
+        }
+        backgroundPool = uncoveredBackground;
+
+        // 从有效未覆盖负样本中提取候选词（岗位原生标签先按统一标签规则拆分再逐词验证，确保推荐核验与落库评分完全一致）。
         Map<String, String> candidatesByLower = new LinkedHashMap<>();
         List<CrossIndustrySkillCatalog.SkillDefinition> activeSkills = CrossIndustrySkillCatalog.activeSkills();
         for (JobTextSample neg : negativePool) {
@@ -725,12 +753,12 @@ public class JobFeedbackService {
 
             results.add(TuningSuggestionDto.builder()
                     .id("exclude-content-" + eval.term())
-                    .title("考虑将「" + eval.term() + "」加入排雷词")
+                    .title("考虑将「" + eval.term() + "」加入扣分提醒词")
                     .detail(String.format("近 %d 天因「岗位方向或技能不符」忽略的 %d 个岗位中，有 %d 个提到「%s」；%s",
                             days, negTotal, eval.negHits(), eval.term(), impactPart))
                     .actionType(SUGGEST_ADD_EXCLUDE_KEYWORD)
                     .suggestedValue(eval.term())
-                    .actionLabel("加入排雷词")
+                    .actionLabel("加入扣分提醒词")
                     .build());
         }
         return results;
@@ -958,6 +986,79 @@ public class JobFeedbackService {
             }
         }
         return new ArrayList<>(dedup.values());
+    }
+
+    private static List<String> collectGlobalTitleExcludeRules(BossService.BlacklistSnapshot globalBlacklist) {
+        if (globalBlacklist == null || globalBlacklist.jobs().isEmpty()) return List.of();
+        Map<String, String> dedup = new LinkedHashMap<>();
+        for (String raw : globalBlacklist.jobs()) {
+            for (String part : BossService.splitBlacklistInput("job", raw)) {
+                dedup.putIfAbsent(part.toLowerCase(Locale.ROOT), part);
+            }
+        }
+        return new ArrayList<>(dedup.values());
+    }
+
+    private static List<String> collectGlobalContentExcludeRules(BossService.BlacklistSnapshot globalBlacklist) {
+        if (globalBlacklist == null || globalBlacklist.jobContents().isEmpty()) return List.of();
+        Map<String, String> dedup = new LinkedHashMap<>();
+        for (String raw : globalBlacklist.jobContents()) {
+            for (String part : BossService.splitBlacklistInput("job_content", raw)) {
+                dedup.putIfAbsent(part.toLowerCase(Locale.ROOT), part);
+            }
+        }
+        return new ArrayList<>(dedup.values());
+    }
+
+    private static List<String> collectTrackExcludeRules(PreferenceProfileDto profile) {
+        if (profile == null || profile.getExcludeKeywords() == null) return List.of();
+        Map<String, String> dedup = new LinkedHashMap<>();
+        for (String kw : PreferenceProfileService.splitAndCleanTagList(profile.getExcludeKeywords())) {
+            dedup.putIfAbsent(kw.toLowerCase(Locale.ROOT), kw);
+        }
+        return new ArrayList<>(dedup.values());
+    }
+
+    private static boolean isCoveredByActiveJobRules(
+            JobTextSample sample,
+            List<String> titleExcludeRules,
+            List<String> contentExcludeRules,
+            List<String> trackExcludeRules
+    ) {
+        if (sample == null) return false;
+        // 1. 当前方向扣分提醒词与 PreScreenScoringService 同口径，匹配含公司/行业的完整 haystackLower
+        if (trackExcludeRules != null && !trackExcludeRules.isEmpty()) {
+            for (String rule : trackExcludeRules) {
+                if (PreScreenScoringService.matchesExcludeKeyword(sample.haystackLower(), rule)) {
+                    return true;
+                }
+            }
+        }
+        // 2. 全局「岗位正文黑名单」与 liveBlacklistHits 同口径，仅匹配职位名、标签与 JD 正文（不含公司名与行业）
+        if (contentExcludeRules != null && !contentExcludeRules.isEmpty()) {
+            String jobContentHaystack = PreScreenScoringService.buildExcludeHaystack(
+                    null, sample.job().getJobName(), sample.job().getJobDescription(), null, sample.labels());
+            if (!jobContentHaystack.isBlank()) {
+                for (String rule : contentExcludeRules) {
+                    if (PreScreenScoringService.matchesExcludeKeyword(jobContentHaystack, rule)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        // 3. 全局「职位黑名单」仅匹配职位名与标签
+        if (titleExcludeRules != null && !titleExcludeRules.isEmpty()) {
+            String titleAndLabels = PreScreenScoringService.buildExcludeHaystack(
+                    null, sample.job().getJobName(), null, null, sample.labels());
+            if (!titleAndLabels.isBlank()) {
+                for (String rule : titleExcludeRules) {
+                    if (PreScreenScoringService.matchesExcludeKeyword(titleAndLabels, rule)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     private static Set<String> buildUserProtectedTermsLower(

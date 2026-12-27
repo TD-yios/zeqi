@@ -798,7 +798,14 @@ const AnalysisContent = memo(function AnalysisContent({
   useEffect(() => {
     if (externalRefreshSignal === appliedExternalRefreshRef.current) return
     appliedExternalRefreshRef.current = externalRefreshSignal
-    if (showJobs) setCheckSignal(v => v + 1)
+    if (showJobs) {
+      // 当前列表本身为空（如首次「立即拉取」）时直接自动加载，避免空表停在 0 岗；已有岗位时维持「点击查看」横条防跳动。
+      if (latestViewRef.current.total === 0) {
+        void latestListLoader.current(1, latestViewRef.current.size, latestViewRef.current.filters)
+      } else {
+        setCheckSignal(v => v + 1)
+      }
+    }
     if (showCharts) {
       setAppliedChartFilters({ ...latestViewRef.current.filters })
       setChartRefreshSignal((n) => n + 1)
@@ -809,6 +816,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const listReqSeqRef = useRef(0)
   const latestViewRef = useRef({
     platform,
+    total,
     drawerJobId,
     externalDrawerJobId: externalDrawerJob?.id ?? null,
     selectedTrackId,
@@ -831,6 +839,7 @@ const AnalysisContent = memo(function AnalysisContent({
   })
   latestViewRef.current = {
     platform,
+    total,
     drawerJobId,
     externalDrawerJobId: externalDrawerJob?.id ?? null,
     selectedTrackId,
