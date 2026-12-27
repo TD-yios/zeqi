@@ -11,7 +11,7 @@ export const BRAND = {
   englishName: process.env.APP_ENGLISH_NAME || 'ZeQi',
   slogan: process.env.APP_SLOGAN || '良禽择善木而栖',
   subtitle: 'AI 求职决策工作台',
-  version: process.env.APP_VERSION || '1.2.9-beta.2',
+  version: process.env.APP_VERSION || '1.2.9',
   author: 'banbanzhige',
   contactEmail: 'banbanzhige@gmail.com',
   repoUrl: 'https://github.com/banbanzhige/zeqi',
@@ -69,6 +69,48 @@ export const CHANGELOG_CATEGORY_META: Record<
 }
 
 export const CHANGELOG: ChangelogRelease[] = [
+  {
+    version: '1.2.9',
+    date: '2026-12-27',
+    title: '统一 AI 模型池与容灾账本、跨平台多选求职性质与实习日薪、Docker 单端口远程画布与评分红线加固',
+    summary:
+      '重磅上线「统一 AI 模型池」支持多云端模型与本机 Ollama 渠道管理、6 类场景主备路由、429 限流自动单跳容灾与本地 Token 用量账本；新增跨平台多选求职性质（全职/校招/实习/兼职）与实习日薪独立折算；支持 Docker 内置开源 Chromium 与单端口鉴权远程扫码画布；新增新手引导常用黑名单点选与湖北省属国企招聘源；同步全面加固央国企公告清洗与原地刷新、Boss 403 动态冷却、硬红线与旧 AI 评分口径统一、Offer 增量重评实时刷新以及空闲分析队列关闭体验。',
+    highlight: true,
+    items: [
+      {
+        category: 'feat',
+        text: '统一 AI 模型池、分场景路由容灾与本地用量账本：支持同时配置多家云端模型与本机 Ollama（密钥全链路掩码与三态管理），按 6 类用途自由指定主备渠道，遇 429 限流或超时自动单跳兜底，并内置今日/7天/30天用量、缓存命中率与兜底统计（支持 Alt + P 隐私遮蔽）；高德地图 Key 迁入「设置 → 采集与安全」',
+      },
+      {
+        category: 'feat',
+        text: '跨平台多选求职性质与实习日薪兼容：「求职意向」支持多选全职/校招/实习/兼职并打通全平台采集筛选与徽章（老库升级保留原范围不静默收窄）；新增实习日薪独立解析与等价月薪折算，跳过实习月薪硬过滤并与纯月薪行情大盘隔离',
+      },
+      {
+        category: 'feat',
+        text: 'Docker 官方预构建镜像与单端口鉴权远程画布：内置开源 Chromium 与单端口访问锁保护的网页扫码画布（PR #23），支持自由拖拽缩放、窄屏换行、收起悬浮条、闲置停流后一键自动重连与容器数据卷单实例互斥锁',
+      },
+      {
+        category: 'feat',
+        text: '新手引导常用黑名单点选与湖北省属国企招聘源：引导第 4 步新增四类常用避坑词按需点选（出厂保持 0 黑名单）；央国企频道新增 4 家湖北省属国企招聘源与湖北人才网直达卡，同省单企源标「随定位推荐」供按需勾选',
+      },
+      {
+        category: 'improve',
+        text: '央国企公告清洗与列表原地刷新：剥离公告标题冗余日期与尾词、保留截止日/类型/行业/官网并拦截招投标与录用公示，升级优先采用更新的内置目录并保留自定义源，拉取完成后当前页直接刷新',
+      },
+      {
+        category: 'improve',
+        text: 'Boss 403 动态冷却、防卡死保护与黑名单拆词调优：自动识别 Boss 403 恢复时间并动态暂停巡检与同步，补齐后台浏览器有界超时与退出清理；全局黑名单支持多分隔符拆词与同类多词计数，一键调优自动跳过已覆盖词条',
+      },
+      {
+        category: 'fix',
+        text: '硬红线与旧 AI 评分统一及薪资/远程精度修复：硬红线生效后主等级、等级计数与筛选统一归 D 并不再伪装旧 AI 分，消除重复红线标签并修复 AI 红线过滤；修正年薪折算、小数底薪红线与中英文远程否定识别，AI 深度分排序不再静默隐藏未研判岗位',
+      },
+      {
+        category: 'fix',
+        text: 'Offer 增量重评自动刷新与空闲队列关闭：提交一手情报增量重评或 AI 研判完成后自动弹出提示并刷新分数与前后对比；各平台 AI 分析队列空闲后支持关闭历史失败提醒（重试再失败自动复现），并修复年薪工时折算、保留未通过复盘及跨午夜简报补发',
+      },
+    ],
+  },
   {
     version: '1.2.8',
     date: '2026-12-25',
