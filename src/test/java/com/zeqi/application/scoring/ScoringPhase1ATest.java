@@ -1038,6 +1038,117 @@ class ScoringPhase1ATest {
     }
 
     @Test
+    void hardVetoOverridesStaleAiGradeAndHideVetoedFiltersAiVetoedJobs() {
+        var boss = mock(BossService.class);
+        var profiles = mock(PreferenceProfileService.class);
+        var mapper = mock(JobEvaluationMapper.class);
+        when(profiles.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .profileInputHash("profile-8k").hardVetoRules(new HardVetoRules()).build());
+
+        // 岗位 1：底薪红线调高后 preScreen 命中硬红线（D），但旧 AI 快照仍是 C 58.2（stale=1）
+        var job1 = new BossJobDataEntity();
+        job1.setId(657L);
+        job1.setEncryptId("floor-veto-657");
+        job1.setJobName("初级运维工程师");
+        job1.setCompanyName("测试科技A");
+        job1.setSalary("6-7K");
+        job1.setObservationStatus(BossService.OBS_ACTIVE);
+
+        var pre1 = new JobEvaluationEntity();
+        pre1.setJobKey(BossService.buildBossJobKey(job1));
+        pre1.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre1.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre1.setProfileInputHash("profile-8k");
+        pre1.setTotalScore(73.8);
+        pre1.setGrade("D");
+        pre1.setVetoTriggered(1);
+        pre1.setVetoReasonsJson("[\"薪资上限(7K)低于底薪红线(8K)\"]");
+
+        var ai1 = new JobEvaluationEntity();
+        ai1.setJobKey(pre1.getJobKey());
+        ai1.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+        ai1.setTotalScore(58.2);
+        ai1.setGrade("C");
+        ai1.setVetoTriggered(0);
+        ai1.setStaleFlag(1);
+
+        // 岗位 2：规则初筛未触发红线（B），但 AI 深度研判触发硬红线（vetoTriggered=1）
+        var job2 = new BossJobDataEntity();
+        job2.setId(658L);
+        job2.setEncryptId("ai-veto-658");
+        job2.setJobName("运维工程师");
+        job2.setCompanyName("测试科技B");
+        job2.setSalary("10-14K");
+        job2.setObservationStatus(BossService.OBS_ACTIVE);
+
+        var pre2 = new JobEvaluationEntity();
+        pre2.setJobKey(BossService.buildBossJobKey(job2));
+        pre2.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre2.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre2.setProfileInputHash("profile-8k");
+        pre2.setTotalScore(68.0);
+        pre2.setGrade("B");
+        pre2.setVetoTriggered(0);
+
+        var ai2 = new JobEvaluationEntity();
+        ai2.setJobKey(pre2.getJobKey());
+        ai2.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+        ai2.setTotalScore(49.0);
+        ai2.setGrade("C");
+        ai2.setVetoTriggered(1);
+
+        // 岗位 3：正常在招无红线岗位（A）
+        var job3 = new BossJobDataEntity();
+        job3.setId(659L);
+        job3.setEncryptId("clean-659");
+        job3.setJobName("高级运维工程师");
+        job3.setCompanyName("测试科技C");
+        job3.setSalary("12-18K");
+        job3.setObservationStatus(BossService.OBS_ACTIVE);
+
+        var pre3 = new JobEvaluationEntity();
+        pre3.setJobKey(BossService.buildBossJobKey(job3));
+        pre3.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre3.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre3.setProfileInputHash("profile-8k");
+        pre3.setTotalScore(78.0);
+        pre3.setGrade("A");
+        pre3.setVetoTriggered(0);
+
+        when(boss.listAllBossJobs()).thenReturn(List.of(job1, job2, job3));
+        when(mapper.selectList(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> query = inv.getArgument(0);
+            query.getSqlSegment();
+            return query.getParamNameValuePairs().containsValue(ScoringModels.STAGE_AI_DEEP)
+                    ? List.of(ai1, ai2)
+                    : List.of(pre1, pre2, pre3);
+        });
+        var service = new BossRecommendationService(boss, profiles, mock(PreScreenScoringService.class), mapper);
+
+        // 1. 两个触发硬红线的岗位都必须计入 D 级，不能被旧 AI 的 C 级覆盖
+        var all = service.listRecommendations(null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, "score", 1, 10);
+        assertEquals(3, all.getTotal());
+        assertEquals(1L, all.getGradeCounts().get("A"));
+        assertEquals(0L, all.getGradeCounts().get("C"));
+        assertEquals(2L, all.getGradeCounts().get("D"));
+
+        // 2. 按等级筛选 D 可命中两者，按 C 筛选为 0
+        var onlyD = service.listRecommendations(null, null, null, null, null, null, null, false,
+                List.of("D"), "DEFAULT", false, "score", 1, 10);
+        assertEquals(2, onlyD.getTotal());
+        var onlyC = service.listRecommendations(null, null, null, null, null, null, null, false,
+                List.of("C"), "DEFAULT", false, "score", 1, 10);
+        assertEquals(0, onlyC.getTotal());
+
+        // 3. 勾选「隐藏红线」时，规则红线（job1）与 AI 红线（job2）必须同时过滤，只留 job3
+        var hidden = service.listRecommendations(null, null, null, null, null, null, null, false,
+                null, "DEFAULT", true, "score", 1, 10);
+        assertEquals(1, hidden.getTotal());
+        assertEquals(659L, hidden.getItems().get(0).getId());
+    }
+
+    @Test
     void liveBlacklistGuardBlocksHiddenVetoedJobsAndClampsOutOfRangePage() {
         BossService mockBossService = mock(BossService.class);
         PreferenceProfileService mockProfileService = mock(PreferenceProfileService.class);

@@ -765,7 +765,7 @@ public class BossRecommendationService {
 
             // 红线过滤（基于叠加了实时黑名单兜底的 preSummary 与 AI 复评红线）
             boolean effectiveVetoed = (preSummary != null && preSummary.isVetoTriggered())
-                    || (ai != null && Boolean.TRUE.equals(ai.getVetoTriggered()));
+                    || (ai != null && Integer.valueOf(1).equals(ai.getVetoTriggered()));
             if (hideVetoed && effectiveVetoed) {
                 continue;
             }
@@ -864,12 +864,14 @@ public class BossRecommendationService {
                 continue;
             }
 
-            // 生效等级口径：已有 AI 深度复评时优先以 AI 复评等级为准，否则取规则初筛等级（与列表单主分展示严格一致）
-            String effectiveGrade = (ai != null && ai.getGrade() != null && !ai.getGrade().isBlank())
-                    ? ai.getGrade().trim().toUpperCase(Locale.ROOT)
-                    : (preSummary != null && preSummary.getGrade() != null
-                            ? preSummary.getGrade().trim().toUpperCase(Locale.ROOT)
-                            : "");
+            // 生效等级口径：当前硬红线一票否决最高优先（强制归 D）；未触发红线时优先取 AI 复评等级，否则取规则初筛等级
+            String effectiveGrade = effectiveVetoed
+                    ? "D"
+                    : (ai != null && ai.getGrade() != null && !ai.getGrade().isBlank())
+                            ? ai.getGrade().trim().toUpperCase(Locale.ROOT)
+                            : (preSummary != null && preSummary.getGrade() != null
+                                    ? preSummary.getGrade().trim().toUpperCase(Locale.ROOT)
+                                    : "");
 
             // 等级计数放在所有前置筛选（含仅活跃HR、隐藏红线、已AI研判、观测视角）之后，与列表总数 100% 实时联动
             if (gradeCounts.containsKey(effectiveGrade)) {

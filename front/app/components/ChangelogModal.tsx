@@ -763,6 +763,12 @@ export default function ChangelogModal({
             )}
           </div>
 
+          {!CURRENT_CHANGELOG && /-/.test(BRAND.version) && (
+            <p className="mb-3 rounded-lg border border-teal-500/20 bg-teal-500/[0.06] px-3 py-1.5 text-[11.5px] leading-relaxed text-teal-800 dark:text-teal-200">
+              当前运行内测预览版 <span className="font-mono font-semibold">{frontendTag}</span>，完整公开更新记录将在正式版发布时统一收录；以下展示最近正式版记录。
+            </p>
+          )}
+
           <div className="relative space-y-3 before:absolute before:left-[7px] before:top-2 before:bottom-2 before:w-px before:bg-slate-200 dark:before:bg-white/10">
             {CHANGELOG.map((release) => {
               const isCurrent = release === CURRENT_CHANGELOG

@@ -65,6 +65,7 @@ import {
   Sparkles,
   Star,
   Wand2,
+  X,
   XCircle,
 } from "lucide-react"
 import {
@@ -80,7 +81,15 @@ import BossJobDetailDrawer, {
   type UserPreferenceHint,
 } from "./BossJobDetailDrawer"
 import type { AnalysisTask, QueueSummary } from "./AiDeepReportPanel"
-import { enqueueAnalysisGroups, isActiveAnalysisTask, jobTrackKey, mergeAnalysisTasks } from "@/lib/analysis-tasks"
+import {
+  enqueueAnalysisGroups,
+  failedQueueDismissStorageKey,
+  hasUndismissedFailedTasks,
+  isActiveAnalysisTask,
+  jobTrackKey,
+  mergeAnalysisTasks,
+  mergeDismissedFailedFingerprints,
+} from "@/lib/analysis-tasks"
 import {
   type ApplicationTracker,
   isChatFirstPlatform,
@@ -512,8 +521,22 @@ const AnalysisContent = memo(function AnalysisContent({
     activeTotal: 0,
   })
   const [aiQueueExpanded, setAiQueueExpanded] = useState(false)
+  const [dismissedFailedKeys, setDismissedFailedKeys] = useState<Set<string>>(() => new Set())
   const [aiReportRefreshKey, setAiReportRefreshKey] = useState(0)
   const [queueSubmitting, setQueueSubmitting] = useState(false)
+
+  useEffect(() => {
+    if (typeof window === "undefined") return
+    try {
+      const raw = window.localStorage.getItem(failedQueueDismissStorageKey(platform))
+      const parsed = raw ? JSON.parse(raw) : []
+      setDismissedFailedKeys(
+        new Set(Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [])
+      )
+    } catch {
+      setDismissedFailedKeys(new Set())
+    }
+  }, [platform])
 
   // 偏好权重与技能栈提示（用于单元格偏好高亮与抽屉 JD 荧光核对）
   const [prefHint, setPrefHint] = useState<UserPreferenceHint>(DEFAULT_PREF_HINT)
@@ -3800,14 +3823,23 @@ const AnalysisContent = memo(function AnalysisContent({
               )
             })()}
 
-            {/* Phase 3：AI 深度分析队列（仅在有进行中/排队或失败任务时临时展示，空闲时自动隐藏；已研判岗位请通过下方筛选或顶栏「AI 参谋」查看） */}
+            {/* Phase 3：AI 深度分析队列（有进行中/排队或未忽略的失败任务时展示；队列空闲时支持关闭隐藏，有新失败自动恢复） */}
             {(() => {
               const pRunning = platformAiTasks.filter((t) => t.status === "COLLECTING" || t.status === "ANALYZING").length
               const pQueued = platformAiTasks.filter((t) => t.status === "QUEUED").length
               const pActive = pRunning + pQueued
               const pDone = platformAiTasks.filter((t) => t.status === "DONE").length
               const pFailed = platformAiTasks.filter((t) => t.status === "FAILED").length
-              if (!(pActive > 0 || pFailed > 0)) return null
+              const hasVisibleFailures = hasUndismissedFailedTasks(platformAiTasks, dismissedFailedKeys)
+              if (!(pActive > 0 || hasVisibleFailures)) return null
+              const handleDismissIdleQueue = () => {
+                const nextList = mergeDismissedFailedFingerprints(dismissedFailedKeys, platformAiTasks)
+                setDismissedFailedKeys(new Set(nextList))
+                setAiQueueExpanded(false)
+                try {
+                  window.localStorage.setItem(failedQueueDismissStorageKey(platform), JSON.stringify(nextList))
+                } catch {}
+              }
               const runningTask =
                 platformAiTasks.find((t) => t.status === "COLLECTING" || t.status === "ANALYZING") ||
                 platformAiTasks.find((t) => t.status === "QUEUED")
@@ -3839,14 +3871,27 @@ const AnalysisContent = memo(function AnalysisContent({
                         </span>
                       )}
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setAiQueueExpanded((v) => !v)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline shrink-0"
-                    >
-                      {aiQueueExpanded ? "收起明细" : `查看任务 (${platformAiTasks.length})`}
-                      {aiQueueExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setAiQueueExpanded((v) => !v)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline shrink-0"
+                      >
+                        {aiQueueExpanded ? "收起明细" : `查看任务 (${platformAiTasks.length})`}
+                        {aiQueueExpanded ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+                      </button>
+                      {pActive === 0 && (
+                        <button
+                          type="button"
+                          onClick={handleDismissIdleQueue}
+                          title="关闭当前失败提醒（重试再失败或出现新任务时会自动重新显示）"
+                          aria-label="关闭 AI 深度分析队列提醒"
+                          className="inline-flex h-5 w-5 items-center justify-center rounded text-violet-700/75 dark:text-violet-300/75 hover:bg-violet-500/15 hover:text-violet-900 dark:hover:text-violet-100 transition-colors cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
                   </div>
 
                   {aiQueueExpanded && (
@@ -4361,7 +4406,6 @@ const AnalysisContent = memo(function AnalysisContent({
                           : g === "C"
                           ? "bg-amber-500 text-white"
                           : "bg-rose-500 text-white"
-                      const gradeStyle = resolveGradeBadgeClass(grade)
 
                       const roleMeta = getDimMeta(it, "role_skill_fit", prefHint)
                       const salaryMeta = getDimMeta(it, "salary_fit", prefHint)
@@ -4376,13 +4420,14 @@ const AnalysisContent = memo(function AnalysisContent({
                       const isClosed = Boolean(it.platformClosed) || it.observationStatus === "CLOSED_CONFIRMED"
                       const isDelivered = it.deliveryStatus === "已投递"
 
-                      // 提取紧凑的岗位/风险微标签（剔除已在薪资/商圈/公司/新鲜度列展示的重复理由，避免标签竖向堆叠）
+                      // 提取紧凑的岗位/风险微标签（剔除已在薪资/商圈/公司/新鲜度/红线徽标展示的重复理由，避免标签竖向堆叠）
                       const compactTags = (pre?.recommendReasons || [])
                         .filter(
                           (r) =>
                             !r.startsWith("薪资") &&
                             !r.startsWith("商圈匹配") &&
                             !r.startsWith("同城") &&
+                            !/^红线[：:]/.test(r) &&
                             r !== "新出热岗" &&
                             !/^(已上市|未融资|不需要融资|[A-D]轮|天使轮|\d+-\d+人|\d+人以上)/.test(r)
                         )
@@ -4436,7 +4481,7 @@ const AnalysisContent = memo(function AnalysisContent({
                             />
                           </td>
 
-                          {/* 2. 推荐评分（单主分：已有 AI 深度复评时直接以 AI 复评等级与分数为主，未评时展示规则初筛并支持悬停一键 AI 复评） */}
+                          {/* 2. 推荐评分（硬红线一票否决优先于旧 AI 评分；未触红线且已有 AI 复评时以 AI 为主，否则展示规则初筛） */}
                           {(() => {
                             const runningAi = getActiveAiTask(it)
                             const ai = it.aiDeep
@@ -4450,12 +4495,17 @@ const AnalysisContent = memo(function AnalysisContent({
                               if (score >= 45) return "C"
                               return "D"
                             }
-                            const primaryGrade = hasAiScore
-                              ? ai?.grade || fallbackGradeFromScore(ai?.totalScore)
-                              : grade
+                            const effectiveVetoed = Boolean(pre?.vetoTriggered || ai?.vetoTriggered)
+                            const preVetoOverridesAi = Boolean(hasAiScore && pre?.vetoTriggered && !ai?.vetoTriggered)
+                            const aiGrade = hasAiScore ? ai?.grade || fallbackGradeFromScore(ai?.totalScore) : null
+                            const primaryGrade = effectiveVetoed
+                              ? "D"
+                              : hasAiScore
+                                ? aiGrade!
+                                : grade
                             const primaryScore = hasAiScore ? ai!.totalScore! : pre?.totalScore
-                            const primaryGradeStyle = hasAiScore ? resolveGradeBadgeClass(primaryGrade) : gradeStyle
-                            const primaryEval = hasAiScore ? ai : pre
+                            const primaryGradeStyle = resolveGradeBadgeClass(primaryGrade)
+                            const primaryEval = preVetoOverridesAi ? pre : hasAiScore ? ai : pre
                             const scoreDelta =
                               hasAiScore && pre?.totalScore != null
                                 ? ai!.totalScore! - pre.totalScore
@@ -4482,8 +4532,11 @@ const AnalysisContent = memo(function AnalysisContent({
                                     <div className="space-y-1">
                                       <div className="flex items-center justify-between gap-3 font-semibold text-white">
                                         <span>
-                                          {hasAiScore ? "AI 深度复评" : "规则初筛"} · {primaryGrade} 级 ·{" "}
-                                          {primaryScore != null ? `${primaryScore.toFixed(1)} 分` : "待评分"}
+                                          {preVetoOverridesAi
+                                            ? "硬红线一票否决 · D 级"
+                                            : `${hasAiScore ? "AI 深度复评" : "规则初筛"} · ${primaryGrade} 级 · ${
+                                                primaryScore != null ? `${primaryScore.toFixed(1)} 分` : "待评分"
+                                              }`}
                                         </span>
                                         {primaryEval?.quadrantLabel && (
                                           <span className="rounded bg-white/15 px-1.5 py-0.5 text-[10.5px] font-medium">
@@ -4491,6 +4544,11 @@ const AnalysisContent = memo(function AnalysisContent({
                                           </span>
                                         )}
                                       </div>
+                                      {preVetoOverridesAi && ai?.totalScore != null && (
+                                        <div className="text-[11px] text-amber-300 tabular-nums">
+                                          当前规则已触发硬红线；原 AI 评分（{aiGrade} 级 · {ai.totalScore.toFixed(1)} 分）基于旧条件，点击查看并按需重评
+                                        </div>
+                                      )}
                                       <div className="text-[11px] text-slate-300 tabular-nums">
                                         主观 {primaryEval?.subjectiveScore != null ? primaryEval.subjectiveScore.toFixed(1) : "-"} · 客观{" "}
                                         {primaryEval?.objectiveScore != null ? primaryEval.objectiveScore.toFixed(1) : "-"} · 依据完整度{" "}
@@ -4499,12 +4557,12 @@ const AnalysisContent = memo(function AnalysisContent({
                                       {hasAiScore && pre?.totalScore != null && (
                                         <div className="text-[11px] text-slate-200 tabular-nums">
                                           对照规则初筛：{grade} 级 · {pre.totalScore.toFixed(1)} 分
-                                          {scoreDelta != null && Math.abs(scoreDelta) >= 0.1
+                                          {!preVetoOverridesAi && scoreDelta != null && Math.abs(scoreDelta) >= 0.1
                                             ? `（较初筛 ${scoreDelta > 0 ? "+" : ""}${scoreDelta.toFixed(1)} 分）`
                                             : ""}
                                         </div>
                                       )}
-                                      {isAiStale && (
+                                      {isAiStale && !preVetoOverridesAi && (
                                         <div className="text-[11px] text-amber-300">
                                           偏好、简历或公司背调已更新，点击查看并按需重评
                                         </div>
@@ -4527,9 +4585,15 @@ const AnalysisContent = memo(function AnalysisContent({
                                       <span className={`inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[11px] font-bold ${primaryGradeStyle}`}>
                                         {primaryGrade}
                                       </span>
-                                      <span className="font-bold tabular-nums text-[14px] leading-none text-foreground">
-                                        {primaryScore != null ? primaryScore.toFixed(1) : "-"}
-                                      </span>
+                                      {preVetoOverridesAi ? (
+                                        <span className="font-bold text-[13px] leading-none text-rose-600 dark:text-rose-400">
+                                          红线
+                                        </span>
+                                      ) : (
+                                        <span className="font-bold tabular-nums text-[14px] leading-none text-foreground">
+                                          {primaryScore != null ? primaryScore.toFixed(1) : "-"}
+                                        </span>
+                                      )}
                                     </div>
                                   </div>
                                 </Tooltip>
@@ -4556,18 +4620,24 @@ const AnalysisContent = memo(function AnalysisContent({
                                           openDrawer(it, "ai")
                                         }}
                                         className={`inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[9.5px] leading-none font-bold transition-opacity cursor-pointer ${
-                                          isAiStale
+                                          isAiStale || preVetoOverridesAi
                                             ? "border border-amber-500/60 bg-amber-500/18 text-amber-800 dark:text-amber-200 hover:bg-amber-500/28"
                                             : "bg-gradient-to-r from-violet-600 to-indigo-600 text-white shadow-sm hover:opacity-90"
                                         }`}
                                       >
                                         <Sparkles className="h-2.5 w-2.5 shrink-0" />
-                                        <span>{isAiStale ? "重评" : "AI"}</span>
+                                        <span>{isAiStale || preVetoOverridesAi ? "重评" : "AI"}</span>
                                       </button>
-                                      {pre?.totalScore != null && (
+                                      {preVetoOverridesAi ? (
                                         <span className="truncate text-[10px] text-muted-foreground tabular-nums">
-                                          初{pre.totalScore.toFixed(0)}
+                                          旧AI {ai!.totalScore!.toFixed(0)}
                                         </span>
+                                      ) : (
+                                        pre?.totalScore != null && (
+                                          <span className="truncate text-[10px] text-muted-foreground tabular-nums">
+                                            初{pre.totalScore.toFixed(0)}
+                                          </span>
+                                        )
                                       )}
                                     </>
                                   ) : (

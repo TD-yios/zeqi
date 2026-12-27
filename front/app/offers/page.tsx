@@ -19,7 +19,15 @@ import { getTrackColorStyle } from '@/app/preferences/components/job-track-types
 import { API_BASE } from '@/lib/api'
 import { handleControlledJobLinkClick } from '@/lib/controlled-browser'
 import { isImeSafeEnter } from '@/lib/utils'
-import { enqueueAnalysisGroups } from '@/lib/analysis-tasks'
+import {
+  analysisTaskTerminalFingerprint,
+  enqueueAnalysisGroups,
+  isActiveAnalysisTask,
+  isTerminalAnalysisTask,
+  matchesAnalysisTaskTarget,
+  type AnalysisTaskTarget,
+} from '@/lib/analysis-tasks'
+import { createSSEWithBackoff } from '@/lib/sse'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
 import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
@@ -52,7 +60,7 @@ import BossJobDetailDrawer, {
   type DrawerTab,
   type UserPreferenceHint,
 } from '@/app/boss/analysis/BossJobDetailDrawer'
-import type { RedFlagItem } from '@/app/boss/analysis/AiDeepReportPanel'
+import type { AnalysisTask, RedFlagItem } from '@/app/boss/analysis/AiDeepReportPanel'
 import {
   AlertTriangle,
   ArrowRight,
@@ -679,10 +687,166 @@ function OffersWorkbenchInner() {
     setStageFilter(stage)
   }
 
+  const loadWorkspaceRef = useRef(loadWorkspace)
+  loadWorkspaceRef.current = loadWorkspace
+  const workspaceRef = useRef(workspace)
+  workspaceRef.current = workspace
+  const selectedItemRef = useRef<WorkspaceItem | null>(null)
+  const commDrawerJobRef = useRef<BossJob | null>(null)
+  const commDrawerPlatformRef = useRef<PlatformId | null>(null)
+  const localQueuedTargetsRef = useRef<Map<string, AnalysisTaskTarget & { queuedAt: number }>>(new Map())
+
+  const recordLocalQueuedTarget = useCallback((target: AnalysisTaskTarget) => {
+    const normPlatform = getPlatformDescriptor(target.platform).platform
+    const key = `${normPlatform}:${target.jobId ?? target.jobKey ?? ''}:${target.trackId ?? 'default'}`
+    localQueuedTargetsRef.current.set(key, { ...target, platform: normPlatform, queuedAt: Date.now() })
+  }, [])
+
+  const prevMainTabRef = useRef<MainTab>(mainTab)
+  useEffect(() => {
+    if (prevMainTabRef.current !== 'follow' && mainTab === 'follow') {
+      void loadWorkspace(stageFilterRef.current)
+    }
+    prevMainTabRef.current = mainTab
+  }, [mainTab, loadWorkspace])
+
   useEffect(() => {
     void loadWorkspace(stageFilter)
     return () => { workspaceReqSeq.current++ }
   }, [loadWorkspace, stageFilter])
+
+  // 订阅共享任务队列 SSE：增量重评 / AI 研判到达终态时自动刷新列表与当前详情并给出轻提示
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof EventSource === 'undefined') return
+    let disposed = false
+    const activeById = new Map<number, AnalysisTask>()
+    const handledTerminals = new Set<string>()
+
+    const consumeLocalMatch = (task: AnalysisTask) => {
+      let matched = false
+      const now = Date.now()
+      for (const [k, entry] of localQueuedTargetsRef.current.entries()) {
+        if (now - entry.queuedAt > 30 * 60 * 1000) {
+          localQueuedTargetsRef.current.delete(k)
+          continue
+        }
+        if (matchesAnalysisTaskTarget(task, entry)) {
+          localQueuedTargetsRef.current.delete(k)
+          matched = true
+        }
+      }
+      return matched
+    }
+
+    const handleEndedTasks = (ended: AnalysisTask[], silentReloadOnly = false) => {
+      if (disposed || ended.length === 0) return
+      let shouldReloadWorkspace = false
+      let shouldRefreshSelectedDetail = false
+      let shouldRefreshDrawer = false
+      let toast: { ok: boolean; text: string } | null = null
+
+      const currentItems = workspaceRef.current?.items ?? []
+      const currentSelected = selectedItemRef.current
+      const currentDrawer = commDrawerJobRef.current
+      const currentDrawerTarget: AnalysisTaskTarget | null = currentDrawer
+        ? {
+            platform: currentDrawer.platform || commDrawerPlatformRef.current || 'boss',
+            jobId: currentDrawer.id,
+            jobKey: currentDrawer.jobKey,
+          }
+        : null
+
+      for (const task of ended) {
+        if (!silentReloadOnly && !isTerminalAnalysisTask(task)) continue
+        const fp = analysisTaskTerminalFingerprint(task)
+        if (handledTerminals.has(fp)) continue
+        if (isTerminalAnalysisTask(task)) handledTerminals.add(fp)
+
+        const matchedWorkspace = currentItems.some((item) => matchesAnalysisTaskTarget(task, item))
+        const matchedSelected = Boolean(currentSelected && matchesAnalysisTaskTarget(task, currentSelected))
+        const matchedDrawer = Boolean(currentDrawerTarget && matchesAnalysisTaskTarget(task, currentDrawerTarget))
+        const matchedLocal = consumeLocalMatch(task)
+
+        if (matchedWorkspace || matchedSelected || matchedLocal) shouldReloadWorkspace = true
+        if (matchedSelected) shouldRefreshSelectedDetail = true
+        if (matchedDrawer) shouldRefreshDrawer = true
+
+        if (!silentReloadOnly && isTerminalAnalysisTask(task) && (matchedSelected || matchedDrawer || matchedLocal)) {
+          const label = [task.companyName, task.jobName].filter(Boolean).join(' · ') || `岗位 #${task.sourceRowId ?? task.id}`
+          if (task.status === 'DONE') {
+            toast = { ok: true, text: `「${label}」AI 研判已完成，分数与对比已自动刷新` }
+          } else if (task.status === 'FAILED') {
+            toast = { ok: false, text: `「${label}」AI 研判失败${task.errorMessage ? `：${task.errorMessage}` : ''}` }
+          } else if (task.status === 'CANCELLED') {
+            toast = { ok: false, text: `「${label}」AI 研判已取消` }
+          }
+        }
+      }
+
+      if (shouldReloadWorkspace) void loadWorkspaceRef.current()
+      if (shouldRefreshSelectedDetail) setDetailRefreshTick((v) => v + 1)
+      if (shouldRefreshDrawer) setDrawerAiRefreshKey((k) => k + 1)
+      if (toast) setNotice(toast)
+    }
+
+    const client = createSSEWithBackoff(`${API_BASE}/api/queue-center/stream`, {
+      listeners: [
+        {
+          name: 'ai-snapshot',
+          handler: (event) => {
+            if (disposed) return
+            try {
+              const payload = JSON.parse(event.data)
+              if (!Array.isArray(payload.tasks)) return
+              const tasks = payload.tasks as AnalysisTask[]
+              const previous = [...activeById.values()]
+              activeById.clear()
+              const byId = new Map<number, AnalysisTask>()
+              for (const task of tasks) {
+                byId.set(task.id, task)
+                if (isActiveAnalysisTask(task)) activeById.set(task.id, task)
+              }
+              const leftActive = previous.filter((task) => !activeById.has(task.id))
+              if (leftActive.length > 0) {
+                const resolvedTerminals: AnalysisTask[] = []
+                const missingTerminals: AnalysisTask[] = []
+                for (const prev of leftActive) {
+                  const latest = byId.get(prev.id)
+                  if (latest && isTerminalAnalysisTask(latest)) resolvedTerminals.push(latest)
+                  else missingTerminals.push(prev)
+                }
+                if (resolvedTerminals.length > 0) handleEndedTasks(resolvedTerminals, false)
+                if (missingTerminals.length > 0) handleEndedTasks(missingTerminals, true)
+              }
+            } catch {}
+          },
+        },
+        {
+          name: 'task-update',
+          handler: (event) => {
+            if (disposed) return
+            try {
+              const payload = JSON.parse(event.data)
+              const updated: AnalysisTask | undefined = payload.task
+              if (!updated) return
+              if (isActiveAnalysisTask(updated)) {
+                activeById.set(updated.id, updated)
+              } else {
+                activeById.delete(updated.id)
+                if (isTerminalAnalysisTask(updated)) {
+                  handleEndedTasks([updated], false)
+                }
+              }
+            } catch {}
+          },
+        },
+      ],
+    })
+    return () => {
+      disposed = true
+      client.close()
+    }
+  }, [])
 
   useEffect(() => {
     let latestRequest = 0
@@ -796,6 +960,7 @@ function OffersWorkbenchInner() {
     }
     return filteredFollowItems[0] || null
   }, [filteredFollowItems, selectedKey])
+  selectedItemRef.current = selectedItem
 
   const effectiveSelectedKey = selectedItem ? offerKey(selectedItem) : null
 
@@ -1589,6 +1754,14 @@ function OffersWorkbenchInner() {
         text: result.message || (result.success ? '已加入 AI 深度研判队列' : '提交 AI 深度研判失败'),
       })
       if (result.success) {
+        for (const job of jobs) {
+          recordLocalQueuedTarget({
+            platform: job.platform || p,
+            jobId: job.id,
+            jobKey: job.jobKey,
+            trackId: explicitTrackId ?? job.bestTrackId ?? null,
+          })
+        }
         setDrawerAiRefreshKey((k) => k + 1)
       }
     } catch {
@@ -1669,6 +1842,8 @@ function OffersWorkbenchInner() {
     ? commDrawerItems.findIndex((s) => s.id === commDrawerSnapId)
     : -1
   const commDrawerSnap = commDrawerIndex >= 0 ? commDrawerItems[commDrawerIndex] : null
+  commDrawerJobRef.current = commDrawerJob
+  commDrawerPlatformRef.current = commDrawerSnap?.platform ?? null
 
   const stepCommDrawer = useCallback((delta: number) => {
     if (commDrawerIndex < 0) return
@@ -3031,7 +3206,15 @@ function OffersWorkbenchInner() {
                             setDetailRefreshTick((v) => v + 1)
                             void loadWorkspace()
                           }}
-                          onReevalQueued={(msg) => setNotice({ ok: true, text: msg })}
+                          onReevalQueued={(msg) => {
+                            recordLocalQueuedTarget({
+                              platform: selectedItem.platform,
+                              jobId: selectedItem.jobId,
+                              jobKey: selectedItem.jobKey,
+                              trackId: selectedItem.trackId,
+                            })
+                            setNotice({ ok: true, text: msg })
+                          }}
                         />
                       ) : (
                         <NegotiationCard
