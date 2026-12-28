@@ -56,6 +56,7 @@ export default function FeedbackReasonToast() {
   const [active, setActive] = useState<FeedbackPromptPayload | null>(null)
   const [submittingCode, setSubmittingCode] = useState<FeedbackReasonCode | null>(null)
   const [savedLabel, setSavedLabel] = useState<string | null>(null)
+  const [savedCount, setSavedCount] = useState<number | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [hovered, setHovered] = useState(false)
   const promptIdRef = useRef(0)
@@ -76,6 +77,7 @@ export default function FeedbackReasonToast() {
       clearTimer()
       setError(null)
       setSavedLabel(null)
+      setSavedCount(null)
       setSubmittingCode(null)
       setActive(custom.detail)
     }
@@ -84,6 +86,7 @@ export default function FeedbackReasonToast() {
       clearTimer()
       setError(null)
       setSavedLabel(null)
+      setSavedCount(null)
       setSubmittingCode(null)
       setActive(null)
     }
@@ -105,6 +108,7 @@ export default function FeedbackReasonToast() {
       promptIdRef.current++
       setActive(null)
       setSavedLabel(null)
+      setSavedCount(null)
       setSubmittingCode(null)
     }, delay)
     return clearTimer
@@ -158,6 +162,7 @@ export default function FeedbackReasonToast() {
       const data = await res.json().catch(() => ({}))
       if (promptId !== promptIdRef.current) return
       if (res.ok && data.success) {
+        setSavedCount(typeof data.count === 'number' && data.count > 0 ? data.count : null)
         setSavedLabel(pill.shortLabel)
       } else {
         setError(typeof data.message === 'string' && data.message ? data.message : '原因未保存，请再试一次。')
@@ -202,7 +207,7 @@ export default function FeedbackReasonToast() {
               {savedLabel ? (
                 <>
                   {isBatch
-                    ? `已为 ${batchTotal} 个岗位补充原因「${savedLabel}」`
+                    ? `已为 ${savedCount ?? batchTotal} 个岗位补充原因「${savedLabel}」`
                     : `已记录原因「${savedLabel}」`}
                 </>
               ) : (

@@ -1198,6 +1198,36 @@ class JobLifecycleCleanupTest {
         assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log", Integer.class),
                 "携带 restoreFeedbackIds 的精确撤销不应受 15 分钟时间窗口限制");
 
+        // 3b. 部分撤销：批量忽略 #3/#4 后，仅将 #4 另行标记停招归档，再撤销原批次 -> 仅删实际恢复的 #3 反馈，保留 #4 反馈
+        var partialUndoBatch = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_IGNORED)
+                        .ids(List.of(3L, 4L))
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(2, partialUndoBatch.getFeedbackIds().size());
+        cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_CLOSED_CONFIRMED)
+                        .ids(List.of(4L))
+                        .build(), now);
+        var partialUndoRes = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_RESTORE_STATES)
+                        .restoreStates(partialUndoBatch.getPreviousStates())
+                        .restoreFeedbackIds(partialUndoBatch.getFeedbackIds())
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(List.of(3L), partialUndoRes.getAffectedIds());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log WHERE source_row_id = 3", Integer.class),
+                "实际恢复的行 #3 对应反馈应被精确删除");
+        assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log WHERE source_row_id = 4", Integer.class),
+                "未恢复的行 #4 对应反馈不得在部分撤销时被误删");
+        jdbc.update("DELETE FROM job_feedback_log");
+        jdbc.update("UPDATE boss_data SET user_ignored = 0, user_archived = 0, observation_status = 'ACTIVE' WHERE id IN (3, 4)");
+
         // 4. P2-4：批量补选/记录接口遇到不存在的岗位 ID 应直接跳过，绝不伪造反馈
         var invalidRes = feedbackSvc.recordFeedbackBatchDetailed(JobFeedbackService.BatchFeedbackRecordRequest.builder()
                 .platform("boss")

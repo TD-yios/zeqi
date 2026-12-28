@@ -550,19 +550,19 @@ public class JobLifecycleCleanupService {
                     pendingQueueCountService.invalidate(normPlatform);
                 }
                 if (jobFeedbackService != null) {
-                    List<Long> exactFeedbackIds = req != null ? req.getRestoreFeedbackIds() : null;
-                    if (exactFeedbackIds != null && !exactFeedbackIds.isEmpty()) {
-                        jobFeedbackService.deleteFeedbackByIds(normPlatform, exactFeedbackIds);
-                    } else {
-                        Set<Long> restoredSet = new HashSet<>(restoredIds);
-                        List<Long> unignoredIds = restoreStates.stream()
-                                .filter(s -> s != null && s.id() != null && restoredSet.contains(s.id())
-                                        && s.userIgnored() == 0
-                                        && (s.appliedUserIgnored() == null || Integer.valueOf(1).equals(s.appliedUserIgnored())))
-                                .map(SqlPlatformTableHelper.PriorObservationState::id)
-                                .distinct()
-                                .toList();
-                        if (!unignoredIds.isEmpty()) {
+                    Set<Long> restoredSet = new HashSet<>(restoredIds);
+                    List<Long> unignoredIds = restoreStates.stream()
+                            .filter(s -> s != null && s.id() != null && restoredSet.contains(s.id())
+                                    && s.userIgnored() == 0
+                                    && (s.appliedUserIgnored() == null || Integer.valueOf(1).equals(s.appliedUserIgnored())))
+                            .map(SqlPlatformTableHelper.PriorObservationState::id)
+                            .distinct()
+                            .toList();
+                    if (!unignoredIds.isEmpty()) {
+                        List<Long> exactFeedbackIds = req != null ? req.getRestoreFeedbackIds() : null;
+                        if (exactFeedbackIds != null && !exactFeedbackIds.isEmpty()) {
+                            jobFeedbackService.deleteFeedbackByIds(normPlatform, exactFeedbackIds, unignoredIds);
+                        } else {
                             jobFeedbackService.revokeRecentIgnoreFeedback(
                                     normPlatform, unignoredIds, req != null ? req.getTrackId() : null, null);
                         }

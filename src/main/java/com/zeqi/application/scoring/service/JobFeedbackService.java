@@ -426,10 +426,19 @@ public class JobFeedbackService {
         return recordFeedbackBatchDetailed(req).savedCount();
     }
 
+    public int deleteFeedbackByIds(String rawPlatform, Collection<Long> feedbackIds) {
+        return deleteFeedbackByIds(rawPlatform, feedbackIds, null);
+    }
+
     /**
      * 按本次忽略操作返回的反馈主键 ID 列表精确撤销，不受时间窗口限制，绝不误删其他求职方向或同业务键其他行记录。
+     * 当传入 allowedSourceRowIds 时，仅删除实际完成恢复的岗位行对应反馈，避免部分撤销时误删未恢复行的反馈。
      */
-    public int deleteFeedbackByIds(String rawPlatform, Collection<Long> feedbackIds) {
+    public int deleteFeedbackByIds(
+            String rawPlatform,
+            Collection<Long> feedbackIds,
+            Collection<Long> allowedSourceRowIds
+    ) {
         if (feedbackMapper == null || feedbackIds == null || feedbackIds.isEmpty()) {
             return 0;
         }
@@ -440,13 +449,24 @@ public class JobFeedbackService {
         if (uniqueIds.isEmpty()) {
             return 0;
         }
+        Set<Long> scopedRowIds = null;
+        if (allowedSourceRowIds != null) {
+            scopedRowIds = new LinkedHashSet<>();
+            for (Long rowId : allowedSourceRowIds) {
+                if (rowId != null && rowId > 0) scopedRowIds.add(rowId);
+            }
+            if (scopedRowIds.isEmpty()) {
+                return 0;
+            }
+        }
         String platform = safeNormalizePlatform(rawPlatform);
         ScoringWriteLock.LOCK.lock();
         try {
             QueryWrapper<JobFeedbackEntity> qw = new QueryWrapper<JobFeedbackEntity>()
                     .eq("platform", platform)
                     .eq("action_type", ACTION_IGNORE)
-                    .in("id", uniqueIds);
+                    .in("id", uniqueIds)
+                    .in(scopedRowIds != null, "source_row_id", scopedRowIds);
             return feedbackMapper.delete(qw);
         } catch (Exception e) {
             log.warn("按反馈 ID 精确撤销忽略反馈失败: {}", e.getMessage());
