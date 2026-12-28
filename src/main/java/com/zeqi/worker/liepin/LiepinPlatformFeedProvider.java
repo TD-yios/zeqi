@@ -509,14 +509,14 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         if (json == null || json.isBlank()) return null;
         try {
             JsonNode root = MAPPER.readTree(json);
-            return parseExpectationSnapshotNode(root, url, dedicatedEndpoint, 0);
+            return parseExpectationSnapshotNode(root, url, null, dedicatedEndpoint, 0);
         } catch (Exception e) {
             return null;
         }
     }
 
     private static ExpectationSnapshot parseExpectationSnapshotNode(
-            JsonNode root, String url, boolean dedicatedEndpoint, int depth) {
+            JsonNode root, String url, String subApiHint, boolean dedicatedEndpoint, int depth) {
         if (root == null || depth > 3 || !validLiepinResponse(root)) return null;
         JsonNode data = unwrapData(root);
         if (data == null) return null;
@@ -531,10 +531,12 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         }
         if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
 
-        String lowerPath = PlatformWebReadUtils.platformPath(url, DOMAIN);
+        String effectivePath = subApiHint != null && !subApiHint.isBlank()
+                ? subApiHint.toLowerCase(Locale.ROOT)
+                : PlatformWebReadUtils.platformPath(url, DOMAIN);
         List<DetectedExpectation> singles = new ArrayList<>();
         collectSingleExpects(data, singles, 0);
-        if (singles.isEmpty() && dedicatedEndpoint && data.isObject() && !lowerPath.contains("web-resume-detail")) {
+        if (singles.isEmpty() && dedicatedEndpoint && data.isObject() && !effectivePath.contains("web-resume-detail")) {
             DetectedExpectation direct = parseSingleExpectNode(data);
             if (direct != null) singles.add(direct);
         }
@@ -564,15 +566,16 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     if (!subDedicated && looksLikeDirectExpectationArrayEnvelope(target)) {
                         subDedicated = true;
                     }
-                    ExpectationSnapshot sub = parseExpectationSnapshotNode(target, url, subDedicated, depth + 1);
+                    ExpectationSnapshot sub = parseExpectationSnapshotNode(target, url, childApi, subDedicated, depth + 1);
                     if (sub != null) batchSnapshots.add(sub);
                 }
             } else if (data.isObject()) {
                 for (var entry : data.properties()) {
                     JsonNode child = entry.getValue();
                     if (child == null || !child.isObject() || hasExplicitLiepinFailureStatus(child)) continue;
-                    boolean subDedicated = entry.getKey() != null
-                            && isLiepinExpectationApiPath(entry.getKey().toLowerCase(Locale.ROOT));
+                    String childApi = entry.getKey();
+                    boolean subDedicated = childApi != null
+                            && isLiepinExpectationApiPath(childApi.toLowerCase(Locale.ROOT));
                     JsonNode target = child;
                     if (!validLiepinResponse(target)) {
                         JsonNode wrapped = PlatformWebReadUtils.firstObject(child, "response", "body", "result", "data");
@@ -585,7 +588,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     if (!subDedicated && looksLikeDirectExpectationArrayEnvelope(target)) {
                         subDedicated = true;
                     }
-                    ExpectationSnapshot sub = parseExpectationSnapshotNode(target, url, subDedicated, depth + 1);
+                    ExpectationSnapshot sub = parseExpectationSnapshotNode(target, url, childApi, subDedicated, depth + 1);
                     if (sub != null) batchSnapshots.add(sub);
                 }
             }

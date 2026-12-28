@@ -524,13 +524,31 @@ class LiepinPlatformFeedProviderTest {
         assertNotNull(dupIds);
         assertFalse(dupIds.authoritativeComplete(), "存在重复 expectId 折叠时不可标为权威完整");
 
-        // 2. web-resume-detail 缺 jobWants 时，绝不可回退把顶层 title 当期望
+        // 2. web-resume-detail 缺 jobWants 时（含直接请求与 api-batch/parallel 数组/映射包装），绝不可回退把顶层 title 当期望
         var resumeNoWants = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
                 "https://api-c.liepin.com/api/com.liepin.cresume.web-resume-detail",
                 """
                 {"flag":1,"data":{"resId":"res-002","title":"我的在线简历","dqName":"北京"}}
                 """));
         assertNull(resumeNoWants, "web-resume-detail 缺失 jobWants 时不可拿顶层 title 伪造期望");
+
+        var batchArrayResumeNoWants = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api-batch/parallel",
+                """
+                {"flag":1,"data":[
+                  {"api":"com.liepin.cresume.web-resume-detail","response":{"flag":1,"data":{"resId":"res-002","title":"My Resume","dqName":"北京"}}}
+                ]}
+                """));
+        assertNull(batchArrayResumeNoWants, "api-batch/parallel 数组包装的 web-resume-detail 缺失 jobWants 时不可伪造期望");
+
+        var batchMapResumeNoWants = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api-batch/parallel",
+                """
+                {"flag":1,"data":{
+                  "com.liepin.cresume.web-resume-detail":{"flag":1,"data":{"resId":"res-002","title":"My Resume","dqName":"北京"}}
+                }}
+                """));
+        assertNull(batchMapResumeNoWants, "api-batch/parallel 映射包装的 web-resume-detail 缺失 jobWants 时不可伪造期望");
 
         // 3. api-batch/parallel 显式 flag=0 失败子项（即使内层含 code=0）与通用推荐岗（无 expect* 特征）均必须拦截
         var failedBatchChild = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(

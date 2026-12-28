@@ -865,24 +865,33 @@ Assert-NoReparsePoint $StageRoot -Tree
 Remove-Item -LiteralPath $StageRoot -Recurse -Force
 Write-Host "已发布便携包及校验清单：$PackageDir / $ChecksumPath" -ForegroundColor Green
 
-# 打包发布完成后，顺手清理 build/libs/ 下非当前版本的旧主 JAR（失败仅告警，绝不中断已完成打包）
+# 打包发布完成后，顺手清理 build/libs/ 下严格低于当前版本的旧主 JAR（失败仅告警，绝不中断已完成打包）
 $BuildLibsDir = Join-Path $RepoRoot 'build\libs'
 if (Test-Path -LiteralPath $BuildLibsDir -PathType Container) {
     try {
         Assert-NoReparsePoint $BuildLibsDir
+        $CurrentBaseVer = [version]($AppVersion.Split('-')[0])
+        $CurrentBetaNum = if ($AppVersion -match '-beta\.(\d+)$') { [int]$Matches[1] } else { $null }
         $KeepJarNames = @($BootJar.Name, "zeqi-$AppVersion.jar") | Select-Object -Unique
         $StaleJars = Get-ChildItem -LiteralPath $BuildLibsDir -Filter 'zeqi-*.jar' -File -ErrorAction SilentlyContinue |
             Where-Object {
-                $_.Name -match '^zeqi-\d+\.\d+\.\d+(?:-beta\.\d+)?\.jar$' -and
-                ($KeepJarNames -notcontains $_.Name)
+                if ($KeepJarNames -contains $_.Name) { return $false }
+                if ($_.Name -notmatch '^zeqi-(\d+\.\d+\.\d+)(?:-beta\.(\d+))?\.jar$') { return $false }
+                $candBase = [version]$Matches[1]
+                $candBetaNum = if ($Matches[2]) { [int]$Matches[2] } else { $null }
+                if ($candBase -lt $CurrentBaseVer) { return $true }
+                if ($candBase -gt $CurrentBaseVer) { return $false }
+                if ($null -eq $candBetaNum) { return $false }
+                return ($null -eq $CurrentBetaNum) -or ($candBetaNum -lt $CurrentBetaNum)
             }
         $PrunedCount = 0
         foreach ($stale in $StaleJars) {
             try {
+                Assert-NoReparsePoint $stale.FullName
                 Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop
                 $PrunedCount++
             } catch {
-                Write-Warning "跳过清理被占用的旧 JAR：$($stale.Name)（$($_.Exception.Message)）"
+                Write-Warning "跳过清理旧 JAR：$($stale.Name)（$($_.Exception.Message)）"
             }
         }
         if ($PrunedCount -gt 0) {
