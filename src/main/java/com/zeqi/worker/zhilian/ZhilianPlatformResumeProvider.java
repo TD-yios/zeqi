@@ -134,6 +134,7 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
 
         LinkedHashSet<String> attachments = new LinkedHashSet<>();
         if (merged != null && merged.attachments() != null) attachments.addAll(merged.attachments());
+        attachments.addAll(collectCapturedAttachments(capturedBodies));
         attachments.addAll(PlatformWebReadUtils.extractAttachmentNamesFromDom(page));
 
         String markdown = merged != null ? merged.markdown() : null;
@@ -167,8 +168,9 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
 
         String title = merged != null && merged.title() != null && !merged.title().isBlank()
                 ? merged.title() : "智联招聘在线简历";
-        String sourceIdentity = merged != null && merged.resumeIdentity() != null && !merged.resumeIdentity().isBlank()
-                ? "zhilian:" + merged.resumeIdentity() : null;
+        String identityHash = merged != null && merged.resumeIdentity() != null && !merged.resumeIdentity().isBlank()
+                ? PlatformWebReadUtils.sha256Hex("zhilian:resume:" + merged.resumeIdentity()) : null;
+        String sourceIdentity = identityHash != null ? "zhilian:" + identityHash : null;
         log.info("智联在线简历只读同步成功：title={}, chars={}, attachments={}", title, markdown.length(), attachments.size());
         recordZhilianResumeDiag(detailedDiag, "SUCCESS", startMs, page, capturedBodies, merged, chosenSource,
                 markdown.length(), attachments.size());
@@ -302,7 +304,8 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
         if (bodies == null || bodies.isEmpty()) return null;
 
         Map<String, List<ParsedResumeSections>> groupedByIdentity = new LinkedHashMap<>();
-        List<ParsedResumeSections> anonymous = new ArrayList<>();
+        List<ParsedResumeSections> anonymousBody = new ArrayList<>();
+        List<ParsedResumeSections> anonymousAttachmentsOnly = new ArrayList<>();
 
         for (CapturedJson b : bodies) {
             if (b == null || !PlatformWebReadUtils.isResumeApiUrl(b.url(), DOMAIN) || isZhilianResumeNoiseUrl(b.url())) {
@@ -312,25 +315,33 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
             if (part == null || !part.hasAnySignal()) continue;
             if (part.resumeIdentity() != null && !part.resumeIdentity().isBlank()) {
                 groupedByIdentity.computeIfAbsent(part.resumeIdentity(), k -> new ArrayList<>()).add(part);
+            } else if (!part.hasSubstantiveContent() && part.baseFacts().isEmpty() && !part.explicitAdvantage()
+                    && !part.attachments().isEmpty()) {
+                anonymousAttachmentsOnly.add(part);
             } else {
-                anonymous.add(part);
+                anonymousBody.add(part);
             }
         }
 
-        if (groupedByIdentity.isEmpty() && anonymous.isEmpty()) return null;
+        if (groupedByIdentity.isEmpty() && anonymousBody.isEmpty()) return null;
 
-        // 按同一份简历聚合：存在多份简历身份时仅选最完整的一份，严禁将两份不同简历混拼
+        // 按同一份简历聚合：存在多份简历身份时仅共享纯附件响应，严禁将匿名正文混拼进不同简历；先过滤 <30 字再按章节数排序
         MergedResume best = null;
         int bestSections = -1;
         int bestChars = -1;
         if (!groupedByIdentity.isEmpty()) {
+            boolean singleIdentity = groupedByIdentity.size() == 1;
             for (var entry : groupedByIdentity.entrySet()) {
                 List<ParsedResumeSections> combined = new ArrayList<>(entry.getValue());
-                combined.addAll(anonymous);
+                if (singleIdentity) {
+                    combined.addAll(anonymousBody);
+                }
+                combined.addAll(anonymousAttachmentsOnly);
                 MergedResume cand = buildMergedResume(entry.getKey(), combined);
                 if (cand == null) continue;
-                int sec = countMarkdownSections(cand.markdown());
                 int chars = PlatformWebReadUtils.countEffectiveChars(cand.markdown());
+                if (chars < PlatformWebReadUtils.MIN_USABLE_RESUME_CHARS) continue;
+                int sec = countMarkdownSections(cand.markdown());
                 if (sec > bestSections || (sec == bestSections && chars > bestChars)) {
                     best = cand;
                     bestSections = sec;
@@ -338,12 +349,29 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
                 }
             }
         } else {
-            best = buildMergedResume(null, anonymous);
-        }
-        if (best == null || PlatformWebReadUtils.countEffectiveChars(best.markdown()) < PlatformWebReadUtils.MIN_USABLE_RESUME_CHARS) {
-            return null;
+            List<ParsedResumeSections> allAnon = new ArrayList<>(anonymousBody);
+            allAnon.addAll(anonymousAttachmentsOnly);
+            MergedResume cand = buildMergedResume(null, allAnon);
+            if (cand != null && PlatformWebReadUtils.countEffectiveChars(cand.markdown()) >= PlatformWebReadUtils.MIN_USABLE_RESUME_CHARS) {
+                best = cand;
+            }
         }
         return best;
+    }
+
+    private static List<String> collectCapturedAttachments(List<CapturedJson> bodies) {
+        if (bodies == null || bodies.isEmpty()) return List.of();
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        for (CapturedJson b : bodies) {
+            if (b == null || !PlatformWebReadUtils.isResumeApiUrl(b.url(), DOMAIN) || isZhilianResumeNoiseUrl(b.url())) {
+                continue;
+            }
+            ParsedResumeSections part = parseResumeSections(b.body());
+            if (part != null && part.attachments() != null) {
+                out.addAll(part.attachments());
+            }
+        }
+        return new ArrayList<>(out);
     }
 
     private static MergedResume buildMergedResume(String identity, List<ParsedResumeSections> parts) {
@@ -444,12 +472,11 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
             if (data == null || !data.isObject()) return null;
 
             JsonNode business = PlatformWebReadUtils.firstObject(data, "Business", "business");
-            String resumeIdentity = PlatformWebReadUtils.firstNonBlank(
+            String resumeIdentity = firstNonZeroIdentity(
                     PlatformWebReadUtils.firstText(data, "resumeNumber", "resumeId", "resumeNo"),
                     PlatformWebReadUtils.firstText(business, "resumeNumber", "resumeId"),
                     PlatformWebReadUtils.firstText(outerData, "resumeNumber", "resumeId")
             );
-            if ("0".equals(resumeIdentity)) resumeIdentity = null;
 
             // 1. 基础信息（[PIT-13] 智联 /c/i/resume 中 Profile 为长度为 1 的数组，extend.workYearShow 含可读年限）
             JsonNode profile = firstObjectOrFirstArrayElement(data,
@@ -459,21 +486,7 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
             addFact(baseFacts, "学历", firstHumanText(profile, data,
                     "eduHighestLevelTranslation", "eduHighestLevelTranslationCn", "eduDisplay",
                     "educationName", "degreeName", "education", "degree", "highestDegree"));
-            String workYears = PlatformWebReadUtils.firstNonBlank(
-                    PlatformWebReadUtils.firstText(extend, "workYearShow"),
-                    PlatformWebReadUtils.firstText(profile, "workYearsName", "workExperience", "workYears", "workingYears",
-                            "userWorkYears", "yearWorkingTranslation"),
-                    PlatformWebReadUtils.firstText(business, "workyears"),
-                    PlatformWebReadUtils.firstText(data, "workYearsName", "workExperience", "workYears", "workingYears"));
-            if (workYears != null) {
-                String trimmedWy = workYears.trim();
-                if (trimmedWy.matches("\\d{1,2}")) {
-                    int years = Integer.parseInt(trimmedWy);
-                    if (years > 0) addFact(baseFacts, "工作年限", years + "年");
-                } else if (!"0".equals(trimmedWy)) {
-                    addFact(baseFacts, "工作年限", trimmedWy);
-                }
-            }
+            addFact(baseFacts, "工作年限", resolveWorkYears(extend, profile, business, data));
             addFact(baseFacts, "所在城市", firstHumanText(profile, data,
                     "currentCityTranslation", "cityName", "currentCityName", "city", "liveCity"));
             addFact(baseFacts, "求职状态", firstHumanText(profile, data,
@@ -654,15 +667,14 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
         String city = firstHumanText(it, null,
                 "preferredLocationTranslation", "preferredLocationFirstTranslation",
                 "preferredCityDistrictTranslation", "cityName", "workCity", "city");
-        String sal = PlatformWebReadUtils.firstText(it,
+        String sal = firstHumanText(it, null,
                 "preferredSalaryTranslation", "salaryDesc", "salaryName", "salary");
         if (sal == null || sal.isBlank()) {
             Integer lo = PlatformWebReadUtils.parseOptionalPositiveInt(it, "preferredSalaryMin", "minSalary", "salaryMin");
             Integer hi = PlatformWebReadUtils.parseOptionalPositiveInt(it, "preferredSalaryMax", "maxSalary", "salaryMax");
-            if (lo != null && hi != null) {
-                int loK = lo >= 1000 ? Math.round(lo / 1000f) : lo;
-                int hiK = hi >= 1000 ? Math.round(hi / 1000f) : hi;
-                if (loK > 0 && hiK >= loK) sal = loK + "-" + hiK + "K";
+            int[] range = PlatformWebReadUtils.normalizeSalaryRangeToK(lo, hi);
+            if (range != null && range[0] > 0 && range[1] >= range[0]) {
+                sal = range[0] == range[1] ? range[0] + "K" : range[0] + "-" + range[1] + "K";
             }
         }
         String line = PlatformWebReadUtils.buildExpectLabel(pos, city, sal);
@@ -718,12 +730,45 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
         return null;
     }
 
+    private static String firstNonZeroIdentity(String... candidates) {
+        if (candidates == null) return null;
+        for (String c : candidates) {
+            if (c != null && !c.isBlank() && !"0".equals(c.trim())) {
+                return c.trim();
+            }
+        }
+        return null;
+    }
+
+    private static String resolveWorkYears(JsonNode extend, JsonNode profile, JsonNode business, JsonNode data) {
+        String label = PlatformWebReadUtils.firstNonBlank(
+                firstHumanText(extend, null, "workYearShow"),
+                firstHumanText(profile, data, "workYearsName", "yearWorkingTranslation", "workExperience"));
+        if (label != null && !label.matches("-?\\d+")) {
+            return label;
+        }
+        for (String raw : new String[]{
+                PlatformWebReadUtils.firstText(extend, "workYearShow"),
+                PlatformWebReadUtils.firstText(profile, "workYears", "workingYears", "userWorkYears"),
+                PlatformWebReadUtils.firstText(business, "workyears"),
+                PlatformWebReadUtils.firstText(data, "workYears", "workingYears")
+        }) {
+            if (raw == null) continue;
+            String trimmed = raw.trim();
+            if (trimmed.matches("\\d{1,2}")) {
+                int years = Integer.parseInt(trimmed);
+                if (years > 0 && years <= 60) return years + "年";
+            }
+        }
+        return null;
+    }
+
     private static String firstHumanText(JsonNode primary, JsonNode fallback, String... keys) {
         for (JsonNode src : new JsonNode[]{primary, fallback}) {
             if (src == null || !src.isObject()) continue;
             for (String key : keys) {
                 String v = PlatformWebReadUtils.firstText(src, key);
-                if (v != null && !v.isBlank() && !v.matches("\\d+")) {
+                if (v != null && !v.isBlank() && !v.matches("-?\\d+")) {
                     return v.trim();
                 }
             }
@@ -741,25 +786,34 @@ public class ZhilianPlatformResumeProvider implements PlatformResumeProvider {
             String trimmed = node.asText().trim();
             if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
                 try {
-                    return unwrapResumeNode(MAPPER.readTree(trimmed), depth + 1);
+                    JsonNode parsed = MAPPER.readTree(trimmed);
+                    if (!validResumeEnvelope(parsed)) return null;
+                    return unwrapResumeNode(parsed, depth + 1);
                 } catch (Exception ignored) {}
             }
             return null;
         }
-        if (!node.isObject()) return node;
+        if (!node.isObject() || !validResumeEnvelope(node)) return null;
         for (String key : List.of("data", "resumeDetail", "resumeContent", "resume", "detail", "userResume")) {
             JsonNode child = PlatformWebReadUtils.getFieldIgnoreCase(node, key);
             if (child == null || child.isNull()) continue;
             if (child.isTextual()) {
                 JsonNode parsedStr = unwrapResumeNode(child, depth + 1);
                 if (parsedStr != null && parsedStr.isObject() && hasResumeSectionKeys(parsedStr)) return parsedStr;
-            } else if (validResumeEnvelope(child)) {
+            } else if (child.isObject()) {
+                if (!validResumeEnvelope(child)) {
+                    if ("data".equalsIgnoreCase(key)) return null;
+                    continue;
+                }
                 JsonNode unwrapped = unwrapResumeNode(child, depth + 1);
                 if (unwrapped != null && unwrapped.isObject() && hasResumeSectionKeys(unwrapped)) return unwrapped;
             }
         }
         JsonNode dataField = node.get("data");
-        return validResumeEnvelope(dataField) ? dataField : node;
+        if (dataField != null && dataField.isObject()) {
+            return validResumeEnvelope(dataField) ? dataField : null;
+        }
+        return node;
     }
 
     private static boolean hasResumeSectionKeys(JsonNode n) {

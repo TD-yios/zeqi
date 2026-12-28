@@ -77,6 +77,8 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
     }
 
     private PlatformResumeFetchResult fetchLiepinOnlineResumeInTab(Page page) {
+        long startMs = System.currentTimeMillis();
+        boolean detailedDiag = diagnosticsService != null && diagnosticsService.isDetailedEnabled();
         List<CapturedJson> capturedBodies = new CopyOnWriteArrayList<>();
         page.onRequestFinished(req -> {
             try {
@@ -105,10 +107,12 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             } catch (com.microsoft.playwright.PlaywrightException e) {
                 if (isVerify(page)) {
                     if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_LIEPIN, Instant.now());
+                    recordLiepinResumeDiag(detailedDiag, "RISK_PAUSED", startMs, page, capturedBodies, "NONE", 0, attachments.size());
                     return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN,
                             PlatformResumeModels.STATUS_RISK_PAUSED, "读取猎聘在线简历时触发安全验证，已暂停保护账号");
                 }
                 if (isLogin(page)) {
+                    recordLiepinResumeDiag(detailedDiag, "NOT_LOGGED_IN", startMs, page, capturedBodies, "NONE", 0, attachments.size());
                     return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN,
                             PlatformResumeModels.STATUS_NOT_LOGGED_IN, "猎聘登录态已失效，请重新登录");
                 }
@@ -122,10 +126,12 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
 
             if (isVerify(page)) {
                 if (platformRiskCooldown != null) platformRiskCooldown.recordPause(ScoringModels.PLATFORM_LIEPIN, Instant.now());
+                recordLiepinResumeDiag(detailedDiag, "RISK_PAUSED", startMs, page, capturedBodies, "NONE", 0, attachments.size());
                 return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN,
                         PlatformResumeModels.STATUS_RISK_PAUSED, "读取猎聘在线简历时触发安全验证，已暂停保护账号");
             }
             if (isLogin(page)) {
+                recordLiepinResumeDiag(detailedDiag, "NOT_LOGGED_IN", startMs, page, capturedBodies, "NONE", 0, attachments.size());
                 return PlatformResumeFetchResult.ofError(ScoringModels.PLATFORM_LIEPIN,
                         PlatformResumeModels.STATUS_NOT_LOGGED_IN, "猎聘登录态已失效，请重新登录");
             }
@@ -177,6 +183,7 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             log.info("猎聘在线简历正文未确认（落地页={}，捕获接口={}，附件={}）",
                     PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)),
                     PlatformWebReadUtils.summarizeApiPaths(capturedBodies), attachments.size());
+            recordLiepinResumeDiag(detailedDiag, "EMPTY", startMs, page, capturedBodies, "NONE", 0, attachments.size());
             String hint = attachments.isEmpty()
                     ? "未在猎聘读取到完整的在线简历正文，请先完善猎聘在线简历或直接导入本地 PDF / Word 简历"
                     : "猎聘在线简历正文较空（检测到 " + attachments.size() + " 份平台附件），建议直接上传本地 PDF / Word 简历原件";
@@ -190,20 +197,8 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
         String title = parsed != null && parsed.title() != null && !parsed.title().isBlank()
                 ? parsed.title() : "猎聘在线简历";
         log.info("猎聘在线简历只读同步成功：title={}, chars={}, attachments={}", title, markdown.length(), attachments.size());
-        if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
-            Map<String, Object> meta = new LinkedHashMap<>();
-            meta.put("outcome", "SUCCESS");
-            meta.put("source", parsed != null ? "API" : "DOM");
-            meta.put("landingUrl", PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)));
-            meta.put("capturedJsonCount", capturedBodies.size());
-            meta.put("chars", markdown.length());
-            meta.put("attachments", attachments.size());
-            meta.put("apiPaths", PlatformWebReadUtils.summarizeApiPaths(capturedBodies));
-            String schemas = PlatformWebReadUtils.summarizeCapturedJsonSchemasForDiag(capturedBodies, 4, 320);
-            if (!schemas.isEmpty()) meta.put("schemas", schemas);
-            diagnosticsService.record(ScoringModels.PLATFORM_LIEPIN, BrowserDiagnosticsService.CAT_COLLECT_DIAG,
-                    "INFO", "LIEPIN_RESUME_SYNC_RESULT", "猎聘在线简历同步：SUCCESS", meta);
-        }
+        recordLiepinResumeDiag(detailedDiag, "SUCCESS", startMs, page, capturedBodies,
+                parsed != null ? "API" : "DOM", markdown.length(), attachments.size());
         return PlatformResumeFetchResult.success(
                 ScoringModels.PLATFORM_LIEPIN,
                 "已从猎聘同步在线简历",
@@ -211,6 +206,37 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                 markdown,
                 new ArrayList<>(attachments)
         );
+    }
+
+    private void recordLiepinResumeDiag(
+            boolean detailedDiag,
+            String outcome,
+            long startMs,
+            Page page,
+            List<CapturedJson> capturedBodies,
+            String source,
+            int chars,
+            int attachmentCount
+    ) {
+        if (!detailedDiag || diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) {
+            return;
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("outcome", outcome);
+        meta.put("source", source);
+        meta.put("elapsedMs", Math.max(0L, System.currentTimeMillis() - startMs));
+        meta.put("landingUrl", PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)));
+        meta.put("capturedJsonCount", capturedBodies != null ? capturedBodies.size() : 0);
+        meta.put("chars", chars);
+        meta.put("attachments", attachmentCount);
+        if (capturedBodies != null && !capturedBodies.isEmpty()) {
+            meta.put("apiPaths", PlatformWebReadUtils.summarizeApiPaths(capturedBodies));
+            String schemas = PlatformWebReadUtils.summarizeCapturedJsonSchemasForDiag(capturedBodies, 4, 320);
+            if (!schemas.isEmpty()) meta.put("schemas", schemas);
+        }
+        String level = "SUCCESS".equals(outcome) ? "INFO" : "WARN";
+        diagnosticsService.record(ScoringModels.PLATFORM_LIEPIN, BrowserDiagnosticsService.CAT_COLLECT_DIAG,
+                level, "LIEPIN_RESUME_SYNC_RESULT", "猎聘在线简历同步：" + outcome, meta);
     }
 
     // ==================== 纯函数静态解析（支持单测） ====================
@@ -297,15 +323,17 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                     "resBasicInfo", "baseInfo", "basicInfo", "userInfo", "personalInfo", "userBase");
             List<String> baseFacts = new ArrayList<>();
             if (base != null) {
-                String eduBase = PlatformWebReadUtils.firstText(base, "eduLevelName", "degreeName", "education", "degree");
-                if (eduBase != null && !eduBase.matches("\\d+")) {
-                    addFact(baseFacts, "学历", eduBase);
-                }
+                addFact(baseFacts, "学历", firstNonNumericText(base, "eduLevelName", "degreeName", "education", "degree"));
                 String workYears = PlatformWebReadUtils.firstText(base, "workYearsShow", "workYears", "workExperience", "workAge");
-                if (workYears != null && workYears.matches("\\d{1,2}") && Integer.parseInt(workYears) > 0) {
-                    workYears = workYears + "年";
+                if (workYears != null) {
+                    String trimmedWy = workYears.trim();
+                    if (trimmedWy.matches("-?\\d{1,3}")) {
+                        int years = Integer.parseInt(trimmedWy);
+                        if (years > 0 && years <= 60) addFact(baseFacts, "工作年限", years + "年");
+                    } else if (!trimmedWy.isEmpty()) {
+                        addFact(baseFacts, "工作年限", trimmedWy);
+                    }
                 }
-                addFact(baseFacts, "工作年限", workYears);
                 addFact(baseFacts, "所在城市", PlatformWebReadUtils.firstText(base, "dqName", "cityName", "dq", "city"));
                 addFact(baseFacts, "求职状态", PlatformWebReadUtils.firstText(base, "workStatusName", "jobStatusName"));
             }
@@ -340,17 +368,16 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             JsonNode expects = PlatformWebReadUtils.firstArray(data, "jobWants", "expectList", "jobExpectList", "expectJobs", "resExpects");
             if (expects != null) {
                 for (JsonNode it : expects) {
-                    String pos = PlatformWebReadUtils.firstText(it, "jobTitleName", "jobtitleName", "expectJobtitleName",
+                    String pos = firstNonNumericText(it, "jobTitleName", "jobtitleName", "expectJobtitleName",
                             "jobTitle", "expectJobTitle", "positionName", "title");
-                    String city = PlatformWebReadUtils.firstText(it, "dqName", "cityName", "dq");
-                    String sal = PlatformWebReadUtils.firstText(it, "salaryDesc", "expectSalary", "salaryShow", "salary");
+                    String city = firstNonNumericText(it, "dqName", "cityName", "dq");
+                    String sal = firstNonNumericText(it, "salaryDesc", "expectSalary", "salaryShow", "salary");
                     if (sal == null || sal.isBlank()) {
                         Integer lo = PlatformWebReadUtils.parseOptionalPositiveInt(it, "wantSalaryLow", "expectMonthSalaryLower");
                         Integer hi = PlatformWebReadUtils.parseOptionalPositiveInt(it, "wantSalaryHigh", "expectMonthSalaryUpper");
-                        if (lo != null && hi != null) {
-                            int loK = lo >= 1000 ? Math.round(lo / 1000f) : lo;
-                            int hiK = hi >= 1000 ? Math.round(hi / 1000f) : hi;
-                            if (loK > 0 && hiK >= loK) sal = loK + "-" + hiK + "K";
+                        int[] range = PlatformWebReadUtils.normalizeSalaryRangeToK(lo, hi);
+                        if (range != null && range[0] > 0 && range[1] >= range[0]) {
+                            sal = range[0] == range[1] ? range[0] + "K" : range[0] + "-" + range[1] + "K";
                         }
                     }
                     String line = PlatformWebReadUtils.buildExpectLabel(pos, city, sal);
@@ -358,10 +385,11 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                 }
             }
 
-            LinkedHashSet<String> skillSet = new LinkedHashSet<>(PlatformWebReadUtils.extractStringList(
+            LinkedHashSet<String> explicitSkills = new LinkedHashSet<>(PlatformWebReadUtils.extractStringList(
                     PlatformWebReadUtils.firstArray(data, "skillList", "skills", "skillTags", "resSkills"),
                     "skillName", "name", "tagName"
             ));
+            LinkedHashSet<String> skillSet = new LinkedHashSet<>(explicitSkills);
             skillSet.addAll(PlatformWebReadUtils.extractStringList(
                     PlatformWebReadUtils.firstArray(data, "labels"), "label", "name"));
             List<String> skills = new ArrayList<>(skillSet);
@@ -420,8 +448,8 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             if (edus != null) {
                 for (JsonNode e : edus) {
                     String school = PlatformWebReadUtils.firstText(e, "schoolName", "school");
-                    String major = PlatformWebReadUtils.firstText(e, "special", "speciality", "majorName", "major");
-                    String degree = PlatformWebReadUtils.firstText(e, "degreeName", "eduLevelName", "degree", "eduLevel");
+                    String major = firstNonNumericText(e, "special", "speciality", "majorName", "major");
+                    String degree = firstNonNumericText(e, "degreeName", "eduLevelName", "degree", "eduLevel");
                     String period = buildPeriod(
                             PlatformWebReadUtils.firstText(e, "start", "startDate", "beginDate", "startTime"),
                             PlatformWebReadUtils.firstText(e, "end", "endDate", "endTime"));
@@ -440,7 +468,8 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
 
             boolean hasHistory = !workBlocks.isEmpty() || !eduBlocks.isEmpty() || !projectBlocks.isEmpty();
             boolean hasProfile = !baseFacts.isEmpty() && explicitAdvantage != null;
-            boolean hasContent = hasHistory || hasProfile || !expectLines.isEmpty() || !skills.isEmpty();
+            // labels 仅作辅助技能附着，严禁单独满足有效简历门槛（防止福利/标签小接口提前打断 waitUntil）
+            boolean hasContent = hasHistory || hasProfile || !expectLines.isEmpty() || !explicitSkills.isEmpty();
             if (!hasContent) return null;
 
             String md = PlatformWebReadUtils.buildResumeMarkdown(
@@ -478,6 +507,17 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                 "skillList", "skills", "resSkills", "jobWants") != null
                 || PlatformWebReadUtils.firstObject(n, "resBasicInfo", "resSelfIntro") != null
                 || PlatformWebReadUtils.firstText(n, "selfDescr", "selfEvaluation", "advantage", "selfDesc") != null;
+    }
+
+    private static String firstNonNumericText(JsonNode node, String... keys) {
+        if (node == null || !node.isObject() || keys == null) return null;
+        for (String key : keys) {
+            String v = PlatformWebReadUtils.firstText(node, key);
+            if (v != null && !v.isBlank() && !v.matches("\\d+")) {
+                return v.trim();
+            }
+        }
+        return null;
     }
 
     private static void addFact(List<String> out, String label, String val) {

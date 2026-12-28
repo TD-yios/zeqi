@@ -96,6 +96,20 @@ public final class PlatformFeedSnapshots {
         return new ExpectationSnapshot(best.items(), sameKeys && complete);
     }
 
+    /**
+     * 校验已知非分页全量期望接口（如猎聘 get-valid-expect-info / web-resume-detail）的完整性：
+     * 必须全部行解析成功且无重复 ID 折叠、无翻页/截断分页信号（hasMore / total 冲突 / 非首页 URL）。
+     */
+    public static boolean isSingleUnpaginatedExpectationComplete(
+            JsonNode envelope, JsonNode payload, String url, JsonNode targetArray, int uniqueParsedCount) {
+        if (envelope == null || targetArray == null || !targetArray.isArray()) return false;
+        if (uniqueParsedCount != targetArray.size() || notFirstPage(url)) return false;
+        Pagination pagination = paginationOf(envelope, payload, targetArray);
+        if (!pagination.consistent() || !pagination.isSinglePage() || pagination.more()) return false;
+        if (pagination.total() != null && pagination.total() != uniqueParsedCount) return false;
+        return pagination.pageSize() == null || targetArray.size() <= pagination.pageSize();
+    }
+
     public record FavoriteApiPage(List<PlatformFavoriteItem> items, boolean allRowsParsed, Pagination pagination) {
         public Integer total() {
             return pagination.total();

@@ -865,22 +865,30 @@ Assert-NoReparsePoint $StageRoot -Tree
 Remove-Item -LiteralPath $StageRoot -Recurse -Force
 Write-Host "已发布便携包及校验清单：$PackageDir / $ChecksumPath" -ForegroundColor Green
 
-# 打包发布完成后，顺手清理 build/libs/ 下非当前版本的旧 zeqi-*.jar（失败仅告警，绝不中断已完成打包）
+# 打包发布完成后，顺手清理 build/libs/ 下非当前版本的旧主 JAR（失败仅告警，绝不中断已完成打包）
 $BuildLibsDir = Join-Path $RepoRoot 'build\libs'
 if (Test-Path -LiteralPath $BuildLibsDir -PathType Container) {
-    $KeepJarNames = @($BootJar.Name, "zeqi-$AppVersion.jar") | Select-Object -Unique
-    $StaleJars = Get-ChildItem -LiteralPath $BuildLibsDir -Filter 'zeqi-*.jar' -File -ErrorAction SilentlyContinue |
-        Where-Object { $KeepJarNames -notcontains $_.Name }
-    $PrunedCount = 0
-    foreach ($stale in $StaleJars) {
-        try {
-            Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop
-            $PrunedCount++
-        } catch {
-            Write-Warning "跳过清理被占用的旧 JAR：$($stale.Name)（$($_.Exception.Message)）"
+    try {
+        Assert-NoReparsePoint $BuildLibsDir
+        $KeepJarNames = @($BootJar.Name, "zeqi-$AppVersion.jar") | Select-Object -Unique
+        $StaleJars = Get-ChildItem -LiteralPath $BuildLibsDir -Filter 'zeqi-*.jar' -File -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Name -match '^zeqi-\d+\.\d+\.\d+(?:-beta\.\d+)?\.jar$' -and
+                ($KeepJarNames -notcontains $_.Name)
+            }
+        $PrunedCount = 0
+        foreach ($stale in $StaleJars) {
+            try {
+                Remove-Item -LiteralPath $stale.FullName -Force -ErrorAction Stop
+                $PrunedCount++
+            } catch {
+                Write-Warning "跳过清理被占用的旧 JAR：$($stale.Name)（$($_.Exception.Message)）"
+            }
         }
-    }
-    if ($PrunedCount -gt 0) {
-        Write-Host "✓ 已清理 build/libs/ 下 $PrunedCount 个旧版本 JAR（保留 $($BootJar.Name)）" -ForegroundColor DarkGray
+        if ($PrunedCount -gt 0) {
+            Write-Host "✓ 已清理 build/libs/ 下 $PrunedCount 个旧版本 JAR（保留 $($BootJar.Name)）" -ForegroundColor DarkGray
+        }
+    } catch {
+        Write-Warning "跳过清理旧 JAR（$($_.Exception.Message)）"
     }
 }

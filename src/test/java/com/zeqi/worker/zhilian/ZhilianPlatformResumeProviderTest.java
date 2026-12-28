@@ -217,10 +217,12 @@ class ZhilianPlatformResumeProviderTest {
         var provider = new ZhilianPlatformResumeProvider(manager);
         ReflectionTestUtils.setField(provider, "diagnosticsService", diagnostics);
 
-        // 1. BASIC 模式不记录 COLLECT_DIAG
+        // 1. BASIC 模式不记录 COLLECT_DIAG，且 sourceIdentity 必须为哈希指纹、绝不存明文 resumeNumber
         var basicRes = provider.fetchOnlineResume("zhilian");
         assertEquals(PlatformResumeModels.STATUS_SUCCESS, basicRes.status());
-        assertEquals("zhilian:JM-DIAG-1", basicRes.sourceIdentity());
+        assertNotNull(basicRes.sourceIdentity());
+        assertTrue(basicRes.sourceIdentity().matches("^zhilian:[0-9a-f]{64}$"), "应保存 SHA-256 本地指纹而非原始编号");
+        assertFalse(basicRes.sourceIdentity().contains("JM-DIAG-1"), "绝不可明文落库原始 resumeNumber");
         assertTrue(diagnostics.getRecentEvents(10).isEmpty());
 
         // 2. DETAILED 模式记录严格无 PII 摘要
@@ -246,6 +248,93 @@ class ZhilianPlatformResumeProviderTest {
         diagnostics.setMode(DiagnosticMode.OFF);
         provider.fetchOnlineResume("zhilian");
         assertTrue(diagnostics.getRecentEvents(10).isEmpty());
+    }
+
+    @Test
+    void guardsShortCandidateOrderingAnonymousBodyIsolationFailedEnvelopesEmptyAttachmentsAndFreshGrad() {
+        // 1. 短候选（2 节但不足 30 有效字）绝不可淘汰 1 节长有效简历
+        CapturedJson shortTwoSections = new CapturedJson(
+                "https://fe-api.zhaopin.com/c/i/resume/short",
+                """
+                {"code":200,"data":{"resumeNumber":"SHORT-RES",
+                  "Profile":[{"currentCityTranslation":"上海"}],
+                  "ProfessionalSkill":[{"proskillName":"Excel"}]}}
+                """);
+        CapturedJson validOneSection = new CapturedJson(
+                "https://fe-api.zhaopin.com/c/i/resume/main",
+                """
+                {"code":200,"data":{"resumeNumber":"VALID-RES",
+                  "WorkExperience":[{"companyName":"长风科技","jobTitle":"产品经理","startDate":"2021-01","endDate":"至今",
+                    "workDesc":"主导 B 端核心交易中台从 0 到 1 建设，沉淀标准化需求评审与验收流程，支撑日均十万笔订单稳定运行。"}]}}
+                """);
+        var picked = ZhilianPlatformResumeProvider.pickBestResume(List.of(shortTwoSections, validOneSection));
+        assertNotNull(picked, "短候选绝不可淘汰满足 30 字门槛的有效简历");
+        assertTrue(picked.markdown().contains("长风科技"));
+
+        // 2. 多份简历并存时，匿名正文绝不可混拼到另一份简历，仅纯附件（getFileList）共享
+        CapturedJson anonBody = new CapturedJson(
+                "https://fe-api.zhaopin.com/c/i/resume/extra",
+                """
+                {"code":200,"data":{"SelfEvaluate":[{"selfEvaContent":"这是无身份标识的匿名个人优势段落，多简历并存时绝不应被混拼进其他简历。"}]}}
+                """);
+        CapturedJson anonAttach = new CapturedJson(
+                "https://cgate.zhaopin.com/resumeapi/parseMultiple/getFileList",
+                """
+                {"code":200,"data":{"fileList":[{"fileName":"标准附件简历.pdf"}]}}
+                """);
+        var isolated = ZhilianPlatformResumeProvider.pickBestResume(List.of(shortTwoSections, validOneSection, anonBody, anonAttach));
+        assertNotNull(isolated);
+        assertFalse(isolated.markdown().contains("匿名个人优势段落"), "多简历身份并存时不应混拼匿名正文");
+        assertEquals(List.of("标准附件简历.pdf"), isolated.attachments(), "纯附件列表应正常共享合并");
+
+        // 3. 显式失败内层响应（对象内层 code=500 或字符串 JSON code=500）必须严格拒绝
+        assertNull(ZhilianPlatformResumeProvider.parseResumeJsonSnapshot("""
+                {"code":200,"data":{"code":500,"WorkExperience":[{"companyName":"失败壳公司","jobTitle":"不该落库",
+                  "workDesc":"内层 code=500 的失败壳绝不可被回退放行入库，测试长度足够超过三十个有效字符。"}]}}
+                """));
+        assertNull(ZhilianPlatformResumeProvider.parseResumeJsonSnapshot("""
+                {"code":200,"data":"{\\"code\\":500,\\"WorkExperience\\":[{\\"companyName\\":\\"字符串失败壳\\",\\"jobTitle\\":\\"测试\\",\\"workDesc\\":\\"字符串内层失败壳绝不可放行入库，超过三十个有效字符。\\"}]}"}
+                """));
+
+        // 4. 应届生 userWorkYears=0 不得遮蔽 yearWorkingTranslation，且拦截 -1 / 101；起止全 0 不输出孤立（至今）
+        var freshGrad = ZhilianPlatformResumeProvider.parseResumeJsonSnapshot("""
+                {"code":200,"data":{"resumeNumber":"0","Business":{"resumeNumber":"FG-001"},
+                  "Profile":[{"eduHighestLevelTranslation":"本科","userWorkYears":"0","yearWorkingTranslation":"应届生"}],
+                  "WorkExperience":[{"companyName":"实习示例公司","jobTitle":"运营实习生","startDate":"0","endDate":"0",
+                    "workDesc":"协助完成活动策划与数据复盘，累计整理十余份竞品分析与用户调研报告。"}]
+                }}
+                """);
+        assertNotNull(freshGrad);
+        assertTrue(freshGrad.markdown().contains("工作年限：应届生"), "userWorkYears=0 时应保留 yearWorkingTranslation 应届生");
+        assertFalse(freshGrad.markdown().contains("（至今）"), "起止同为 0 不应输出孤立（至今）");
+        assertEquals("", com.zeqi.worker.utils.PlatformWebReadUtils.formatResumePeriod("1970-01-01 00:00:00", "999999"));
+
+        // 5. 纯附件且在线简历正文为空时，STATUS_EMPTY 仍应保留 getFileList 附件提示
+        PlaywrightManager manager = mock(PlaywrightManager.class);
+        Page page = mock(Page.class);
+        AtomicReference<Consumer<Request>> listener = new AtomicReference<>();
+        when(manager.isLoggedIn("zhilian")).thenReturn(true);
+        when(page.url()).thenReturn("https://i.zhaopin.com/resume");
+        when(page.locator(anyString())).thenReturn(mock(Locator.class));
+        doAnswer(inv -> { listener.set(inv.getArgument(0)); return null; }).when(page).onRequestFinished(any());
+        doThrow(new RuntimeException("fast-exit")).when(page).waitForTimeout(anyDouble());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            if (listener.get() != null) {
+                listener.get().accept(mockFinishedRequest(
+                        "https://cgate.zhaopin.com/resumeapi/parseMultiple/getFileList",
+                        """
+                        {"code":200,"data":{"fileList":[{"fileName":"仅附件简历.pdf"}]}}
+                        """));
+            }
+            return null;
+        });
+        when(manager.<PlatformResumeModels.PlatformResumeFetchResult>callWithReadOnlyTab(eq("zhilian"), any()))
+                .thenAnswer(inv -> inv.<Function<Page, PlatformResumeModels.PlatformResumeFetchResult>>getArgument(1).apply(page));
+
+        var emptyWithAttach = new ZhilianPlatformResumeProvider(manager).fetchOnlineResume("zhilian");
+        assertEquals(PlatformResumeModels.STATUS_EMPTY, emptyWithAttach.status());
+        assertEquals(List.of("仅附件简历.pdf"), emptyWithAttach.detectedAttachments());
+        assertTrue(emptyWithAttach.message().contains("1 份平台附件"));
     }
 
     private static Request mockFinishedRequest(String url, String body) {

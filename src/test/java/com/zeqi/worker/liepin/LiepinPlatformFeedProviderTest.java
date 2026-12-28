@@ -502,6 +502,122 @@ class LiepinPlatformFeedProviderTest {
         assertEquals(List.of("运营总监简历.pdf"), parsedResume.attachments());
     }
 
+    @Test
+    void guardsAuthoritativePaginationFailedBatchNumericCodesInternSalaryLabelsThresholdAndResumeFailureDiag() throws Exception {
+        // 1. 显式分页截断信号（hasMore=true / total=2）或重 ID 折叠时，非分页权威判定必须返回 false
+        var truncatedEmpty = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api/com.liepin.csearch.pc.get-valid-expect-info",
+                """
+                {"flag":1,"data":{"validExpects":[],"total":2,"hasMore":true}}
+                """));
+        assertNotNull(truncatedEmpty);
+        assertFalse(truncatedEmpty.authoritativeComplete(), "带 total/hasMore 截断信号绝不可认定为权威完整空列表");
+
+        var dupIds = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api/com.liepin.csearch.pc.get-valid-expect-info",
+                """
+                {"flag":1,"data":{"validExpects":[
+                  {"expectId":"88001","expectJobtitleName":"产品经理","expectDqName":"上海"},
+                  {"expectId":"88001","expectJobtitleName":"增长产品","expectDqName":"上海"}
+                ]}}
+                """));
+        assertNotNull(dupIds);
+        assertFalse(dupIds.authoritativeComplete(), "存在重复 expectId 折叠时不可标为权威完整");
+
+        // 2. web-resume-detail 缺 jobWants 时，绝不可回退把顶层 title 当期望
+        var resumeNoWants = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api/com.liepin.cresume.web-resume-detail",
+                """
+                {"flag":1,"data":{"resId":"res-002","title":"我的在线简历","dqName":"北京"}}
+                """));
+        assertNull(resumeNoWants, "web-resume-detail 缺失 jobWants 时不可拿顶层 title 伪造期望");
+
+        // 3. api-batch/parallel 显式 flag=0 失败子项（即使内层含 code=0）与通用推荐岗（无 expect* 特征）均必须拦截
+        var failedBatchChild = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api-batch/parallel",
+                """
+                {"flag":1,"data":[
+                  {"flag":0,"data":{"code":0,"expectList":[{"expectId":"bad-1","jobTitle":"失败子项不该入库","dqName":"上海"}]}}
+                ]}
+                """));
+        assertNull(failedBatchChild, "外层 flag=0 显式失败子项绝不可解包内层 data");
+
+        var recJobsBatch = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api-batch/parallel",
+                """
+                {"flag":1,"data":[
+                  {"flag":1,"data":[{"jobId":"556677","jobTitle":"推荐岗位不应误判期望","dqName":"杭州"}]}
+                ]}
+                """));
+        assertNull(recJobsBatch, "仅含 jobTitle + dqName 无 expect* 强特征的推荐岗列表不可误判为求职期望");
+
+        // 4. 7 位数字 expectJobtitle 缺名称时不泄漏编码；实习跨千元月薪 800-2000 统一转 1-2K 不倒挂
+        var numericOnlyCode = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api/com.liepin.csearch.pc.get-valid-expect-info",
+                """
+                {"flag":1,"data":{"validExpects":[{"expectId":"c1","expectJobtitle":"2100123","expectDqName":"南宁"}]}}
+                """));
+        assertNotNull(numericOnlyCode);
+        assertTrue(numericOnlyCode.items().isEmpty(), "纯数字职位编码不得泄漏为期望职位名");
+        assertFalse(numericOnlyCode.authoritativeComplete());
+
+        var internSalary = LiepinPlatformFeedProvider.parseExpectationResponse(new CapturedJson(
+                "https://api-c.liepin.com/api/com.liepin.cresume.web-resume-detail",
+                """
+                {"flag":1,"data":{"jobWants":[
+                  {"id":"int-1","jobTitleName":"市场实习生","dqName":"上海","wantSalaryLow":800,"wantSalaryHigh":2000}
+                ]}}
+                """));
+        assertNotNull(internSalary);
+        assertEquals(1, internSalary.items().size());
+        assertEquals("1-2K", internSalary.items().getFirst().salaryDesc());
+        assertEquals(1, internSalary.items().getFirst().salaryMinK());
+        assertEquals(2, internSalary.items().getFirst().salaryMaxK());
+
+        // 5. 猎聘在线简历：纯 labels（即便超 30 字）不可单独过有效门槛；应届生 workAge=0 与数字学历码 040 不得泄漏
+        assertNull(LiepinPlatformResumeProvider.parseResumeJsonSnapshot("""
+                {"flag":1,"data":{"labels":[
+                  {"label":"五险一金带薪年假年底双薪补充医疗保险"},
+                  {"label":"弹性工作扁平管理定期体检免费下午茶餐补"}
+                ]}}
+                """), "纯 labels 不可单独满足简历有效门槛");
+
+        var freshGradResume = LiepinPlatformResumeProvider.parseResumeJsonSnapshot("""
+                {"flag":1,"data":{
+                  "baseInfo":{"workAge":0,"cityName":"杭州"},
+                  "selfDescr":"2026 届应届毕业生，主修数据科学与大数据技术，有两段数据分析实习经历。",
+                  "eduExperiences":[{"school":"浙江示例大学","special":"数据科学","degree":"040","start":"202209","end":"202606"}]
+                }}
+                """);
+        assertNotNull(freshGradResume);
+        assertFalse(freshGradResume.markdown().contains("工作年限：0"), "应届生 workAge=0 不应输出工作年限：0");
+        assertFalse(freshGradResume.markdown().contains("040"), "教育经历数字学历码 040 不得泄漏");
+        assertTrue(freshGradResume.markdown().contains("浙江示例大学 · 数据科学（2022.09 - 2026.06）"));
+
+        // 6. 猎聘在线简历失败分支（EMPTY / NOT_LOGGED_IN）在 DETAILED 模式下同样记录 LIEPIN_RESUME_SYNC_RESULT
+        PlaywrightManager manager = mock(PlaywrightManager.class);
+        Page page = mock(Page.class);
+        when(manager.isLoggedIn("liepin")).thenReturn(true);
+        when(page.url()).thenReturn("https://passport.liepin.com/login?token=secretLp99");
+        when(page.locator(anyString())).thenReturn(mock(com.microsoft.playwright.Locator.class));
+        doThrow(new RuntimeException("fast-exit")).when(page).waitForTimeout(anyDouble());
+        when(manager.<com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult>callWithReadOnlyTab(eq("liepin"), any()))
+                .thenAnswer(inv -> inv.<Function<Page, com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult>>getArgument(1).apply(page));
+
+        var diagnostics = new BrowserDiagnosticsService();
+        diagnostics.setMode(DiagnosticMode.DETAILED);
+        var resumeProvider = new LiepinPlatformResumeProvider(manager);
+        ReflectionTestUtils.setField(resumeProvider, "diagnosticsService", diagnostics);
+
+        var res = resumeProvider.fetchOnlineResume("liepin");
+        assertEquals(com.zeqi.application.scoring.dto.PlatformResumeModels.STATUS_NOT_LOGGED_IN, res.status());
+        var events = diagnostics.getRecentEvents(10);
+        assertEquals(1, events.size());
+        assertEquals("LIEPIN_RESUME_SYNC_RESULT", events.getFirst().code());
+        assertEquals("NOT_LOGGED_IN", events.getFirst().meta().get("outcome"));
+        assertFalse(events.getFirst().toString().contains("secretLp99"));
+    }
+
     private static Request mockFinishedRequest(String url, String body) {
         Request req = mock(Request.class);
         Response resp = mock(Response.class);

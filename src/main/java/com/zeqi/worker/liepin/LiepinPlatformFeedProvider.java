@@ -485,10 +485,14 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
 
     /**
      * [PIT-13] 猎聘现网 get-valid-expect-info（validExpects）与 web-resume-detail（jobWants）
-     * 均为非分页全量接口（无 total/hasMore 字段），全部行合法解析或显式空数组时即可认定为权威完整清单（2026-12-28 真机实证）。
+     * 均为非分页全量接口（无 total/hasMore 字段），在不存在多数组冲突、分页截断或重 ID 折叠时方可认定为权威完整清单（2026-12-28 真机实证）。
      */
-    private static boolean isAuthoritativeNonPaginatedExpectationResponse(String url, JsonNode data, List<JsonNode> arrays) {
-        if (url == null || data == null || !data.isObject() || arrays == null || arrays.isEmpty()) return false;
+    private static boolean isAuthoritativeNonPaginatedExpectationResponse(
+            JsonNode root, JsonNode data, String url, List<JsonNode> arrays, ExpectationSnapshot snapshot) {
+        if (root == null || url == null || data == null || !data.isObject()
+                || arrays == null || arrays.size() != 1 || snapshot == null) {
+            return false;
+        }
         String lowerPath = PlatformWebReadUtils.platformPath(url, DOMAIN);
         JsonNode targetArray = null;
         if (lowerPath.contains("get-valid-expect-info")) {
@@ -496,12 +500,9 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         } else if (lowerPath.contains("web-resume-detail")) {
             targetArray = PlatformWebReadUtils.getFieldIgnoreCase(data, "jobWants");
         }
-        if (targetArray == null || !targetArray.isArray()) return false;
-        int parsedCount = 0;
-        for (JsonNode row : targetArray) {
-            if (parseSingleExpectNode(row) != null) parsedCount++;
-        }
-        return parsedCount == targetArray.size();
+        if (targetArray == null || !targetArray.isArray() || arrays.getFirst() != targetArray) return false;
+        return PlatformFeedSnapshots.isSingleUnpaginatedExpectationComplete(
+                root, data, url, targetArray, snapshot.items().size());
     }
 
     private static ExpectationSnapshot parseExpectationSnapshot(String json, String url, boolean dedicatedEndpoint) {
@@ -525,14 +526,15 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         ExpectationSnapshot snapshot = PlatformFeedSnapshots.parseExpectationLists(root, data, url, arrays,
                 dedicatedEndpoint, LiepinPlatformFeedProvider::parseSingleExpectNode);
         if (snapshot != null && !snapshot.authoritativeComplete()
-                && isAuthoritativeNonPaginatedExpectationResponse(url, data, arrays)) {
+                && isAuthoritativeNonPaginatedExpectationResponse(root, data, url, arrays, snapshot)) {
             snapshot = new ExpectationSnapshot(snapshot.items(), true);
         }
         if (snapshot != null && (!snapshot.isEmpty() || snapshot.authoritativeComplete())) return snapshot;
 
+        String lowerPath = PlatformWebReadUtils.platformPath(url, DOMAIN);
         List<DetectedExpectation> singles = new ArrayList<>();
         collectSingleExpects(data, singles, 0);
-        if (singles.isEmpty() && dedicatedEndpoint && data.isObject()) {
+        if (singles.isEmpty() && dedicatedEndpoint && data.isObject() && !lowerPath.contains("web-resume-detail")) {
             DetectedExpectation direct = parseSingleExpectNode(data);
             if (direct != null) singles.add(direct);
         }
@@ -547,7 +549,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             List<ExpectationSnapshot> batchSnapshots = new ArrayList<>();
             if (data.isArray()) {
                 for (JsonNode child : data) {
-                    if (child == null || !child.isObject()) continue;
+                    if (child == null || !child.isObject() || hasExplicitLiepinFailureStatus(child)) continue;
                     String childApi = PlatformWebReadUtils.firstText(child, "api", "uri", "path", "url", "method", "name");
                     boolean subDedicated = childApi != null && isLiepinExpectationApiPath(childApi.toLowerCase(Locale.ROOT));
                     JsonNode target = child;
@@ -568,7 +570,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             } else if (data.isObject()) {
                 for (var entry : data.properties()) {
                     JsonNode child = entry.getValue();
-                    if (child == null || !child.isObject()) continue;
+                    if (child == null || !child.isObject() || hasExplicitLiepinFailureStatus(child)) continue;
                     boolean subDedicated = entry.getKey() != null
                             && isLiepinExpectationApiPath(entry.getKey().toLowerCase(Locale.ROOT));
                     JsonNode target = child;
@@ -597,23 +599,24 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         return snapshot;
     }
 
+    private static boolean hasExplicitLiepinFailureStatus(JsonNode node) {
+        if (node == null || !node.isObject()) return false;
+        boolean hasStatusField = node.has("flag") || node.has("code") || node.has("success");
+        return hasStatusField && !validLiepinResponse(node);
+    }
+
     private static boolean looksLikeDirectExpectationArrayEnvelope(JsonNode envelope) {
         JsonNode inner = unwrapData(envelope);
         if (inner == null || !inner.isArray() || inner.isEmpty()) return false;
         for (JsonNode item : inner) {
             if (item == null || !item.isObject()) continue;
             if (PlatformWebReadUtils.firstText(item,
-                    "expectId", "expectJobTitle", "expectPosition", "expectJobName", "expectJob",
-                    "expectSalary", "expectDqName", "expectCityName", "expectCity", "jobTitle") != null
+                    "expectId", "expectJobTitle", "expectJobtitleName", "expectPosition", "expectJobName", "expectJob",
+                    "expectSalary", "expectMonthSalaryLower", "wantSalaryLow",
+                    "expectDqName", "expectCityName", "expectCity") != null
                     || PlatformWebReadUtils.firstArray(item,
                     "expectJobTitles", "expectJobTitleNames", "expectDqNames", "expectDqCodes", "expectDqList") != null) {
-                // 仅有通用 title（如通知横幅）不够，必须具备职位/城市/期望特征之一
-                boolean hasStrongMarker = PlatformWebReadUtils.firstText(item,
-                        "expectId", "expectJobTitle", "expectPosition", "expectJobName", "expectJob",
-                        "expectSalary", "expectDqName", "expectCityName", "expectCity", "dqName", "dqCode", "cityName") != null
-                        || PlatformWebReadUtils.firstArray(item,
-                        "expectJobTitles", "expectJobTitleNames", "expectDqNames", "expectDqCodes", "expectDqList", "dqNames") != null;
-                if (hasStrongMarker) return true;
+                return true;
             }
         }
         return false;
@@ -656,7 +659,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
     private static DetectedExpectation parseSingleExpectNode(JsonNode node) {
         if (node == null || !node.isObject()) return null;
         // [PIT-13] get-valid-expect-info 中 expectJobtitle 为 7 位编码、名称在 expectJobtitleName；web-resume-detail 为 jobTitleName（2026-12-28 真机实证）
-        String positionName = PlatformWebReadUtils.firstText(node,
+        String positionName = firstNonNumericText(node,
                 "expectJobtitleName", "jobTitleName", "jobtitleName",
                 "jobTitle", "expectJobTitle", "positionName", "expectPosition",
                 "expectJobName", "expectTitle", "expectJob", "title");
@@ -665,7 +668,12 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     "jobTitles", "expectJobTitles", "jobTitleList", "expectJobTitleList",
                     "expectJobTitleNames", "jobTitleNames", "expectPositions");
             List<String> names = PlatformWebReadUtils.extractStringList(titles, "name", "title", "label");
-            if (!names.isEmpty()) positionName = names.getFirst();
+            for (String n : names) {
+                if (n != null && !n.matches("\\d+")) {
+                    positionName = n;
+                    break;
+                }
+            }
         }
         if (positionName == null || positionName.isBlank()) return null;
 
@@ -673,14 +681,15 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
         ExpectationCity city = parseExpectationCity(node);
         String salaryDesc = PlatformWebReadUtils.firstText(node,
                 "salaryDesc", "expectSalary", "expectSalaryShow", "salaryShow", "salaryText", "salary");
-        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node,
+        Integer rawMin = PlatformWebReadUtils.parseOptionalPositiveInt(node,
                 "expectMonthSalaryLower", "wantSalaryLow",
                 "expectSalaryLower", "expectSalaryLow", "expectSalaryMin", "minSalary", "lowSalary", "salaryLower");
-        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node,
+        Integer rawMax = PlatformWebReadUtils.parseOptionalPositiveInt(node,
                 "expectMonthSalaryUpper", "wantSalaryHigh",
                 "expectSalaryUpper", "expectSalaryHigh", "expectSalaryMax", "maxSalary", "highSalary", "salaryUpper");
-        if (minK != null && minK >= 1000) minK = Math.round(minK / 1000f);
-        if (maxK != null && maxK >= 1000) maxK = Math.round(maxK / 1000f);
+        int[] normalizedRange = PlatformWebReadUtils.normalizeSalaryRangeToK(rawMin, rawMax);
+        Integer minK = normalizedRange != null && normalizedRange[0] > 0 ? normalizedRange[0] : null;
+        Integer maxK = normalizedRange != null && normalizedRange[1] > 0 ? normalizedRange[1] : null;
         if ((minK == null || maxK == null) && salaryDesc != null) {
             int[] range = PlatformWebReadUtils.parseSalaryKRange(salaryDesc);
             if (range != null) {
@@ -689,7 +698,7 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
             }
         }
         if ((salaryDesc == null || salaryDesc.isBlank()) && minK != null && maxK != null) {
-            salaryDesc = minK + "-" + maxK + "K";
+            salaryDesc = minK.equals(maxK) ? minK + "K" : minK + "-" + maxK + "K";
         }
         if (expectId == null || expectId.isBlank()) {
             String cityKey = city.name() != null ? city.name() : Objects.requireNonNullElse(city.code(), "all");
@@ -714,6 +723,17 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                 minK,
                 maxK
         );
+    }
+
+    private static String firstNonNumericText(JsonNode node, String... keys) {
+        if (node == null || !node.isObject() || keys == null) return null;
+        for (String key : keys) {
+            String v = PlatformWebReadUtils.firstText(node, key);
+            if (v != null && !v.isBlank() && !v.matches("\\d+")) {
+                return v.trim();
+            }
+        }
+        return null;
     }
 
     private record ExpectationCity(String name, String code) {
@@ -897,7 +917,8 @@ public class LiepinPlatformFeedProvider implements PlatformExpectationProvider, 
                     () => {
                       const out = [];
                       const seen = new Set();
-                      const sel = '[class*="jobWant"], [class*="expect"] [class*="item"], [class*="intention"] [class*="item"], '
+                      const sel = '[class*="jobWantHeaderContent"], [class*="jobWantItem"], [class*="jobWantCard"], '
+                        + '[class*="expect"] [class*="item"], [class*="intention"] [class*="item"], '
                         + '[class*="expect"] [class*="card"], [class*="intention"] [class*="card"], '
                         + '[class*="expect-row"], [class*="intention-row"], [data-selector*="expect"]';
                       const nodes = document.querySelectorAll(sel);

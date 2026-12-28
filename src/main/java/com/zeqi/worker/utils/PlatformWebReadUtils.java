@@ -7,6 +7,8 @@ import com.microsoft.playwright.Response;
 import com.zeqi.application.scoring.dto.ScoringModels;
 
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -80,8 +82,37 @@ public final class PlatformWebReadUtils {
         String e = formatResumeDateToken(end, true);
         if (s.isEmpty() && e.isEmpty()) return "";
         if (e.isEmpty()) return s + " - 至今";
-        if (s.isEmpty()) return e;
+        if (s.isEmpty()) return "至今".equals(e) ? "" : e;
         return s + " - " + e;
+    }
+
+    /**
+     * 将平台月薪数值对统一折算为 K（千元）区间（[minK, maxK]，缺失端为 -1）；
+     * 任一端超过月薪 K 合理上限（>300 / >500）时视两端同为「元」单位，避免实习生 800-2000 元出现 "800-2K" 混单位倒挂。
+     */
+    public static int[] normalizeSalaryRangeToK(Integer rawLo, Integer rawHi) {
+        if (rawLo == null && rawHi == null) return null;
+        boolean inYuan = (rawLo != null && rawLo > 300) || (rawHi != null && rawHi > 500);
+        Integer loK = rawLo == null ? null : (inYuan ? Math.max(1, Math.round(rawLo / 1000f)) : rawLo);
+        Integer hiK = rawHi == null ? null : (inYuan ? Math.max(1, Math.round(rawHi / 1000f)) : rawHi);
+        if (loK != null && hiK != null && hiK < loK) return null;
+        return new int[]{loK != null ? loK : -1, hiK != null ? hiK : -1};
+    }
+
+    public static String sha256Hex(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(raw.trim().getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder(digest.length * 2);
+            for (byte b : digest) {
+                sb.append(Character.forDigit((b >>> 4) & 0xF, 16));
+                sb.append(Character.forDigit(b & 0xF, 16));
+            }
+            return sb.toString();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     public static String formatResumeDateToken(String raw, boolean isEndDate) {
