@@ -66,6 +66,8 @@ public final class PlatformWebReadUtils {
     private static final ZoneId SHANGHAI_ZONE = ZoneId.of("Asia/Shanghai");
     private static final DateTimeFormatter YEAR_MONTH_FMT = DateTimeFormatter.ofPattern("yyyy.MM");
     private static final ObjectMapper LOG_MAPPER = new ObjectMapper();
+    private static final Pattern SAFE_SCHEMA_KEY = Pattern.compile("^[A-Za-z_][A-Za-z0-9_.-]{0,63}$");
+    private static final Pattern LONG_DIGIT_RUN = Pattern.compile("\\d{7,}");
 
     private PlatformWebReadUtils() {}
 
@@ -86,7 +88,9 @@ public final class PlatformWebReadUtils {
         if (raw == null) return "";
         String t = raw.trim();
         if (t.isEmpty() || "null".equalsIgnoreCase(t)) return "";
-        if ("0".equals(t) || "-1".equals(t)) return isEndDate ? "至今" : "";
+        if ("0".equals(t) || "-1".equals(t) || "999999".equals(t) || "999912".equals(t)) {
+            return isEndDate ? "至今" : "";
+        }
         if (t.matches("\\d{12,13}")) {
             try {
                 long ms = Long.parseLong(t);
@@ -104,6 +108,15 @@ public final class PlatformWebReadUtils {
                 }
                 return isEndDate ? "至今" : "";
             } catch (Exception ignored) {}
+        }
+        // [PIT-13] 猎聘 web-resume-detail 起止时间为 6 位 YYYYMM（如 202203）（2026-12-28 真机实证）
+        if (t.matches("(?:19|20)\\d{2}(?:0[1-9]|1[0-2])")) {
+            return t.substring(0, 4) + "." + t.substring(4, 6);
+        }
+        // 兼容智联 *DateFormat（如 2015-09-01 00:00:00）
+        if (t.matches("(?:19|20)\\d{2}-(?:0[1-9]|1[0-2])-\\d{2}(?:[ T].*)?")) {
+            if (t.startsWith("1970-01-01")) return isEndDate ? "至今" : "";
+            return t.substring(0, 4) + "." + t.substring(5, 7);
         }
         return t;
     }
@@ -136,6 +149,138 @@ public final class PlatformWebReadUtils {
         } catch (Exception e) {
             return "{invalid}";
         }
+    }
+
+    /**
+     * 仅供 DETAILED 诊断模式调用：按去 query 的接口路径输出严格无 PII 的 JSON 结构摘要（仅含安全字段键名，绝不输出任何值）。
+     * 优先保留包含期望/意向/简历/批量关键字的接口，并兼容 api-batch/parallel 数组/映射子响应键名摘要。
+     */
+    public static String summarizeCapturedJsonSchemasForDiag(List<CapturedJson> captures, int maxItems, int maxChars) {
+        if (captures == null || captures.isEmpty() || maxItems <= 0 || maxChars <= 0) return "";
+        List<CapturedJson> sorted = new ArrayList<>(captures);
+        sorted.sort(Comparator.comparingInt(PlatformWebReadUtils::schemaDiagPriority));
+        LinkedHashSet<String> seen = new LinkedHashSet<>();
+        StringBuilder sb = new StringBuilder();
+        int count = 0;
+        for (CapturedJson c : sorted) {
+            if (c == null || c.body() == null || c.body().isBlank()) continue;
+            String path = stripQueryForLog(c.url());
+            if (path.isBlank()) path = "<unknown>";
+            String entry = path + "=" + summarizeJsonKeysDeepForDiag(c.body());
+            if (!seen.add(entry)) continue;
+            int needed = (sb.length() > 0 ? 3 : 0) + entry.length();
+            if (sb.length() + needed > maxChars) {
+                if (sb.isEmpty()) {
+                    sb.append(entry, 0, Math.min(entry.length(), maxChars));
+                }
+                break;
+            }
+            if (sb.length() > 0) sb.append(" | ");
+            sb.append(entry);
+            if (++count >= maxItems) break;
+        }
+        return sb.toString();
+    }
+
+    private static int schemaDiagPriority(CapturedJson c) {
+        if (c == null || c.url() == null) return 2;
+        String lower = stripQueryForLog(c.url()).toLowerCase(Locale.ROOT);
+        if (lower.contains("expect") || lower.contains("intention") || lower.contains("resume")
+                || lower.contains("parallel") || lower.contains("batch") || lower.contains("recommend")) {
+            return 0;
+        }
+        return 1;
+    }
+
+    private static String summarizeJsonKeysDeepForDiag(String json) {
+        if (json == null || json.isBlank()) return "{}";
+        try {
+            JsonNode root = LOG_MAPPER.readTree(json);
+            if (root == null) return "{}";
+            if (root.isArray()) {
+                return summarizeArraySchemaForDiag(root);
+            }
+            if (!root.isObject()) return "{}";
+            List<String> parts = new ArrayList<>();
+            Iterator<String> it = root.fieldNames();
+            while (it.hasNext() && parts.size() < 8) {
+                String rawKey = it.next();
+                String k = safeSchemaKey(rawKey);
+                JsonNode v = root.get(rawKey);
+                if (v != null && v.isObject()) {
+                    List<String> sub = collectSafeObjectKeys(v, 8);
+                    parts.add(k + "{" + String.join(",", sub) + "}");
+                } else if (v != null && v.isArray()) {
+                    parts.add(k + summarizeArraySchemaForDiag(v));
+                } else {
+                    parts.add(k);
+                }
+            }
+            return "{" + String.join(",", parts) + "}";
+        } catch (Exception e) {
+            return "{invalid}";
+        }
+    }
+
+    private static String summarizeArraySchemaForDiag(JsonNode arr) {
+        int size = arr.size();
+        if (size == 0) return "[0]";
+        LinkedHashSet<String> elemKeys = new LinkedHashSet<>();
+        int limit = Math.min(size, 6);
+        for (int i = 0; i < limit && elemKeys.size() < 8; i++) {
+            JsonNode el = arr.get(i);
+            if (el == null || !el.isObject()) continue;
+            JsonNode innerData = el.get("data");
+            if (innerData != null && innerData.isObject()) {
+                for (String k : collectSafeObjectKeys(innerData, 6)) {
+                    elemKeys.add("data." + k);
+                    if (elemKeys.size() >= 8) break;
+                }
+            } else if (innerData != null && innerData.isArray()) {
+                elemKeys.add("data[" + innerData.size() + "]");
+            } else {
+                for (String k : collectSafeObjectKeys(el, 6)) {
+                    elemKeys.add(k);
+                    if (elemKeys.size() >= 8) break;
+                }
+            }
+        }
+        return elemKeys.isEmpty() ? "[" + size + "]" : "[" + size + ":" + String.join(",", elemKeys) + "]";
+    }
+
+    private static List<String> collectSafeObjectKeys(JsonNode obj, int maxKeys) {
+        List<String> out = new ArrayList<>();
+        Iterator<String> it = obj.fieldNames();
+        while (it.hasNext() && out.size() < maxKeys) {
+            String rawKey = it.next();
+            String safe = safeSchemaKey(rawKey);
+            JsonNode child = obj.get(rawKey);
+            if (child != null && child.isArray()) {
+                out.add(safe + "[" + child.size() + "]");
+            } else if (child != null && child.isObject() && child.has("data")) {
+                JsonNode nested = child.get("data");
+                if (nested != null && nested.isArray()) {
+                    out.add(safe + ".data[" + nested.size() + "]");
+                } else if (nested != null && nested.isObject()) {
+                    List<String> nk = new ArrayList<>();
+                    Iterator<String> nit = nested.fieldNames();
+                    while (nit.hasNext() && nk.size() < 4) nk.add(safeSchemaKey(nit.next()));
+                    out.add(safe + ".data{" + String.join(",", nk) + "}");
+                } else {
+                    out.add(safe);
+                }
+            } else {
+                out.add(safe);
+            }
+        }
+        return out;
+    }
+
+    private static String safeSchemaKey(String rawKey) {
+        if (rawKey == null || !SAFE_SCHEMA_KEY.matcher(rawKey).matches() || LONG_DIGIT_RUN.matcher(rawKey).find()) {
+            return "<key>";
+        }
+        return rawKey;
     }
 
     public static String toManagerPlatformKey(String rawPlatform) {
@@ -246,8 +391,17 @@ public final class PlatformWebReadUtils {
      * 在当前已登录页面导航链接中只读发现目标功能页 URL（例如「我的简历」「收藏职位」），严格限定同平台域名后缀。
      */
     public static String discoverNavUrl(Page page, List<String> keywords, List<String> allowedHostSuffixes) {
+        List<String> urls = discoverNavUrls(page, keywords, allowedHostSuffixes);
+        return urls.isEmpty() ? null : urls.getFirst();
+    }
+
+    /**
+     * 在当前已登录页面导航链接中只读发现所有匹配目标功能页的去重候选 URL（按关键词优先级排序），
+     * 避免首个匹配恰好是已尝试过的入口地址时漏掉其余可用入口。
+     */
+    public static List<String> discoverNavUrls(Page page, List<String> keywords, List<String> allowedHostSuffixes) {
         if (page == null || keywords == null || keywords.isEmpty() || allowedHostSuffixes == null || allowedHostSuffixes.isEmpty()) {
-            return null;
+            return List.of();
         }
         try {
             Object raw = page.evaluate("""
@@ -262,29 +416,41 @@ public final class PlatformWebReadUtils {
                         const text = (a.innerText || a.textContent || a.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
                         if (!href || !href.startsWith('http') || href.split('#')[0] === cur) continue;
                         const lowerHref = href.toLowerCase();
-                        for (const kw of kws) {
+                        for (let i = 0; i < kws.length; i++) {
+                          const kw = kws[i];
                           if (!kw) continue;
                           if (text.includes(kw) || lowerHref.includes(kw.toLowerCase())) {
-                            out.push({ href, text });
+                            out.push({ href, text, priority: i });
                             break;
                           }
                         }
-                        if (out.length >= 20) break;
+                        if (out.length >= 30) break;
                       }
                       return out;
                     }
                     """, keywords);
-            if (!(raw instanceof List<?> list)) return null;
+            if (!(raw instanceof List<?> list)) return List.of();
+            record Candidate(String href, int priority, int order) {}
+            List<Candidate> matched = new ArrayList<>();
+            int order = 0;
             for (Object item : list) {
                 if (!(item instanceof Map<?, ?> m)) continue;
                 Object hrefObj = m.get("href");
                 if (!(hrefObj instanceof String href) || href.isBlank()) continue;
-                if (isAllowedHost(href, allowedHostSuffixes)) {
-                    return href.trim();
-                }
+                String trimmed = href.trim();
+                if (!isAllowedHost(trimmed, allowedHostSuffixes)) continue;
+                int prio = m.get("priority") instanceof Number n ? n.intValue() : Integer.MAX_VALUE;
+                matched.add(new Candidate(trimmed, prio, order++));
             }
+            matched.sort(Comparator.comparingInt(Candidate::priority).thenComparingInt(Candidate::order));
+            LinkedHashSet<String> dedup = new LinkedHashSet<>();
+            for (Candidate c : matched) {
+                dedup.add(c.href());
+                if (dedup.size() >= 8) break;
+            }
+            return List.copyOf(dedup);
         } catch (Exception ignored) {}
-        return null;
+        return List.of();
     }
 
     public static boolean isAllowedHost(String rawUrl, List<String> allowedHostSuffixes) {

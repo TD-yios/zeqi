@@ -170,11 +170,16 @@ public class Job51PlatformFeedProvider implements PlatformExpectationProvider, P
             }
             if (home) logMyJobExpectationDiagnostics(page, capturedPayloads);
             if (JOB51_MODERN_RESUME_URL.equals(url)) {
-                String detail = PlatformWebReadUtils.discoverNavUrl(page,
-                        List.of("在线简历", "standard", "resume/edit", "resume/detail"), List.of(DOMAIN));
-                if (detail != null && !detail.equalsIgnoreCase(url) && !detail.equalsIgnoreCase(JOB51_RESUME_URL)
-                        && !detail.equalsIgnoreCase(JOB51_MYJOB_URL)
-                        && !detail.equalsIgnoreCase(PlatformWebReadUtils.safePageUrl(page))) pages.addFirst(detail);
+                String currentPage = PlatformWebReadUtils.safePageUrl(page);
+                for (String detail : PlatformWebReadUtils.discoverNavUrls(page,
+                        List.of("在线简历", "standard", "resume/edit", "resume/detail"), List.of(DOMAIN))) {
+                    if (detail != null && !detail.equalsIgnoreCase(url) && !detail.equalsIgnoreCase(JOB51_RESUME_URL)
+                            && !detail.equalsIgnoreCase(JOB51_MYJOB_URL)
+                            && !detail.equalsIgnoreCase(currentPage)) {
+                        pages.addFirst(detail);
+                        break;
+                    }
+                }
             }
         }
 

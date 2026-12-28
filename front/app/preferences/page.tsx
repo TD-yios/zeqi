@@ -824,7 +824,9 @@ export default function PreferencesPage() {
   const saveOperationRef = useRef(0)
   const pendingResumeChoice = useRef<{ id: number } | null>(null)
   const pendingTagDraftsRef = useRef<
-    Partial<Record<'targetRoles' | 'coreSkills' | 'bonusSkills' | 'excludeKeywords', string>>
+    Partial<
+      Record<'targetRoles' | 'coreSkills' | 'bonusSkills' | 'excludeKeywords' | 'preferredIndustries', string>
+    >
   >({})
   const setProfile = (next: PreferenceProfile | null) => {
     if (
@@ -1361,7 +1363,13 @@ export default function PreferencesPage() {
     if (!targetProfile) return false
     if (!overrideProfile) {
       const pending = pendingTagDraftsRef.current
-      const pendingKeys = ['targetRoles', 'coreSkills', 'bonusSkills', 'excludeKeywords'] as const
+      const pendingKeys = [
+        'targetRoles',
+        'coreSkills',
+        'bonusSkills',
+        'excludeKeywords',
+        'preferredIndustries',
+      ] as const
       let flushedProfile = targetProfile
       let hasFlushed = false
       for (const field of pendingKeys) {
@@ -2757,12 +2765,16 @@ export default function PreferencesPage() {
                 />
                 <InlineChipInput
                   label="意向行业"
-                  tip="留空表示不限行业，可点击多选或输入自定义行业。"
+                  tip="留空表示不限行业，可点击多选，或用顿号、逗号、分号批量粘贴 / 回车添加自定义行业。"
                   resetKey={selectedTrackId}
                   values={profile.preferredIndustries}
-                  placeholder="留空不限，点击选择或输入筛选行业..."
+                  placeholder="留空不限，点选或用顿号/逗号批量输入行业..."
                   options={catalog.industries}
                   optionsHeader="点击多选意向行业："
+                  allowBatchSplit
+                  onDraftChange={(val) => {
+                    pendingTagDraftsRef.current.preferredIndustries = val
+                  }}
                   maxVisibleChips={3}
                   onChange={(next) => setProfile({ ...profile, preferredIndustries: next })}
                 />

@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import static com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -61,6 +62,9 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
 
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
+
     @Override
     public boolean supportsExpectationDetection(String platform) {
         return ScoringModels.PLATFORM_ZHILIAN.equals(ScoringModels.normalizePlatform(platform));
@@ -112,7 +116,11 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
     // ==================== Tab 内只读探测 ====================
 
     private ExpectationDetectionResult detectZhilianExpectationsInTab(Page page) {
+        long startMs = System.currentTimeMillis();
+        boolean detailedDiag = diagnosticsService != null && diagnosticsService.isDetailedEnabled();
         List<CapturedJson> capturedPayloads = new CopyOnWriteArrayList<>();
+        List<String> diagEntryTraces = detailedDiag ? new ArrayList<>() : null;
+        int totalDomCandidates = 0;
         page.onRequestFinished(req -> {
             try {
                 Response resp = req.response();
@@ -134,19 +142,30 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
 
         if (isZhilianVerify(page)) {
             recordRisk();
+            recordZhilianExpectationDiag(detailedDiag, "RISK_PAUSED", startMs, page, capturedPayloads,
+                    diagEntryTraces, totalDomCandidates, null);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_RISK_PAUSED,
                     "探测智联自选期望时遇到安全验证，已暂停保护账号");
         }
         if (isZhilianLogin(page)) {
             if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
+            recordZhilianExpectationDiag(detailedDiag, "NOT_LOGGED_IN", startMs, page, capturedPayloads,
+                    diagEntryTraces, totalDomCandidates, null);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                     "智联招聘登录态已失效，请重新登录");
         }
 
         ExpectationSnapshot parsed = readExpectationSnapshot(capturedPayloads);
+        int resumeDomRaw = 0;
         if (parsed == null || parsed.isEmpty()) {
-            List<DetectedExpectation> fromResumeDom = extractExpectationsFromDom(page);
-            if (!fromResumeDom.isEmpty()) parsed = new ExpectationSnapshot(fromResumeDom, false);
+            DomExpectationScan domScan = extractExpectationsFromDomWithStats(page);
+            resumeDomRaw = domScan.rawNodeCount();
+            totalDomCandidates += resumeDomRaw;
+            if (!domScan.items().isEmpty()) parsed = new ExpectationSnapshot(domScan.items(), false);
+        }
+        if (detailedDiag) {
+            diagEntryTraces.add(PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page))
+                    + "[json=" + capturedPayloads.size() + ",dom=" + resumeDomRaw + "]");
         }
         // 二级入口：访问智联推荐/岗位页捕获求职期望 Tab
         if (parsed == null || parsed.isEmpty()) {
@@ -158,11 +177,15 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                         || isZhilianVerify(page) || isZhilianLogin(page), 5_500);
                 if (isZhilianVerify(page)) {
                     recordRisk();
+                    recordZhilianExpectationDiag(detailedDiag, "RISK_PAUSED", startMs, page, capturedPayloads,
+                            diagEntryTraces, totalDomCandidates, parsed);
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_RISK_PAUSED,
                             "探测智联自选期望时遇到安全验证，已暂停保护账号");
                 }
                 if (isZhilianLogin(page)) {
                     if (playwrightManager != null) playwrightManager.markLoginExpired("zhilian");
+                    recordZhilianExpectationDiag(detailedDiag, "NOT_LOGGED_IN", startMs, page, capturedPayloads,
+                            diagEntryTraces, totalDomCandidates, parsed);
                     return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_NOT_LOGGED_IN,
                             "智联招聘登录态已失效，请重新登录");
                 }
@@ -170,30 +193,89 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                 if (secondSnap != null && (!secondSnap.isEmpty() || parsed == null)) {
                     parsed = secondSnap;
                 }
+                int jobsDomRaw = 0;
                 if (parsed == null || parsed.isEmpty()) {
-                    List<DetectedExpectation> fromJobsDom = extractExpectationsFromDom(page);
-                    if (!fromJobsDom.isEmpty()) parsed = new ExpectationSnapshot(fromJobsDom, false);
+                    DomExpectationScan domScan = extractExpectationsFromDomWithStats(page);
+                    jobsDomRaw = domScan.rawNodeCount();
+                    totalDomCandidates += jobsDomRaw;
+                    if (!domScan.items().isEmpty()) parsed = new ExpectationSnapshot(domScan.items(), false);
                 }
-            } catch (Exception ignored) {}
+                if (detailedDiag) {
+                    diagEntryTraces.add(PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page))
+                            + "[json=" + capturedPayloads.size() + ",dom=" + jobsDomRaw + "]");
+                }
+            } catch (Exception ignored) {
+                if (detailedDiag) {
+                    diagEntryTraces.add(PlatformWebReadUtils.stripQueryForLog(ZHILIAN_JOBS_URL) + "[navErr]");
+                }
+            }
         }
 
         if (parsed == null || (parsed.isEmpty() && !parsed.authoritativeComplete())) {
             log.info("智联自选求职期望未确认（落地页={}，捕获接口={}）",
                     PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)),
                     PlatformWebReadUtils.summarizeApiPaths(capturedPayloads));
+            recordZhilianExpectationDiag(detailedDiag, "UNCONFIRMED", startMs, page, capturedPayloads,
+                    diagEntryTraces, totalDomCandidates, parsed);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_ZHILIAN, STATUS_ERROR,
                     "未能确认智联自选求职期望，请稍后重试或确认智联在线简历已填写求职意向");
         }
         if (parsed.isEmpty()) {
+            recordZhilianExpectationDiag(detailedDiag, "EMPTY", startMs, page, capturedPayloads,
+                    diagEntryTraces, totalDomCandidates, parsed);
             return ExpectationDetectionResult.success(ScoringModels.PLATFORM_ZHILIAN,
                     "当前账号暂未配置智联求职意向", List.of(), true);
         }
         log.info("智联自选求职期望探测完成（落地页={}）：共 {} 条",
                 PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)), parsed.items().size());
+        recordZhilianExpectationDiag(detailedDiag, "SUCCESS", startMs, page, capturedPayloads,
+                diagEntryTraces, totalDomCandidates, parsed);
         return ExpectationDetectionResult.success(
                 ScoringModels.PLATFORM_ZHILIAN,
                 "已从智联招聘同步 " + parsed.items().size() + " 条自选求职意向",
                 parsed.items(), parsed.authoritativeComplete()
+        );
+    }
+
+    private void recordZhilianExpectationDiag(
+            boolean detailedDiag,
+            String outcome,
+            long startMs,
+            Page page,
+            List<CapturedJson> capturedPayloads,
+            List<String> entryTraces,
+            int totalDomCandidates,
+            ExpectationSnapshot parsed
+    ) {
+        if (!detailedDiag || diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) {
+            return;
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("outcome", outcome);
+        meta.put("elapsedMs", Math.max(0L, System.currentTimeMillis() - startMs));
+        meta.put("landingUrl", PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)));
+        meta.put("capturedJsonCount", capturedPayloads != null ? capturedPayloads.size() : 0);
+        meta.put("domCandidateCount", totalDomCandidates);
+        meta.put("itemCount", parsed != null ? parsed.items().size() : 0);
+        meta.put("authoritative", parsed != null && parsed.authoritativeComplete());
+        if (entryTraces != null && !entryTraces.isEmpty()) {
+            meta.put("entries", String.join(" -> ", entryTraces));
+        }
+        if (capturedPayloads != null && !capturedPayloads.isEmpty()) {
+            meta.put("apiPaths", PlatformWebReadUtils.summarizeApiPaths(capturedPayloads));
+            String schemas = PlatformWebReadUtils.summarizeCapturedJsonSchemasForDiag(capturedPayloads, 6, 380);
+            if (!schemas.isEmpty()) {
+                meta.put("schemas", schemas);
+            }
+        }
+        String level = ("SUCCESS".equals(outcome) || "EMPTY".equals(outcome)) ? "INFO" : "WARN";
+        diagnosticsService.record(
+                ScoringModels.PLATFORM_ZHILIAN,
+                BrowserDiagnosticsService.CAT_COLLECT_DIAG,
+                level,
+                "ZHILIAN_EXPECTATION_RESULT",
+                "智联自选期望探测：" + outcome,
+                meta
         );
     }
 
@@ -547,7 +629,9 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
         return offline;
     }
 
-    private List<DetectedExpectation> extractExpectationsFromDom(Page page) {
+    private record DomExpectationScan(List<DetectedExpectation> items, int rawNodeCount) {}
+
+    private DomExpectationScan extractExpectationsFromDomWithStats(Page page) {
         try {
             Object raw = page.evaluate("""
                     () => {
@@ -571,10 +655,10 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                       return out;
                     }
                     """);
-            if (!(raw instanceof List<?> list)) return List.of();
-            return parseDomExpectationRows(list);
+            if (!(raw instanceof List<?> list)) return new DomExpectationScan(List.of(), 0);
+            return new DomExpectationScan(parseDomExpectationRows(list), list.size());
         } catch (Exception e) {
-            return List.of();
+            return new DomExpectationScan(List.of(), 0);
         }
     }
 

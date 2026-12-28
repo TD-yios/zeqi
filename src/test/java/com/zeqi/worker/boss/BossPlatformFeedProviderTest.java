@@ -1,6 +1,8 @@
 package com.zeqi.worker.boss;
 
 import com.microsoft.playwright.Page;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import com.zeqi.application.diagnostics.DiagnosticMode;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.ExpectationDetectionResult;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.FavoriteListFetchResult;
 import org.junit.jupiter.api.Test;
@@ -71,6 +73,54 @@ class BossPlatformFeedProviderTest {
         var empty = fetch(page);
         assertTrue(empty.confirmedApiOk());
         assertTrue(empty.items().isEmpty());
+    }
+
+    @Test
+    void expectationDiagnosticsRespectDetailedModeAndStripPii() throws Exception {
+        var diagnostics = new BrowserDiagnosticsService();
+        var diagProvider = new BossPlatformFeedProvider(null);
+        ReflectionTestUtils.setField(diagProvider, "diagnosticsService", diagnostics);
+
+        Page unconfirmedPage = readyPage();
+        when(unconfirmedPage.url()).thenReturn("https://www.zhipin.com/web/geek/jobs?ka=secret-user-query");
+        when(unconfirmedPage.evaluate(anyString(), anyString())).thenReturn(
+                "{\"code\":0,\"zpData\":{\"realName\":\"李四\",\"phone\":\"13900139000\",\"unknownList\":[{\"title\":\"内部机密\"}]}}");
+
+        // BASIC 模式不记录 COLLECT_DIAG
+        ExpectationDetectionResult basicRes = ReflectionTestUtils.invokeMethod(diagProvider, "detectBossExpectationsInTab", unconfirmedPage);
+        assertEquals(STATUS_ERROR, basicRes.status());
+        assertTrue(diagnostics.getRecentEvents(10).isEmpty());
+
+        // DETAILED 模式记录脱敏结构与状态
+        diagnostics.setMode(DiagnosticMode.DETAILED);
+        ExpectationDetectionResult detailRes = ReflectionTestUtils.invokeMethod(diagProvider, "detectBossExpectationsInTab", unconfirmedPage);
+        assertEquals(STATUS_ERROR, detailRes.status());
+        var events = diagnostics.getRecentEvents(10);
+        assertEquals(1, events.size());
+        var ev = events.getFirst();
+        assertEquals("BOSS_EXPECTATION_RESULT", ev.code());
+        assertEquals(BrowserDiagnosticsService.CAT_COLLECT_DIAG, ev.category());
+        assertEquals("UNCONFIRMED", ev.meta().get("outcome"));
+        assertTrue(String.valueOf(ev.meta().get("schemas")).contains("unknownList[1]"));
+        String serialized = ev.toString();
+        assertFalse(serialized.contains("secret-user-query"));
+        assertFalse(serialized.contains("李四"));
+        assertFalse(serialized.contains("13900139000"));
+        assertFalse(serialized.contains("内部机密"));
+
+        // 成功路径记录 SUCCESS 且不泄露岗位名等值
+        Page okPage = readyPage();
+        when(okPage.evaluate(anyString(), anyString())).thenReturn(
+                "{\"code\":0,\"zpData\":{\"expectList\":[{\"encryptExpectId\":\"exp-1\",\"positionName\":\"产品总监\",\"locationName\":\"上海\"}]}}");
+        ExpectationDetectionResult okRes = ReflectionTestUtils.invokeMethod(diagProvider, "detectBossExpectationsInTab", okPage);
+        assertEquals(STATUS_SUCCESS, okRes.status());
+        var latestEvents = diagnostics.getRecentEvents(10);
+        assertEquals(2, latestEvents.size());
+        var latest = latestEvents.getFirst();
+        assertEquals("BOSS_EXPECTATION_RESULT", latest.code());
+        assertEquals("SUCCESS", latest.meta().get("outcome"));
+        assertEquals(1L, ((Number) latest.meta().get("itemCount")).longValue());
+        assertFalse(latest.toString().contains("产品总监"));
     }
 
     private ExpectationDetectionResult detect(String body) {

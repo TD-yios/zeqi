@@ -2112,7 +2112,7 @@ class ScoringPhase1ATest {
         dirty.setBonusSkillsJson("[\"Docker；K8s\"]");
         dirty.setExcludeKeywordsJson("[\"高压、低压\",\"高压\"]");
         dirty.setPreferredDistrictsJson("[\"高新区、天府新区\"]");
-        dirty.setPreferredIndustriesJson("[\"软件/IT服务\"]");
+        dirty.setPreferredIndustriesJson("[\"软件/IT服务\",\"金融、制造；教育\",\"金融\"]");
         store.put(1L, dirty);
 
         UserPreferenceProfileEntity clean = new UserPreferenceProfileEntity();
@@ -2145,7 +2145,8 @@ class ScoringPhase1ATest {
         assertEquals(List.of("Docker", "K8s"), firstRun.get(1L).getBonusSkills());
         assertEquals(List.of("高压", "低压"), firstRun.get(1L).getExcludeKeywords());
         assertEquals(List.of("高新区", "天府新区"), firstRun.get(1L).getPreferredDistricts());
-        assertEquals(List.of("软件/IT服务"), firstRun.get(1L).getPreferredIndustries(), "固定行业字典项不得被拆坏");
+        assertEquals(List.of("软件/IT服务", "金融", "制造", "教育"), firstRun.get(1L).getPreferredIndustries(),
+                "意向行业应拆分顿号/分号粘连并去重，同时保留斜杠字典项「软件/IT服务」");
         assertEquals(4L, store.get(1L).getScoringRevision());
         assertEquals(5L, store.get(2L).getScoringRevision());
 
@@ -2153,6 +2154,16 @@ class ScoringPhase1ATest {
         Map<Long, PreferenceProfileDto> secondRun = profileService.sanitizeLegacyDirtyTagProfiles();
         assertTrue(secondRun.isEmpty(), "二次运行必须完全幂等");
         assertEquals(4L, store.get(1L).getScoringRevision());
+
+        // 验证保存链路也会拆分顿号/分号并保留斜杠字典项
+        PreferenceProfileDto saveReq = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运营"))
+                .preferredIndustries(List.of("互联网/AI", "金融、制造；教育", "不限"))
+                .build();
+        when(profileMapper.selectOne(any())).thenReturn(store.get(2L));
+        when(profileMapper.selectById(2L)).thenReturn(store.get(2L));
+        PreferenceProfileDto saved = profileService.saveProfileById(2L, saveReq, false).profile();
+        assertEquals(List.of("互联网/AI", "金融", "制造", "教育"), saved.getPreferredIndustries());
     }
 
     @Test

@@ -134,10 +134,17 @@ public class Job51PlatformResumeProvider implements PlatformResumeProvider {
     }
 
     private static boolean openResumeDetail(Page page) {
-        String detail = PlatformWebReadUtils.discoverNavUrl(page,
-                List.of("standard", "resume/edit", "resume/detail", "preview"), List.of(DOMAIN));
+        String currentPage = PlatformWebReadUtils.safePageUrl(page);
+        String detail = null;
+        for (String candidate : PlatformWebReadUtils.discoverNavUrls(page,
+                List.of("standard", "resume/edit", "resume/detail", "preview"), List.of(DOMAIN))) {
+            if (candidate != null && !candidate.equalsIgnoreCase(currentPage)) {
+                detail = candidate;
+                break;
+            }
+        }
         try {
-            if (detail != null && !detail.equalsIgnoreCase(PlatformWebReadUtils.safePageUrl(page))) {
+            if (detail != null) {
                 page.navigate(detail, new Page.NavigateOptions().setTimeout(20_000).setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                 return true;
             }

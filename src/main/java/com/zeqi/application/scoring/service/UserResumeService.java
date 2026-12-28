@@ -180,6 +180,14 @@ public class UserResumeService {
                 || (previous != null && incoming.length() * 10L < previous.length() * 7L);
     }
 
+    private static boolean needsCommercialShrinkOrIdentityReview(UserResumeEntity existing, String sourceIdentity, String incoming) {
+        if (existing == null) return false;
+        if (hasIdentityConflict(existing, sourceIdentity)) return true;
+        String previous = firstNonBlank(existing.getSanitizedText(), existing.getStructuredMarkdown());
+        return previous != null && previous.length() >= 200
+                && incoming != null && incoming.length() * 10L < previous.length() * 7L;
+    }
+
     public void setPlatformResumeProvidersForTesting(List<PlatformResumeProvider> providers) {
         this.platformResumeProviders = providers != null ? providers : List.of();
     }
@@ -1352,14 +1360,18 @@ public class UserResumeService {
                 && (!sha256.equals(existingSynced.getFileSha256()) || hasIdentityConflict(existingSynced, identity));
         boolean gxrcMajorChange = gxrc && existingSynced != null && !sha256.equals(existingSynced.getFileSha256())
                 && needsResumeReview(existingSynced, identity, sanitizedMd);
-        if (existingSynced != null && !forceOverwrite && (manualEditAtRisk || gxrcMajorChange)) {
+        boolean commercialMajorShrink = !gxrc && existingSynced != null
+                && needsCommercialShrinkOrIdentityReview(existingSynced, identity, sanitizedMd);
+        if (existingSynced != null && !forceOverwrite && (manualEditAtRisk || gxrcMajorChange || commercialMajorShrink)) {
             String token = java.util.UUID.randomUUID().toString();
             String previousText = manualEditAtRisk
                     ? firstNonBlank(existingSynced.getStructuredMarkdown(), existingSynced.getSanitizedText())
-                    : existingSynced.getSanitizedText();
+                    : firstNonBlank(existingSynced.getSanitizedText(), existingSynced.getStructuredMarkdown());
             String reviewMessage = manualEditAtRisk
                     ? "本地在线简历包含手工编辑内容，原有母版已保留；请核对官网正文差异后再决定是否覆盖"
-                    : "默认简历或正文有较大变化，请核对后再更新。原有母版已保留";
+                    : (commercialMajorShrink
+                            ? "本次同步到的官网简历正文较本地已有版本明显变短或切换了简历，原有完整母版已保留；请核对后再决定是否覆盖"
+                            : "默认简历或正文有较大变化，请核对后再更新。原有母版已保留");
             var preview = new PlatformResumeSyncResult(false, platform, "REVIEW_REQUIRED",
                     reviewMessage,
                     null, null, sanitizedMd, null, sanitizeReport.summary(), List.of(), false, attachments, 0,

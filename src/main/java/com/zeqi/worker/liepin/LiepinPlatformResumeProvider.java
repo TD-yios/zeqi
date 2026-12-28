@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.scoring.dto.PlatformResumeModels;
 import com.zeqi.application.scoring.dto.PlatformResumeModels.PlatformResumeFetchResult;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -46,6 +47,9 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
 
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
 
     @Override
     public boolean supportsResumeSync(String platform) {
@@ -153,12 +157,16 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                             .setTimeout(20_000)
                             .setWaitUntil(WaitUntilState.DOMCONTENTLOADED));
                     page.waitForTimeout(1500);
-                    String navResume = PlatformWebReadUtils.discoverNavUrl(
+                    List<String> navCandidates = PlatformWebReadUtils.discoverNavUrls(
                             page,
                             List.of("在线简历", "我的简历", "编辑简历", "/resume"),
                             List.of("liepin.com"));
-                    if (navResume != null && !tried.contains(navResume)) {
-                        candidates.add(navResume);
+                    int added = 0;
+                    for (String navResume : navCandidates) {
+                        if (navResume != null && !tried.contains(navResume) && !candidates.contains(navResume)) {
+                            candidates.add(navResume);
+                            if (++added >= 2) break;
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -182,6 +190,20 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
         String title = parsed != null && parsed.title() != null && !parsed.title().isBlank()
                 ? parsed.title() : "猎聘在线简历";
         log.info("猎聘在线简历只读同步成功：title={}, chars={}, attachments={}", title, markdown.length(), attachments.size());
+        if (diagnosticsService != null && diagnosticsService.isDetailedEnabled()) {
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("outcome", "SUCCESS");
+            meta.put("source", parsed != null ? "API" : "DOM");
+            meta.put("landingUrl", PlatformWebReadUtils.stripQueryForLog(PlatformWebReadUtils.safePageUrl(page)));
+            meta.put("capturedJsonCount", capturedBodies.size());
+            meta.put("chars", markdown.length());
+            meta.put("attachments", attachments.size());
+            meta.put("apiPaths", PlatformWebReadUtils.summarizeApiPaths(capturedBodies));
+            String schemas = PlatformWebReadUtils.summarizeCapturedJsonSchemasForDiag(capturedBodies, 4, 320);
+            if (!schemas.isEmpty()) meta.put("schemas", schemas);
+            diagnosticsService.record(ScoringModels.PLATFORM_LIEPIN, BrowserDiagnosticsService.CAT_COLLECT_DIAG,
+                    "INFO", "LIEPIN_RESUME_SYNC_RESULT", "猎聘在线简历同步：SUCCESS", meta);
+        }
         return PlatformResumeFetchResult.success(
                 ScoringModels.PLATFORM_LIEPIN,
                 "已从猎聘同步在线简历",
@@ -275,14 +297,22 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                     "resBasicInfo", "baseInfo", "basicInfo", "userInfo", "personalInfo", "userBase");
             List<String> baseFacts = new ArrayList<>();
             if (base != null) {
-                addFact(baseFacts, "学历", PlatformWebReadUtils.firstText(base, "eduLevelName", "degreeName", "education", "degree", "eduLevel"));
-                addFact(baseFacts, "工作年限", PlatformWebReadUtils.firstText(base, "workYearsShow", "workYears", "workExperience"));
+                String eduBase = PlatformWebReadUtils.firstText(base, "eduLevelName", "degreeName", "education", "degree");
+                if (eduBase != null && !eduBase.matches("\\d+")) {
+                    addFact(baseFacts, "学历", eduBase);
+                }
+                String workYears = PlatformWebReadUtils.firstText(base, "workYearsShow", "workYears", "workExperience", "workAge");
+                if (workYears != null && workYears.matches("\\d{1,2}") && Integer.parseInt(workYears) > 0) {
+                    workYears = workYears + "年";
+                }
+                addFact(baseFacts, "工作年限", workYears);
                 addFact(baseFacts, "所在城市", PlatformWebReadUtils.firstText(base, "dqName", "cityName", "dq", "city"));
-                addFact(baseFacts, "求职状态", PlatformWebReadUtils.firstText(base, "workStatusName", "jobStatusName", "workStatus"));
+                addFact(baseFacts, "求职状态", PlatformWebReadUtils.firstText(base, "workStatusName", "jobStatusName"));
             }
 
+            // [PIT-13] 猎聘 web-resume-detail 个人优势字段为 selfDescr，补充信息为 additionalInfo（2026-12-28 真机实证）
             String advantage = PlatformWebReadUtils.firstText(data,
-                    "selfEvaluation", "selfDesc", "advantage", "summary", "introduce", "resSelfIntro");
+                    "selfDescr", "selfEvaluation", "selfDesc", "advantage", "summary", "introduce", "resSelfIntro");
             if (advantage == null) {
                 JsonNode introObj = PlatformWebReadUtils.firstObject(data, "resSelfIntro", "selfIntro", "selfEvaluation");
                 if (introObj != null) {
@@ -290,30 +320,51 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                 }
             }
             if (advantage == null && base != null) {
-                advantage = PlatformWebReadUtils.firstText(base, "selfEvaluation", "advantage", "introduce");
+                advantage = PlatformWebReadUtils.firstText(base, "selfDescr", "selfEvaluation", "advantage", "introduce");
+            }
+            String additionalInfo = PlatformWebReadUtils.firstText(data, "additionalInfo");
+            if (additionalInfo != null && !additionalInfo.isBlank()) {
+                if (advantage == null || advantage.isBlank()) {
+                    advantage = additionalInfo;
+                } else if (!advantage.contains(additionalInfo)) {
+                    advantage = advantage + "\n\n补充信息：" + additionalInfo;
+                }
             }
 
             String explicitAdvantage = PlatformWebReadUtils.firstNonBlank(
-                    PlatformWebReadUtils.firstText(data, "selfEvaluation", "advantage", "selfDesc", "personalAdvantage"),
-                    PlatformWebReadUtils.firstText(base, "selfEvaluation", "advantage", "selfDesc"),
+                    PlatformWebReadUtils.firstText(data, "selfDescr", "selfEvaluation", "advantage", "selfDesc", "personalAdvantage"),
+                    PlatformWebReadUtils.firstText(base, "selfDescr", "selfEvaluation", "advantage", "selfDesc"),
                     PlatformWebReadUtils.firstText(PlatformWebReadUtils.firstObject(data, "resSelfIntro"), "content", "selfIntro", "introduce", "text"));
 
             List<String> expectLines = new ArrayList<>();
-            JsonNode expects = PlatformWebReadUtils.firstArray(data, "expectList", "jobExpectList", "expectJobs", "resExpects");
+            JsonNode expects = PlatformWebReadUtils.firstArray(data, "jobWants", "expectList", "jobExpectList", "expectJobs", "resExpects");
             if (expects != null) {
                 for (JsonNode it : expects) {
-                    String pos = PlatformWebReadUtils.firstText(it, "jobTitle", "expectJobTitle", "positionName", "title");
+                    String pos = PlatformWebReadUtils.firstText(it, "jobTitleName", "jobtitleName", "expectJobtitleName",
+                            "jobTitle", "expectJobTitle", "positionName", "title");
                     String city = PlatformWebReadUtils.firstText(it, "dqName", "cityName", "dq");
                     String sal = PlatformWebReadUtils.firstText(it, "salaryDesc", "expectSalary", "salaryShow", "salary");
+                    if (sal == null || sal.isBlank()) {
+                        Integer lo = PlatformWebReadUtils.parseOptionalPositiveInt(it, "wantSalaryLow", "expectMonthSalaryLower");
+                        Integer hi = PlatformWebReadUtils.parseOptionalPositiveInt(it, "wantSalaryHigh", "expectMonthSalaryUpper");
+                        if (lo != null && hi != null) {
+                            int loK = lo >= 1000 ? Math.round(lo / 1000f) : lo;
+                            int hiK = hi >= 1000 ? Math.round(hi / 1000f) : hi;
+                            if (loK > 0 && hiK >= loK) sal = loK + "-" + hiK + "K";
+                        }
+                    }
                     String line = PlatformWebReadUtils.buildExpectLabel(pos, city, sal);
                     if (!line.isBlank()) expectLines.add("- " + line);
                 }
             }
 
-            List<String> skills = PlatformWebReadUtils.extractStringList(
+            LinkedHashSet<String> skillSet = new LinkedHashSet<>(PlatformWebReadUtils.extractStringList(
                     PlatformWebReadUtils.firstArray(data, "skillList", "skills", "skillTags", "resSkills"),
                     "skillName", "name", "tagName"
-            );
+            ));
+            skillSet.addAll(PlatformWebReadUtils.extractStringList(
+                    PlatformWebReadUtils.firstArray(data, "labels"), "label", "name"));
+            List<String> skills = new ArrayList<>(skillSet);
 
             List<String> workBlocks = new ArrayList<>();
             JsonNode works = PlatformWebReadUtils.firstArray(data,
@@ -321,10 +372,11 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             if (works != null) {
                 for (JsonNode w : works) {
                     String comp = PlatformWebReadUtils.firstText(w, "compName", "companyName", "company");
-                    String role = PlatformWebReadUtils.firstText(w, "jobTitle", "positionName", "title", "position");
-                    String period = buildPeriod(PlatformWebReadUtils.firstText(w, "startDate", "beginDate", "startTime"),
-                            PlatformWebReadUtils.firstText(w, "endDate", "endTime"));
-                    String desc = PlatformWebReadUtils.firstText(w, "duties", "workDesc", "jobDescription", "description", "content", "duty");
+                    String role = PlatformWebReadUtils.firstText(w, "title", "jobTitleName", "jobtitleName", "jobTitle", "positionName", "position");
+                    String period = buildPeriod(
+                            PlatformWebReadUtils.firstText(w, "start", "startDate", "beginDate", "startTime"),
+                            PlatformWebReadUtils.firstText(w, "end", "endDate", "endTime"));
+                    String desc = PlatformWebReadUtils.firstText(w, "duty", "duties", "workDesc", "jobDescription", "description", "content");
                     if (comp == null && role == null && desc == null) continue;
                     StringBuilder wb = new StringBuilder("### ");
                     wb.append(PlatformWebReadUtils.firstNonBlank(comp, "企业经历"));
@@ -342,29 +394,37 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
                 for (JsonNode p : projects) {
                     String name = PlatformWebReadUtils.firstText(p, "projectName", "name", "title");
                     String role = PlatformWebReadUtils.firstText(p, "role", "projectRole", "jobTitle");
-                    String period = buildPeriod(PlatformWebReadUtils.firstText(p, "startDate", "beginDate", "startTime"),
-                            PlatformWebReadUtils.firstText(p, "endDate", "endTime"));
-                    String desc = PlatformWebReadUtils.firstText(p, "projectDesc", "description", "duties", "achievement", "content");
-                    if (name == null && desc == null) continue;
+                    String period = buildPeriod(
+                            PlatformWebReadUtils.firstText(p, "start", "startDate", "beginDate", "startTime"),
+                            PlatformWebReadUtils.firstText(p, "end", "endDate", "endTime"));
+                    String desc = PlatformWebReadUtils.firstText(p, "descr", "projectDesc", "description", "content");
+                    String duty = PlatformWebReadUtils.firstText(p, "duty", "duties");
+                    String ach = PlatformWebReadUtils.firstText(p, "achievement", "performance");
+                    if (name == null && desc == null && duty == null && ach == null) continue;
                     StringBuilder pb = new StringBuilder("### ");
                     pb.append(PlatformWebReadUtils.firstNonBlank(name, "项目经历"));
                     if (role != null) pb.append(" · ").append(role);
                     if (!period.isBlank()) pb.append("（").append(period).append("）");
                     if (desc != null) pb.append("\n").append(desc);
+                    if (duty != null && (desc == null || !desc.contains(duty))) pb.append("\n项目职责：").append(duty);
+                    if (ach != null && (desc == null || !desc.contains(ach)) && (duty == null || !duty.contains(ach))) {
+                        pb.append("\n项目业绩：").append(ach);
+                    }
                     projectBlocks.add(pb.toString());
                 }
             }
 
             List<String> eduBlocks = new ArrayList<>();
             JsonNode edus = PlatformWebReadUtils.firstArray(data,
-                    "eduExpList", "educationList", "eduList", "resEduExps", "educationExperiences");
+                    "eduExpList", "educationList", "eduList", "resEduExps", "educationExperiences", "eduExperiences");
             if (edus != null) {
                 for (JsonNode e : edus) {
                     String school = PlatformWebReadUtils.firstText(e, "schoolName", "school");
-                    String major = PlatformWebReadUtils.firstText(e, "speciality", "majorName", "major");
-                    String degree = PlatformWebReadUtils.firstText(e, "eduLevelName", "degreeName", "degree", "eduLevel");
-                    String period = buildPeriod(PlatformWebReadUtils.firstText(e, "startDate", "beginDate", "startTime"),
-                            PlatformWebReadUtils.firstText(e, "endDate", "endTime"));
+                    String major = PlatformWebReadUtils.firstText(e, "special", "speciality", "majorName", "major");
+                    String degree = PlatformWebReadUtils.firstText(e, "degreeName", "eduLevelName", "degree", "eduLevel");
+                    String period = buildPeriod(
+                            PlatformWebReadUtils.firstText(e, "start", "startDate", "beginDate", "startTime"),
+                            PlatformWebReadUtils.firstText(e, "end", "endDate", "endTime"));
                     String line = String.join(" · ", Arrays.asList(school, major, degree).stream()
                             .filter(s -> s != null && !s.isBlank()).toList());
                     if (!line.isBlank()) {
@@ -374,7 +434,7 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
             }
 
             List<String> attachments = PlatformWebReadUtils.extractStringList(
-                    PlatformWebReadUtils.firstArray(data, "attachList", "attachments", "attachmentList", "resAttachList"),
+                    PlatformWebReadUtils.firstArray(data, "attachmentResumeList", "attachList", "attachments", "attachmentList", "resAttachList"),
                     "fileName", "attachName", "name", "title"
             );
 
@@ -413,11 +473,11 @@ public class LiepinPlatformResumeProvider implements PlatformResumeProvider {
     private static boolean hasResumeSectionKeys(JsonNode n) {
         return PlatformWebReadUtils.firstArray(n,
                 "workExpList", "workExperiences", "workList", "resWorkExps",
-                "eduExpList", "educationList", "eduList", "resEduExps",
+                "eduExpList", "educationList", "eduList", "resEduExps", "eduExperiences",
                 "projectExpList", "projectExperiences", "projectList", "resProjectExps",
-                "skillList", "skills", "resSkills") != null
+                "skillList", "skills", "resSkills", "jobWants") != null
                 || PlatformWebReadUtils.firstObject(n, "resBasicInfo", "resSelfIntro") != null
-                || PlatformWebReadUtils.firstText(n, "selfEvaluation", "advantage", "selfDesc") != null;
+                || PlatformWebReadUtils.firstText(n, "selfDescr", "selfEvaluation", "advantage", "selfDesc") != null;
     }
 
     private static void addFact(List<String> out, String label, String val) {

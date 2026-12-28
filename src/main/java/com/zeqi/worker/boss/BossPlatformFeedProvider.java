@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.Response;
 import com.microsoft.playwright.options.WaitUntilState;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import static com.zeqi.application.scoring.dto.PlatformExpectationModels.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
@@ -13,6 +14,8 @@ import com.zeqi.application.scoring.service.PlatformFavoriteSyncer;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.service.PlatformRiskCooldown;
 import com.zeqi.worker.manager.PlaywrightManager;
+import com.zeqi.worker.utils.PlatformWebReadUtils;
+import com.zeqi.worker.utils.PlatformWebReadUtils.CapturedJson;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -52,6 +55,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
 
     @Autowired(required = false)
     private PlatformRiskCooldown platformRiskCooldown;
+
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
 
     @Override
     public boolean supportsExpectationDetection(String platform) {
@@ -98,14 +104,29 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
     // ==================== Tab 内只读探测逻辑 ====================
 
     private ExpectationDetectionResult detectBossExpectationsInTab(Page page) {
+        long startMs = System.currentTimeMillis();
+        boolean detailedDiag = diagnosticsService != null && diagnosticsService.isDetailedEnabled();
         List<String> capturedPayloads = new CopyOnWriteArrayList<>();
+        List<CapturedJson> diagCapturedAll = detailedDiag ? new CopyOnWriteArrayList<>() : null;
+        Set<String> observedApiPaths = detailedDiag ? Collections.synchronizedSet(new LinkedHashSet<>()) : null;
+        int directFetchCount = 0;
+        int domCandidateCount = 0;
         page.onResponse((Response resp) -> {
             try {
                 String url = resp.url();
                 if (resp.status() == 200 && url != null && isExpectationCandidateUrl(url)) {
+                    if (detailedDiag) {
+                        String cleanPath = PlatformWebReadUtils.stripQueryForLog(url);
+                        if (!cleanPath.isBlank() && observedApiPaths.size() < 20) {
+                            observedApiPaths.add(cleanPath);
+                        }
+                    }
                     String body = resp.text();
                     if (playwrightManager != null) {
                         playwrightManager.recordConsumedPlatformApiResponse(ScoringModels.PLATFORM_BOSS, url, body);
+                    }
+                    if (detailedDiag && body != null && !body.isBlank() && diagCapturedAll.size() < 16) {
+                        diagCapturedAll.add(new CapturedJson(url, body));
                     }
                     if (parseExpectationSnapshot(body) != null) {
                         capturedPayloads.add(body);
@@ -120,49 +141,122 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         waitUntil(page, () -> !capturedPayloads.isEmpty() || isBossSecurityVerify(page) || isBossLoginPage(page) || hasExpectDom(page), 7_000);
 
         if (isBossSecurityVerify(page)) {
+            recordBossExpectationDiag(detailedDiag, "RISK_PAUSED", startMs, page, observedApiPaths,
+                    diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, null, false);
             return recordBossRiskPauseForExpect(page);
         }
         if (isBossLoginPage(page)) {
             if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
+            recordBossExpectationDiag(detailedDiag, "NOT_LOGGED_IN", startMs, page, observedApiPaths,
+                    diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, null, false);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN, "Boss 直聘登录态已失效，请重新登录");
         }
 
         List<DetectedExpectation> parsed = readExpectationSnapshot(capturedPayloads);
         if (parsed == null) {
-            List<String> directBodies = fetchCandidateJsonInPage(page, List.of(
+            List<CapturedJson> directCaptured = fetchCandidateCapturedJsonInPage(page, List.of(
                     "/wapi/zpgeek/pc/recommend/expect/list.json",
                     "/wapi/zpgeek/geek/getJobExpectList.json",
                     "/wapi/zpgeek/geek/expect/list.json",
                     "/wapi/zpgeek/pc/job/expect/list.json"
             ));
-            parsed = readExpectationSnapshot(directBodies);
+            directFetchCount = directCaptured.size();
+            if (detailedDiag) {
+                for (CapturedJson c : directCaptured) {
+                    String cleanPath = PlatformWebReadUtils.stripQueryForLog(c.url());
+                    if (!cleanPath.isBlank() && observedApiPaths.size() < 20) {
+                        observedApiPaths.add(cleanPath);
+                    }
+                    if (diagCapturedAll.size() < 16) {
+                        diagCapturedAll.add(c);
+                    }
+                }
+            }
+            parsed = readExpectationSnapshot(directCaptured.stream().map(CapturedJson::body).toList());
         }
         if (isBossSecurityVerify(page)) {
+            recordBossExpectationDiag(detailedDiag, "RISK_PAUSED", startMs, page, observedApiPaths,
+                    diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, parsed, false);
             return recordBossRiskPauseForExpect(page);
         }
         if (isBossLoginPage(page)) {
             if (playwrightManager != null) playwrightManager.markLoginExpired("boss");
+            recordBossExpectationDiag(detailedDiag, "NOT_LOGGED_IN", startMs, page, observedApiPaths,
+                    diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, parsed, false);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_NOT_LOGGED_IN,
                     "Boss 直聘登录态已失效，请重新登录");
         }
         boolean authoritativeComplete = parsed != null;
         if (parsed == null) {
-            List<DetectedExpectation> fromDom = extractExpectationsFromDom(page);
-            if (!fromDom.isEmpty()) parsed = fromDom;
+            DomExpectationScan domScan = extractExpectationsFromDomWithStats(page);
+            domCandidateCount = domScan.rawNodeCount();
+            if (!domScan.items().isEmpty()) parsed = domScan.items();
         }
         if (parsed == null) {
+            recordBossExpectationDiag(detailedDiag, "UNCONFIRMED", startMs, page, observedApiPaths,
+                    diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, null, false);
             return ExpectationDetectionResult.ofError(ScoringModels.PLATFORM_BOSS, STATUS_ERROR,
                     "未能确认 Boss 自选期望列表，请稍后重试");
         }
         if (parsed.isEmpty()) {
+            recordBossExpectationDiag(detailedDiag, "EMPTY", startMs, page, observedApiPaths,
+                    diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, parsed, true);
             return ExpectationDetectionResult.success(ScoringModels.PLATFORM_BOSS,
                     "当前账号暂未配置 Boss 自选求职期望", List.of(), true);
         }
-        log.info("Boss 自选求职期望探测完成（落地页={}）：共探测到 {} 条", safePageUrl(page), parsed.size());
+        log.info("Boss 自选求职期望探测完成（落地页={}）：共探测到 {} 条",
+                PlatformWebReadUtils.stripQueryForLog(safePageUrl(page)), parsed.size());
+        recordBossExpectationDiag(detailedDiag, "SUCCESS", startMs, page, observedApiPaths,
+                diagCapturedAll, capturedPayloads.size(), directFetchCount, domCandidateCount, parsed, authoritativeComplete);
         return ExpectationDetectionResult.success(
                 ScoringModels.PLATFORM_BOSS,
                 "已从 Boss 直聘同步 " + parsed.size() + " 条自选求职期望",
                 parsed, authoritativeComplete
+        );
+    }
+
+    private void recordBossExpectationDiag(
+            boolean detailedDiag,
+            String outcome,
+            long startMs,
+            Page page,
+            Set<String> observedApiPaths,
+            List<CapturedJson> capturedAll,
+            int passiveCapturedCount,
+            int directFetchCount,
+            int domCandidateCount,
+            List<DetectedExpectation> parsed,
+            boolean authoritativeComplete
+    ) {
+        if (!detailedDiag || diagnosticsService == null || !diagnosticsService.isDetailedEnabled()) {
+            return;
+        }
+        Map<String, Object> meta = new LinkedHashMap<>();
+        meta.put("outcome", outcome);
+        meta.put("elapsedMs", Math.max(0L, System.currentTimeMillis() - startMs));
+        meta.put("landingUrl", PlatformWebReadUtils.stripQueryForLog(safePageUrl(page)));
+        meta.put("capturedJsonCount", capturedAll != null ? capturedAll.size() : passiveCapturedCount + directFetchCount);
+        meta.put("directFetchCount", directFetchCount);
+        meta.put("domCandidateCount", domCandidateCount);
+        meta.put("itemCount", parsed != null ? parsed.size() : 0);
+        meta.put("authoritative", authoritativeComplete);
+        if (observedApiPaths != null && !observedApiPaths.isEmpty()) {
+            synchronized (observedApiPaths) {
+                meta.put("apiPaths", String.join(", ", observedApiPaths));
+            }
+        }
+        String schemas = PlatformWebReadUtils.summarizeCapturedJsonSchemasForDiag(capturedAll, 6, 380);
+        if (!schemas.isEmpty()) {
+            meta.put("schemas", schemas);
+        }
+        String level = ("SUCCESS".equals(outcome) || "EMPTY".equals(outcome)) ? "INFO" : "WARN";
+        diagnosticsService.record(
+                ScoringModels.PLATFORM_BOSS,
+                BrowserDiagnosticsService.CAT_COLLECT_DIAG,
+                level,
+                "BOSS_EXPECTATION_RESULT",
+                "Boss 自选期望探测：" + outcome,
+                meta
         );
     }
 
@@ -504,8 +598,10 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
 
     // ==================== 页面辅助 ====================
 
+    private record DomExpectationScan(List<DetectedExpectation> items, int rawNodeCount) {}
+
     @SuppressWarnings("unchecked")
-    private List<DetectedExpectation> extractExpectationsFromDom(Page page) {
+    private DomExpectationScan extractExpectationsFromDomWithStats(Page page) {
         try {
             Object raw = page.evaluate("""
                 () => {
@@ -538,7 +634,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                   return out.slice(0, 12);
                 }
                 """);
-            if (!(raw instanceof List<?> list)) return List.of();
+            if (!(raw instanceof List<?> list)) return new DomExpectationScan(List.of(), 0);
             List<DetectedExpectation> out = new ArrayList<>();
             for (Object obj : list) {
                 if (!(obj instanceof Map<?, ?> map)) continue;
@@ -565,9 +661,9 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                         salary != null ? salary[1] : null
                 ));
             }
-            return out;
+            return new DomExpectationScan(out, list.size());
         } catch (Exception e) {
-            return List.of();
+            return new DomExpectationScan(List.of(), 0);
         }
     }
 
@@ -627,7 +723,11 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
     }
 
     private List<String> fetchCandidateJsonInPage(Page page, List<String> urls) {
-        List<String> bodies = new ArrayList<>();
+        return fetchCandidateCapturedJsonInPage(page, urls).stream().map(CapturedJson::body).toList();
+    }
+
+    private List<CapturedJson> fetchCandidateCapturedJsonInPage(Page page, List<String> urls) {
+        List<CapturedJson> captured = new ArrayList<>();
         for (String url : urls) {
             try {
                 Object res = page.evaluate("""
@@ -647,11 +747,11 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     }
                     """, url);
                 if (res instanceof String s && !s.isBlank()) {
-                    bodies.add(s);
+                    captured.add(new CapturedJson(url, s));
                 }
             } catch (Exception ignored) {}
         }
-        return bodies;
+        return captured;
     }
 
     private static boolean isExpectationCandidateUrl(String url) {

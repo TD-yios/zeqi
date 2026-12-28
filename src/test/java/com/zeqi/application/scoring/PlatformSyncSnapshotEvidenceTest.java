@@ -2,9 +2,14 @@ package com.zeqi.application.scoring;
 
 import com.microsoft.playwright.Page;
 import com.microsoft.playwright.PlaywrightException;
+import com.microsoft.playwright.Request;
+import com.microsoft.playwright.Response;
 import com.zeqi.application.config.CorsConfig;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
+import com.zeqi.application.diagnostics.DiagnosticMode;
 import com.zeqi.application.scoring.controller.PlatformExpectationController;
+import com.zeqi.application.scoring.dto.PlatformExpectationModels;
 import com.zeqi.application.scoring.dto.PlatformResumeModels;
 import com.zeqi.application.scoring.service.PlatformExpectationService;
 import com.zeqi.application.service.PlatformRiskCooldown;
@@ -25,7 +30,9 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -270,5 +277,75 @@ class PlatformSyncSnapshotEvidenceTest {
         mvc.perform(post("/api/platforms/liepin/expectations/detect").header("Origin", "https://tauri.localhost"))
                 .andExpect(status().isOk());
         verify(service).detectAndSync("liepin", false);
+    }
+
+    @Test
+    void schemaSummaryAndZhilianExpectationDiagnosticsRespectDetailedModeWithoutLeakingPii() throws Exception {
+        String schema = PlatformWebReadUtils.summarizeCapturedJsonSchemasForDiag(List.of(
+                new CapturedJson("https://fe-api.zhaopin.com/c/i/resume/expect?ticket=secret99",
+                        "{\"code\":200,\"data\":{\"userName\":\"王五\",\"13700137000\":\"badKey\",\"customIntentions\":[{\"id\":\"1\"}]}}")
+        ), 4, 380);
+        assertTrue(schema.contains("fe-api.zhaopin.com/c/i/resume/expect="));
+        assertTrue(schema.contains("customIntentions[1]"));
+        assertTrue(schema.contains("<key>"));
+        assertFalse(schema.contains("secret99"));
+        assertFalse(schema.contains("王五"));
+        assertFalse(schema.contains("13700137000"));
+        assertFalse(schema.contains("badKey"));
+
+        PlaywrightManager manager = mock(PlaywrightManager.class);
+        Page page = mock(Page.class);
+        AtomicReference<String> location = new AtomicReference<>("about:blank");
+        AtomicReference<Consumer<Request>> listener = new AtomicReference<>();
+        when(manager.isLoggedIn("zhilian")).thenReturn(true);
+        when(page.url()).thenAnswer(inv -> location.get());
+        when(page.locator(anyString())).thenReturn(mock(com.microsoft.playwright.Locator.class));
+        doThrow(new RuntimeException("fast-exit")).when(page).waitForTimeout(anyDouble());
+        doAnswer(inv -> {
+            listener.set(inv.getArgument(0));
+            return null;
+        }).when(page).onRequestFinished(any());
+        when(page.navigate(anyString(), any(Page.NavigateOptions.class))).thenAnswer(inv -> {
+            String target = inv.getArgument(0);
+            location.set(target + "?auth=zlSecret");
+            if (ZhilianPlatformFeedProvider.ZHILIAN_RESUME_URL.equals(target) && listener.get() != null) {
+                Request req = mock(Request.class);
+                Response resp = mock(Response.class);
+                when(req.response()).thenReturn(resp);
+                when(resp.url()).thenReturn("https://fe-api.zhaopin.com/c/i/resume/overview?token=zlTok");
+                when(resp.status()).thenReturn(200);
+                when(resp.headers()).thenReturn(Map.of("content-type", "application/json"));
+                when(resp.text()).thenReturn("{\"code\":200,\"data\":{\"candidate\":\"赵六\",\"unknownSection\":[]}}");
+                listener.get().accept(req);
+            }
+            return null;
+        });
+        when(manager.<PlatformExpectationModels.ExpectationDetectionResult>callWithReadOnlyTab(eq("zhilian"), any()))
+                .thenAnswer(inv -> inv.<Function<Page, PlatformExpectationModels.ExpectationDetectionResult>>getArgument(1).apply(page));
+
+        var diagnostics = new BrowserDiagnosticsService();
+        var provider = new ZhilianPlatformFeedProvider(manager);
+        ReflectionTestUtils.setField(provider, "diagnosticsService", diagnostics);
+
+        assertEquals(PlatformExpectationModels.STATUS_ERROR, provider.detectExpectations("zhilian").status());
+        assertTrue(diagnostics.getRecentEvents(10).isEmpty(), "BASIC 模式不得记录智联 COLLECT_DIAG");
+
+        diagnostics.setMode(DiagnosticMode.DETAILED);
+        assertEquals(PlatformExpectationModels.STATUS_ERROR, provider.detectExpectations("zhilian").status());
+        var events = diagnostics.getRecentEvents(10);
+        assertEquals(1, events.size());
+        var ev = events.getFirst();
+        assertEquals("ZHILIAN_EXPECTATION_RESULT", ev.code());
+        assertEquals(BrowserDiagnosticsService.CAT_COLLECT_DIAG, ev.category());
+        assertEquals("UNCONFIRMED", ev.meta().get("outcome"));
+        assertTrue(String.valueOf(ev.meta().get("schemas")).contains("unknownSection[0]"));
+        String serialized = ev.toString();
+        assertFalse(serialized.contains("zlSecret"));
+        assertFalse(serialized.contains("zlTok"));
+        assertFalse(serialized.contains("赵六"));
+
+        diagnostics.setMode(DiagnosticMode.OFF);
+        assertEquals(PlatformExpectationModels.STATUS_ERROR, provider.detectExpectations("zhilian").status());
+        assertTrue(diagnostics.getRecentEvents(10).isEmpty());
     }
 }

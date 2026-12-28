@@ -226,6 +226,67 @@ class OnboardingWizardAndPlatformResumeTest {
     }
 
     @Test
+    void commercialPlatformShrinkRequiresReviewWhilePositiveRepairUpdatesSilently() throws Exception {
+        Env env = createEnv("zhilian_shrink_guard.db");
+        var provider = mock(PlatformResumeProvider.class);
+        when(provider.supportsResumeSync("zhilian")).thenReturn(true);
+
+        String partialOld = """
+                # 智联招聘在线简历
+                ## 工作经历
+                ### 示例科技 · 运营主管（2022.03 - 至今）
+                负责店铺整体运营与数据分析，月均成交额稳步增长，此处为历史版本残缺简历正文示例用于测试自动修复与回退保护逻辑。
+                """.repeat(2);
+        String completeRepaired = partialOld + """
+                ## 个人优势
+                六年全链路运营与数据分析经验，主导多渠道增长项目并落地标准化经营指标体系。
+                ## 项目经历
+                ### 全域增长项目（2023.01 - 2024.12）
+                负责搜索投放与人群分层运营，带动整体转化率与客单价双位数增长。
+                ## 教育经历
+                - 示例大学 · 应用统计学 · 本科（2015.09 - 2019.06）
+                """;
+        String shrunkBroken = """
+                # 智联招聘在线简历
+                ## 工作经历
+                ### 示例科技 · 运营主管（2022.03 - 至今）
+                简短残缺工作经历。
+                """;
+
+        when(provider.fetchOnlineResume("zhilian")).thenReturn(
+                new PlatformResumeFetchResult("zhilian", "SUCCESS", "ok", "智联招聘在线简历", partialOld, "ONLINE_RESUME", List.of(), "zhilian:R1"),
+                new PlatformResumeFetchResult("zhilian", "SUCCESS", "ok", "智联招聘在线简历", completeRepaired, "ONLINE_RESUME", List.of(), "zhilian:R1"),
+                new PlatformResumeFetchResult("zhilian", "SUCCESS", "ok", "智联招聘在线简历", shrunkBroken, "ONLINE_RESUME", List.of(), "zhilian:R1"),
+                new PlatformResumeFetchResult("zhilian", "SUCCESS", "ok", "智联招聘在线简历", completeRepaired, "ONLINE_RESUME", List.of(), "zhilian:R2")
+        );
+        env.resumeService.setPlatformResumeProvidersForTesting(List.of(provider));
+
+        // 1. 首次入库（模拟旧版残缺 487 字简历）
+        var first = env.resumeService.syncPlatformOnlineResume("zhilian", false);
+        assertTrue(first.success());
+        Long resumeId = first.resume().getId();
+
+        // 2. 修复后同步变长（487 -> 完整多章节）：必须无感顺利更新，不弹 REVIEW_REQUIRED
+        var repaired = env.resumeService.syncPlatformOnlineResume("zhilian", false);
+        assertTrue(repaired.success(), "完整简历修复变长时应静默覆盖旧残缺版");
+        assertTrue(env.resumeMapper.selectById(resumeId).getStructuredMarkdown().contains("全域增长项目"));
+        String completeSha = env.resumeMapper.selectById(resumeId).getFileSha256();
+
+        // 3. 完整简历遭遇平台异常缩水（>30% 骤降）：必须触发 REVIEW_REQUIRED 且保留原完整简历
+        var shrunkReview = env.resumeService.syncPlatformOnlineResume("zhilian", false);
+        assertFalse(shrunkReview.success());
+        assertEquals("REVIEW_REQUIRED", shrunkReview.status(), "平台简历正文骤降 >30% 必须暂停保护，绝不静默覆盖完整母版");
+        assertNotNull(shrunkReview.reviewToken());
+        assertEquals(completeSha, env.resumeMapper.selectById(resumeId).getFileSha256());
+
+        // 4. 平台简历身份切换（zhilian:R1 -> zhilian:R2）：同样触发 REVIEW_REQUIRED
+        var identityReview = env.resumeService.syncPlatformOnlineResume("zhilian", false);
+        assertFalse(identityReview.success());
+        assertEquals("REVIEW_REQUIRED", identityReview.status(), "平台默认简历身份切换应触发人工确认");
+        assertEquals(completeSha, env.resumeMapper.selectById(resumeId).getFileSha256());
+    }
+
+    @Test
     void gxrcSmallEditIsSilentAndNewDefaultGetsAReviewTask() throws Exception {
         Env env = createEnv("gxrc-change.db");
         var provider = mock(PlatformResumeProvider.class);

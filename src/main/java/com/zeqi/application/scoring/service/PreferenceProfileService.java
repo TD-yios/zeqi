@@ -203,18 +203,21 @@ public class PreferenceProfileService {
                         List<String> rawBonus = dto.getBonusSkills() != null ? dto.getBonusSkills() : Collections.emptyList();
                         List<String> rawExcludes = dto.getExcludeKeywords() != null ? dto.getExcludeKeywords() : Collections.emptyList();
                         List<String> rawDistricts = dto.getPreferredDistricts() != null ? dto.getPreferredDistricts() : Collections.emptyList();
+                        List<String> rawIndustries = dto.getPreferredIndustries() != null ? dto.getPreferredIndustries() : Collections.emptyList();
 
                         List<String> cleanRoles = splitAndCleanTagList(rawRoles);
                         List<String> cleanCore = splitAndCleanTagList(rawCore);
                         List<String> cleanBonus = splitAndCleanTagList(rawBonus);
                         List<String> cleanExcludes = splitAndCleanTagList(rawExcludes);
                         List<String> cleanDistricts = splitAndCleanTagList(rawDistricts);
+                        List<String> cleanIndustries = filterUnlimited(splitAndCleanTagList(rawIndustries));
 
                         if (cleanRoles.equals(rawRoles)
                                 && cleanCore.equals(rawCore)
                                 && cleanBonus.equals(rawBonus)
                                 && cleanExcludes.equals(rawExcludes)
-                                && cleanDistricts.equals(rawDistricts)) {
+                                && cleanDistricts.equals(rawDistricts)
+                                && cleanIndustries.equals(rawIndustries)) {
                             continue;
                         }
 
@@ -223,6 +226,7 @@ public class PreferenceProfileService {
                         dto.setBonusSkills(cleanBonus);
                         dto.setExcludeKeywords(cleanExcludes);
                         dto.setPreferredDistricts(cleanDistricts);
+                        dto.setPreferredIndustries(cleanIndustries);
 
                         String newHash = computeInputHash(dto);
                         dto.setProfileInputHash(newHash);
@@ -729,7 +733,7 @@ public class PreferenceProfileService {
                     if (bossCfg.getFilterDeadHr() != null) {
                         current.setFilterDeadHr(bossCfg.getFilterDeadHr() == 1);
                     }
-                    current.setPreferredIndustries(filterUnlimited(parseFlexibleList(bossCfg.getIndustry())));
+                    current.setPreferredIndustries(filterUnlimited(splitAndCleanTagList(parseFlexibleList(bossCfg.getIndustry()))));
                     current.setPreferredScales(filterUnlimited(parseFlexibleList(bossCfg.getScale())));
                     current.setPreferredStages(filterUnlimited(parseFlexibleList(bossCfg.getStage())));
                     current.setPreferredDegrees(filterUnlimited(parseFlexibleList(bossCfg.getDegree())));
@@ -1968,7 +1972,7 @@ public class PreferenceProfileService {
                 .unseenWarnDays(warnDays)
                 .unseenDemoteDays(demoteDays)
                 .syncWithBossConfig(syncFlag)
-                .preferredIndustries(filterUnlimited(cleanStringList(req != null && req.getPreferredIndustries() != null ? req.getPreferredIndustries() : base.getPreferredIndustries())))
+                .preferredIndustries(filterUnlimited(splitAndCleanTagList(req != null && req.getPreferredIndustries() != null ? req.getPreferredIndustries() : base.getPreferredIndustries())))
                 .preferredScales(filterUnlimited(cleanStringList(req != null && req.getPreferredScales() != null ? req.getPreferredScales() : base.getPreferredScales())))
                 .preferredStages(filterUnlimited(cleanStringList(req != null && req.getPreferredStages() != null ? req.getPreferredStages() : base.getPreferredStages())))
                 .preferredDegrees(filterUnlimited(cleanStringList(req != null && req.getPreferredDegrees() != null ? req.getPreferredDegrees() : base.getPreferredDegrees())))
@@ -2023,7 +2027,7 @@ public class PreferenceProfileService {
             canonical.put("homeCity", dto.getHomeCity() != null ? dto.getHomeCity().trim() : "");
             canonical.put("preferredDistricts", splitAndCleanTagList(dto.getPreferredDistricts()));
             canonical.put("remotePreference", dto.getRemotePreference() != null ? dto.getRemotePreference() : "ANY");
-            canonical.put("preferredIndustries", filterUnlimited(cleanStringList(dto.getPreferredIndustries())));
+            canonical.put("preferredIndustries", filterUnlimited(splitAndCleanTagList(dto.getPreferredIndustries())));
             canonical.put("preferredScales", filterUnlimited(cleanStringList(dto.getPreferredScales())));
             canonical.put("preferredStages", filterUnlimited(cleanStringList(dto.getPreferredStages())));
             canonical.put("preferredDegrees", filterUnlimited(cleanStringList(dto.getPreferredDegrees())));
