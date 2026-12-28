@@ -18,6 +18,8 @@ export type FeedbackReasonCode =
 export interface FeedbackPromptPayload {
   platform: string
   jobId?: number | null
+  jobIds?: number[]
+  batchCount?: number
   jobKey?: string | null
   trackId?: number | null
   actionType: FeedbackActionType
@@ -26,6 +28,7 @@ export interface FeedbackPromptPayload {
 }
 
 const FEEDBACK_EVENT_NAME = 'zeqi:job-feedback-prompt'
+const FEEDBACK_DISMISS_EVENT_NAME = 'zeqi:job-feedback-dismiss'
 
 const REASON_PILLS: Array<{ code: FeedbackReasonCode; shortLabel: string }> = [
   { code: 'SALARY_LOW', shortLabel: '薪资偏低' },
@@ -39,6 +42,11 @@ const REASON_PILLS: Array<{ code: FeedbackReasonCode; shortLabel: string }> = [
 export function emitJobFeedbackPrompt(payload: FeedbackPromptPayload) {
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent<FeedbackPromptPayload>(FEEDBACK_EVENT_NAME, { detail: payload }))
+}
+
+export function dismissJobFeedbackPrompt() {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(FEEDBACK_DISMISS_EVENT_NAME))
 }
 
 export default function FeedbackReasonToast() {
@@ -69,9 +77,19 @@ export default function FeedbackReasonToast() {
       setSubmittingCode(null)
       setActive(custom.detail)
     }
+    const dismissHandler = () => {
+      promptIdRef.current++
+      clearTimer()
+      setError(null)
+      setSavedLabel(null)
+      setSubmittingCode(null)
+      setActive(null)
+    }
     window.addEventListener(FEEDBACK_EVENT_NAME, handler)
+    window.addEventListener(FEEDBACK_DISMISS_EVENT_NAME, dismissHandler)
     return () => {
       window.removeEventListener(FEEDBACK_EVENT_NAME, handler)
+      window.removeEventListener(FEEDBACK_DISMISS_EVENT_NAME, dismissHandler)
       clearTimer()
     }
   }, [clearTimer])
@@ -95,21 +113,38 @@ export default function FeedbackReasonToast() {
     const promptId = promptIdRef.current
     setError(null)
     setSubmittingCode(pill.code)
+    const batchJobIds = Array.isArray(active.jobIds)
+      ? active.jobIds.filter((id): id is number => typeof id === 'number' && id > 0)
+      : []
+    const isBatch = batchJobIds.length > 0
     try {
-      const res = await fetch(`${API_BASE}/api/scoring/feedback`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          platform: active.platform || 'boss',
-          jobId: active.jobId ?? null,
-          jobKey: active.jobKey ?? null,
-          trackId: active.trackId ?? null,
-          actionType: active.actionType,
-          reasonCode: pill.code,
-          companyName: active.companyName ?? null,
-          jobName: active.jobName ?? null,
-        }),
-      })
+      const res = await fetch(
+        isBatch ? `${API_BASE}/api/scoring/feedback/batch` : `${API_BASE}/api/scoring/feedback`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            isBatch
+              ? {
+                  platform: active.platform || 'boss',
+                  jobIds: batchJobIds,
+                  trackId: active.trackId ?? null,
+                  actionType: active.actionType,
+                  reasonCode: pill.code,
+                }
+              : {
+                  platform: active.platform || 'boss',
+                  jobId: active.jobId ?? null,
+                  jobKey: active.jobKey ?? null,
+                  trackId: active.trackId ?? null,
+                  actionType: active.actionType,
+                  reasonCode: pill.code,
+                  companyName: active.companyName ?? null,
+                  jobName: active.jobName ?? null,
+                }
+          ),
+        }
+      )
       const data = await res.json().catch(() => ({}))
       if (promptId !== promptIdRef.current) return
       if (res.ok && data.success) {
@@ -126,8 +161,14 @@ export default function FeedbackReasonToast() {
 
   if (!active) return null
 
+  const batchTotal = Array.isArray(active.jobIds) && active.jobIds.length > 0
+    ? (active.batchCount ?? active.jobIds.length)
+    : 0
+  const isBatch = batchTotal > 0
   const titleSubject =
-    active.actionType === 'BLACKLIST_COMPANY'
+    isBatch
+      ? `共 ${batchTotal} 个岗位`
+      : active.actionType === 'BLACKLIST_COMPANY'
       ? active.companyName || '该公司'
       : active.jobName || active.companyName || '该岗位'
 
@@ -147,12 +188,20 @@ export default function FeedbackReasonToast() {
           <div className="min-w-0">
             <div className="text-xs font-semibold text-foreground truncate">
               {savedLabel ? (
-                <>已记录原因「{savedLabel}」</>
+                <>
+                  {isBatch
+                    ? `已为 ${batchTotal} 个岗位补充原因「${savedLabel}」`
+                    : `已记录原因「${savedLabel}」`}
+                </>
               ) : (
                 <>
-                  {active.actionType === 'BLACKLIST_COMPANY' ? '顺手标记拉黑原因' : '顺手标记忽略原因'}
-                  {!privacyMode && titleSubject ? (
-                    <span className="ml-1 font-normal text-muted-foreground privacy-mask">
+                  {active.actionType === 'BLACKLIST_COMPANY'
+                    ? '顺手标记拉黑原因'
+                    : isBatch
+                    ? '顺手标记本次批量忽略原因'
+                    : '顺手标记忽略原因'}
+                  {titleSubject && (isBatch || !privacyMode) ? (
+                    <span className={`ml-1 font-normal text-muted-foreground ${isBatch ? '' : 'privacy-mask'}`}>
                       · {titleSubject}
                     </span>
                   ) : null}
@@ -162,6 +211,8 @@ export default function FeedbackReasonToast() {
             <div className="text-[11px] text-muted-foreground mt-0.5">
               {savedLabel
                 ? '将汇总到「求职意向 → 常拒特征洞察」辅助优化筛选条件'
+                : active.actionType === 'IGNORE'
+                ? '已自动计入忽略特征，点选 1 个标签可进一步细分原因（不选也会自动关闭）'
                 : '点选 1 个标签即可，不选也会自动关闭，不打断浏览'}
             </div>
           </div>

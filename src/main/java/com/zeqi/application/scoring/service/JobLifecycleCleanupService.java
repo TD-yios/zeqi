@@ -80,6 +80,9 @@ public class JobLifecycleCleanupService {
     private PendingQueueCountService pendingQueueCountService;
 
     @Autowired(required = false)
+    private JobFeedbackService jobFeedbackService;
+
+    @Autowired(required = false)
     private BossService bossService;
 
     @Autowired(required = false)
@@ -133,6 +136,10 @@ public class JobLifecycleCleanupService {
         this.liepinService = liepinService;
         this.job51Service = job51Service;
         this.wpinService = wpinService;
+    }
+
+    public void setJobFeedbackServiceForTesting(JobFeedbackService jobFeedbackService) {
+        this.jobFeedbackService = jobFeedbackService;
     }
 
     @Data
@@ -219,6 +226,10 @@ public class JobLifecycleCleanupService {
         private Integer olderThanDays;
         /** 可选：仅限定某个求职岗位方向 */
         private Long trackId;
+        /** 可选：批量主动忽略时一并记录的筛选原因码（缺省记为 UNSPECIFIED） */
+        private String reasonCode;
+        /** 可选：批量主动忽略时的补充说明 */
+        private String reasonNote;
         /** 默认 true：自动跳过已投递岗位 */
         private Boolean excludeDelivered;
         /** 默认 true：自动跳过跟进中 / 面试 / Offer 岗位 */
@@ -532,6 +543,19 @@ public class JobLifecycleCleanupService {
                 if (pendingQueueCountService != null) {
                     pendingQueueCountService.invalidate(normPlatform);
                 }
+                if (jobFeedbackService != null) {
+                    Set<Long> restoredSet = new HashSet<>(restoredIds);
+                    List<Long> unignoredIds = restoreStates.stream()
+                            .filter(s -> s != null && s.id() != null && restoredSet.contains(s.id())
+                                    && s.userIgnored() == 0
+                                    && (s.appliedUserIgnored() == null || Integer.valueOf(1).equals(s.appliedUserIgnored())))
+                            .map(SqlPlatformTableHelper.PriorObservationState::id)
+                            .distinct()
+                            .toList();
+                    if (!unignoredIds.isEmpty()) {
+                        jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, unignoredIds, null);
+                    }
+                }
                 rescoreAffectedCompanies(normPlatform, restoredIds, Map.of());
             }
             return BatchObservationStatusResponse.builder()
@@ -649,6 +673,27 @@ public class JobLifecycleCleanupService {
         if (!updatedIds.isEmpty()) {
             if (pendingQueueCountService != null) {
                 pendingQueueCountService.invalidate(normPlatform);
+            }
+            if (jobFeedbackService != null && MODE_IDS.equals(mode)) {
+                try {
+                    if (BossService.OBS_IGNORED.equals(requestedStatus)) {
+                        String effectiveReason = (req != null && req.getReasonCode() != null && !req.getReasonCode().isBlank())
+                                ? req.getReasonCode()
+                                : JobFeedbackService.REASON_UNSPECIFIED;
+                        jobFeedbackService.recordFeedbackBatch(JobFeedbackService.BatchFeedbackRecordRequest.builder()
+                                .platform(normPlatform)
+                                .jobIds(updatedIds)
+                                .trackId(req != null ? req.getTrackId() : null)
+                                .actionType(JobFeedbackService.ACTION_IGNORE)
+                                .reasonCode(effectiveReason)
+                                .reasonNote(req != null ? req.getReasonNote() : null)
+                                .build());
+                    } else if (BossService.OBS_ACTIVE.equals(requestedStatus)) {
+                        jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, updatedIds, null);
+                    }
+                } catch (Exception e) {
+                    log.debug("批量更新岗位状态后的筛选反馈同步失败（忽略）: {}", e.getMessage());
+                }
             }
             try {
                 List<BossJobDataEntity> affectedJobs = new ArrayList<>();

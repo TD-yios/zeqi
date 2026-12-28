@@ -2385,6 +2385,201 @@ class ScoringPhase1ATest {
                 "jdComplete=false 的摘要记录在默认本地重评时不得误触发学历硬红线");
     }
 
+    @Test
+    void hideBlacklistedSeparatesGlobalBlacklistFromOtherRedlinesAndRestoresImmediatelyWhenUnblocked() {
+        LocalDateTime now = LocalDateTime.now();
+
+        BossJobDataEntity normalJob = new BossJobDataEntity();
+        normalJob.setId(1L);
+        normalJob.setEncryptId("j1");
+        normalJob.setEncryptUserId("u1");
+        normalJob.setCompanyName("晴岚科技");
+        normalJob.setJobName("Linux运维工程师");
+        normalJob.setSalary("20-28K");
+        normalJob.setJobDescription("负责云原生集群自动化运维");
+        normalJob.setDeliveryStatus("未投递");
+        normalJob.setObservationStatus(BossService.OBS_ACTIVE);
+        normalJob.setLastSeenAt(now);
+
+        BossJobDataEntity contentBlackJob = new BossJobDataEntity();
+        contentBlackJob.setId(2L);
+        contentBlackJob.setEncryptId("j2");
+        contentBlackJob.setEncryptUserId("u2");
+        contentBlackJob.setCompanyName("海风信息");
+        contentBlackJob.setJobName("网络运维工程师");
+        contentBlackJob.setSalary("18-24K");
+        contentBlackJob.setJobDescription("长期客户现场驻场外包服务");
+        contentBlackJob.setDeliveryStatus("未投递");
+        contentBlackJob.setObservationStatus(BossService.OBS_ACTIVE);
+        contentBlackJob.setLastSeenAt(now);
+
+        BossJobDataEntity otherVetoJob = new BossJobDataEntity();
+        otherVetoJob.setId(3L);
+        otherVetoJob.setEncryptId("j3");
+        otherVetoJob.setEncryptUserId("u3");
+        otherVetoJob.setCompanyName("低薪小厂");
+        otherVetoJob.setJobName("运维助理");
+        otherVetoJob.setSalary("5-7K");
+        otherVetoJob.setJobDescription("日常办公网络维护");
+        otherVetoJob.setDeliveryStatus("未投递");
+        otherVetoJob.setObservationStatus(BossService.OBS_ACTIVE);
+        otherVetoJob.setLastSeenAt(now);
+
+        BossJobDataEntity trackedBlackJob = new BossJobDataEntity();
+        trackedBlackJob.setId(4L);
+        trackedBlackJob.setEncryptId("j4");
+        trackedBlackJob.setEncryptUserId("u4");
+        trackedBlackJob.setCompanyName("已拉黑公司");
+        trackedBlackJob.setJobName("系统工程师");
+        trackedBlackJob.setSalary("20-25K");
+        trackedBlackJob.setJobDescription("内部系统维护");
+        trackedBlackJob.setDeliveryStatus("已投递");
+        trackedBlackJob.setObservationStatus(BossService.OBS_ACTIVE);
+        trackedBlackJob.setLastSeenAt(now);
+
+        BossService boss = mock(BossService.class);
+        when(boss.listAllBossJobs()).thenReturn(List.of(normalJob, contentBlackJob, otherVetoJob, trackedBlackJob));
+        java.util.concurrent.atomic.AtomicReference<BossService.BlacklistSnapshot> blacklistRef =
+                new java.util.concurrent.atomic.AtomicReference<>(new BossService.BlacklistSnapshot(
+                        Set.of("已拉黑公司"), Set.of(), Set.of("驻场外包"), Set.of(), 1L));
+        when(boss.getBlacklistVersion()).thenAnswer(inv -> blacklistRef.get().version());
+        when(boss.loadLiveBlacklistSnapshot()).thenAnswer(inv -> blacklistRef.get());
+
+        PreferenceProfileService profiles = mock(PreferenceProfileService.class);
+        when(profiles.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .scoringRevision(1L)
+                .profileInputHash("profile")
+                .unseenWarnDays(7)
+                .unseenDemoteDays(14)
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        JobEvaluationEntity pre1 = new JobEvaluationEntity();
+        pre1.setJobKey(BossService.buildBossJobKey(normalJob));
+        pre1.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre1.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre1.setProfileInputHash("profile");
+        pre1.setScoringRevision(1L);
+        pre1.setTotalScore(82.0);
+        pre1.setSubjectiveScore(80.0);
+        pre1.setObjectiveScore(84.0);
+        pre1.setGrade("A");
+        pre1.setVetoTriggered(0);
+
+        JobEvaluationEntity pre2 = new JobEvaluationEntity();
+        pre2.setJobKey(BossService.buildBossJobKey(contentBlackJob));
+        pre2.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre2.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre2.setProfileInputHash("profile");
+        pre2.setScoringRevision(1L);
+        pre2.setTotalScore(76.0);
+        pre2.setSubjectiveScore(76.0);
+        pre2.setObjectiveScore(76.0);
+        pre2.setGrade("D");
+        pre2.setVetoTriggered(1);
+        pre2.setVetoReasonsJson("[\"命中岗位正文黑名单（驻场外包）\"]");
+
+        JobEvaluationEntity pre3 = new JobEvaluationEntity();
+        pre3.setJobKey(BossService.buildBossJobKey(otherVetoJob));
+        pre3.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre3.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre3.setProfileInputHash("profile");
+        pre3.setScoringRevision(1L);
+        pre3.setTotalScore(42.0);
+        pre3.setGrade("D");
+        pre3.setVetoTriggered(1);
+        pre3.setVetoReasonsJson("[\"薪资低于硬底线\"]");
+
+        JobEvaluationEntity pre4 = new JobEvaluationEntity();
+        pre4.setJobKey(BossService.buildBossJobKey(trackedBlackJob));
+        pre4.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+        pre4.setPromptVersion(PreScreenScoringService.PRE_SCREEN_VERSION);
+        pre4.setProfileInputHash("profile");
+        pre4.setScoringRevision(1L);
+        pre4.setTotalScore(74.0);
+        pre4.setGrade("D");
+        pre4.setVetoTriggered(1);
+        pre4.setVetoReasonsJson("[\"命中公司黑名单（已拉黑公司）\"]");
+
+        JobEvaluationMapper evalMapper = mock(JobEvaluationMapper.class);
+        when(evalMapper.selectList(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> q = inv.getArgument(0);
+            q.getSqlSegment();
+            return q.getParamNameValuePairs().containsValue(ScoringModels.STAGE_AI_DEEP)
+                    ? List.of() : List.of(pre1, pre2, pre3, pre4);
+        });
+
+        var trackerSvc = mock(com.zeqi.application.scoring.service.ApplicationTrackerService.class);
+        when(trackerSvc.loadTrackerMap(ScoringModels.PLATFORM_BOSS)).thenReturn(Map.of(
+                BossService.buildBossJobKey(trackedBlackJob),
+                com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto.builder()
+                        .stage(com.zeqi.application.scoring.service.ApplicationTrackerService.STAGE_INTERVIEWING)
+                        .build()
+        ));
+
+        BossRecommendationService service = new BossRecommendationService(
+                boss, profiles, mock(PreScreenScoringService.class), evalMapper);
+        ReflectionTestUtils.setField(service, "applicationTrackerService", trackerSvc);
+
+        // 1. 默认开启 hideBlacklisted=true、hideVetoed=false：隐藏 #2/#4，保留正常岗 #1 与非黑名单红线岗 #3
+        RecommendationPagedResult hiddenDefault = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, true, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        assertEquals(2L, hiddenDefault.getTotal());
+        assertEquals(2L, hiddenDefault.getBlacklistedHiddenCount());
+        assertEquals(1L, hiddenDefault.getGradeCounts().get("A"));
+        assertEquals(1L, hiddenDefault.getGradeCounts().get("D"), "非黑名单 D 级红线岗 #3 仍应可见并计入 D 级");
+        assertEquals(1L, hiddenDefault.getTrackedCount(), "投后跟进计数应保留已跟进岗位，方便点进跟进中查看");
+        assertEquals(List.of(1L, 3L), hiddenDefault.getItems().stream().map(RecommendationItemDto::getId).toList());
+
+        // 2. 开启「显示黑名单岗位」(hideBlacklisted=false)：4 个岗位全部显示，隐藏计数归零
+        RecommendationPagedResult shownAll = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, false, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        assertEquals(4L, shownAll.getTotal());
+        assertEquals(0L, shownAll.getBlacklistedHiddenCount());
+        assertEquals(3L, shownAll.getGradeCounts().get("D"));
+
+        // 3. 同时开启 hideVetoed=true 与 hideBlacklisted=true：所有 D 级均由 hideVetoed 隐藏，blacklistedHiddenCount 为 0
+        RecommendationPagedResult hideAllRedlines = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", true, true, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        assertEquals(1L, hideAllRedlines.getTotal());
+        assertEquals(0L, hideAllRedlines.getBlacklistedHiddenCount());
+
+        // 4. 在「跟进中」视图下即使 hideBlacklisted=true 也不隐藏已跟进岗位 #4
+        RecommendationPagedResult trackedView = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, true, false, false, false, false,
+                "score", 1, 20, null, null, "TRACKED", null, null, null, null, null, false, null, null);
+        assertEquals(1L, trackedView.getTotal());
+        assertEquals(0L, trackedView.getBlacklistedHiddenCount());
+        assertEquals(4L, trackedView.getItems().getFirst().getId());
+
+        // 5. 仅筛选 S 级时，不把 D 级黑名单岗计入可展开提示数
+        RecommendationPagedResult gradeSOnly = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                List.of("S"), "DEFAULT", false, true, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        assertEquals(0L, gradeSOnly.getTotal());
+        assertEquals(0L, gradeSOnly.getBlacklistedHiddenCount());
+
+        // 6. 从全局黑名单移除「驻场外包」后，无需重新采集，#2 立即恢复显示与真实评级
+        blacklistRef.set(new BossService.BlacklistSnapshot(
+                Set.of("已拉黑公司"), Set.of(), Set.of(), Set.of(), 2L));
+        RecommendationPagedResult afterUnblock = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "DEFAULT", false, true, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        assertEquals(3L, afterUnblock.getTotal());
+        assertEquals(1L, afterUnblock.getBlacklistedHiddenCount());
+        assertTrue(afterUnblock.getItems().stream().anyMatch(it -> Long.valueOf(2L).equals(it.getId())
+                && !"D".equals(it.getPreScreen().getGrade())));
+    }
+
     private JobEvaluationMapper createInMemoryEvaluationMapper(
             Map<String, JobEvaluationEntity> store,
             AtomicLong idGen

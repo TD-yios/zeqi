@@ -11,7 +11,7 @@ import { Label } from "@/components/ui/label"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import PageHeader from "@/app/components/PageHeader"
 import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
-import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
+import { dismissJobFeedbackPrompt, emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { createTimeoutSignal, isImeSafeEnter } from "@/lib/utils"
 import { exportTextFile } from "@/lib/file-export"
 import BossGreetingConfirmModal, {
@@ -126,6 +126,7 @@ type PagedResult = {
   gradeCounts?: Record<string, number>
   unseenCount?: number
   ignoredCount?: number
+  blacklistedHiddenCount?: number
   aiDeepCount?: number
   trackedCount?: number
   interviewingCount?: number
@@ -224,6 +225,7 @@ const DEFAULT_EXTRA_COLS: ExtraColsState = {
 }
 
 const EXTRA_COLS_STORAGE_KEY = "boss_table_extra_cols_v1"
+const SHOW_BLACKLISTED_STORAGE_KEY = "zeqi:jobs:showBlacklisted"
 
 const DECISION_MAKER_HR_REGEX = /创始人|联合创始人|CEO|CTO|COO|VP|副总裁|总裁|总经理|总监|合伙人|技术负责人|研发负责人|部门负责人|技术经理|研发经理|主管/i
 
@@ -486,6 +488,8 @@ const AnalysisContent = memo(function AnalysisContent({
   const appliedIntentSeqRef = useRef<number>(externalGradesIntent?.seq ?? 0)
   const [observationFilter, setObservationFilter] = useState<"DEFAULT" | "ACTIVE_ONLY" | "UNSEEN_ONLY" | "IGNORED_ONLY" | "ALL">(externalGradesIntent?.observationFilter ?? "DEFAULT")
   const [hideVetoed, setHideVetoed] = useState(false)
+  const [showBlacklisted, setShowBlacklisted] = useState(false)
+  const [blacklistedHiddenCount, setBlacklistedHiddenCount] = useState(0)
   const [activeHrFilterRequested, setActiveHrOnly] = useState(false)
   const activeHrOnly = hasHrActiveStatus && activeHrFilterRequested
   const [freshOnly, setFreshOnly] = useState(false)
@@ -687,7 +691,7 @@ const AnalysisContent = memo(function AnalysisContent({
   const moreQuickPopoverRef = useRef<HTMLDivElement | null>(null)
   const [extraCols, setExtraCols] = useState<ExtraColsState>(DEFAULT_EXTRA_COLS)
 
-  // 从 localStorage 读取上次记住的补充列配置
+  // 从 localStorage 读取上次记住的补充列配置与黑名单岗位显隐偏好
   useEffect(() => {
     if (typeof window === "undefined") return
     try {
@@ -698,8 +702,19 @@ const AnalysisContent = memo(function AnalysisContent({
           setExtraCols({ ...DEFAULT_EXTRA_COLS, ...parsed })
         }
       }
+      const savedShowBlacklisted = window.localStorage.getItem(SHOW_BLACKLISTED_STORAGE_KEY)
+      if (savedShowBlacklisted === "true") {
+        setShowBlacklisted(true)
+      }
     } catch {}
   }, [])
+
+  const updateShowBlacklisted = (checked: boolean) => {
+    setShowBlacklisted(checked)
+    try {
+      window.localStorage.setItem(SHOW_BLACKLISTED_STORAGE_KEY, checked ? "true" : "false")
+    } catch {}
+  }
 
   const updateExtraCol = (key: keyof ExtraColsState, checked: boolean) => {
     setExtraCols((prev) => {
@@ -850,6 +865,7 @@ const AnalysisContent = memo(function AnalysisContent({
     observationFilter,
     selectedGrades,
     hideVetoed,
+    showBlacklisted,
     activeHrOnly,
     freshOnly,
     changedOnly,
@@ -873,6 +889,7 @@ const AnalysisContent = memo(function AnalysisContent({
     observationFilter,
     selectedGrades,
     hideVetoed,
+    showBlacklisted,
     activeHrOnly,
     freshOnly,
     changedOnly,
@@ -903,7 +920,7 @@ const AnalysisContent = memo(function AnalysisContent({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterHeadhunter, statusesKey, sourceKeyword, sourceFilter, viewMode,
-    gradesKey, observationFilter, hideVetoed, activeHrOnly, freshOnly, changedOnly, aiAnalyzedOnly, trackerFilter, selectedTrackId,
+    gradesKey, observationFilter, hideVetoed, showBlacklisted, activeHrOnly, freshOnly, changedOnly, aiAnalyzedOnly, trackerFilter, selectedTrackId,
     soeRecruitmentType, soeEntryType, soeMajorFilter, soeUnexpiredOnly])
 
   // 切换列表排序或更新常驻点时仅重拉岗位列表，不触发行情大盘图表冗余刷新
@@ -1000,6 +1017,7 @@ const AnalysisContent = memo(function AnalysisContent({
     params.set("observationFilter", view.observationFilter)
     if (view.selectedGrades.length) params.set("grades", view.selectedGrades.join(","))
     if (view.hideVetoed) params.set("hideVetoed", "true")
+    if (!view.showBlacklisted) params.set("hideBlacklisted", "true")
     if (view.activeHrOnly) params.set("activeHrOnly", "true")
     if (view.freshOnly) params.set("freshOnly", "true")
     if (view.changedOnly) params.set("changedOnly", "true")
@@ -1041,6 +1059,7 @@ const AnalysisContent = memo(function AnalysisContent({
       if (data.gradeCounts) setGradeCounts(data.gradeCounts)
       setUnseenCount(data.unseenCount || 0)
       setIgnoredCount(data.ignoredCount || 0)
+      setBlacklistedHiddenCount(data.blacklistedHiddenCount || 0)
       setAiDeepCount(data.aiDeepCount || 0)
       setTrackedCount(data.trackedCount || 0)
       setInterviewingCount(data.interviewingCount || 0)
@@ -1204,7 +1223,10 @@ const AnalysisContent = memo(function AnalysisContent({
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${job.id}/observation-status`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       if (data.success) {
@@ -1289,6 +1311,7 @@ const AnalysisContent = memo(function AnalysisContent({
           mode: "IDS",
           status: targetStatus,
           ids: targetIds,
+          trackId: selectedTrackId ?? null,
         }),
       })
       const data = await res.json().catch(() => null)
@@ -1301,6 +1324,17 @@ const AnalysisContent = memo(function AnalysisContent({
       const affectedSet = new Set(affectedIds)
       if (affectedIds.length > 0) {
         setSelectedIds((ids) => ids.filter((id) => !affectedSet.has(id)))
+        if (targetStatus === "IGNORED") {
+          emitJobFeedbackPrompt({
+            platform,
+            jobIds: affectedIds,
+            batchCount: affectedIds.length,
+            trackId: selectedTrackId ?? null,
+            actionType: "IGNORE",
+          })
+        } else if (targetStatus === "ACTIVE") {
+          dismissJobFeedbackPrompt()
+        }
         if (showJobs) await loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
         if (showCharts) triggerChartsRefresh(latestViewRef.current.filters)
         if (externalDrawerJob && affectedSet.has(externalDrawerJob.id)) {
@@ -1384,6 +1418,7 @@ const AnalysisContent = memo(function AnalysisContent({
         setActionNotice({ success: false, text: data?.message || "撤销失败，请到「已忽略/关闭」手动恢复" })
         return
       }
+      dismissJobFeedbackPrompt()
       setActionNotice({
         success: true,
         text: data.message || `已撤销并恢复 ${data.affectedCount ?? ids.length} 个岗位`,
@@ -2387,6 +2422,7 @@ const AnalysisContent = memo(function AnalysisContent({
       baseParams.set("observationFilter", view.observationFilter)
       if (view.selectedGrades.length) baseParams.set("grades", view.selectedGrades.join(","))
       if (view.hideVetoed) baseParams.set("hideVetoed", "true")
+      if (!view.showBlacklisted) baseParams.set("hideBlacklisted", "true")
       if (view.activeHrOnly) baseParams.set("activeHrOnly", "true")
       if (view.freshOnly) baseParams.set("freshOnly", "true")
       if (view.changedOnly) baseParams.set("changedOnly", "true")
@@ -3458,6 +3494,7 @@ const AnalysisContent = memo(function AnalysisContent({
             {(() => {
               const moreQuickActiveCount =
                 (hideVetoed ? 1 : 0) +
+                (showBlacklisted ? 1 : 0) +
                 (aiAnalyzedOnly ? 1 : 0) +
                 (activeHrOnly ? 1 : 0) +
                 (freshOnly ? 1 : 0) +
@@ -3822,6 +3859,24 @@ const AnalysisContent = memo(function AnalysisContent({
             </div>
               )
             })()}
+
+            {!showBlacklisted && !hideVetoed && blacklistedHiddenCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-white/10 bg-slate-50/80 dark:bg-white/[0.04] px-3 py-1.5 text-xs text-muted-foreground">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <EyeOff className="h-3.5 w-3.5 text-slate-400 shrink-0" />
+                  <span>
+                    已自动隐藏 <strong className="font-semibold text-foreground tabular-nums">{blacklistedHiddenCount}</strong> 个命中全局黑名单的岗位（数据仍保留在本地库，解除黑名单后自动恢复）
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => updateShowBlacklisted(true)}
+                  className="font-medium text-primary hover:underline cursor-pointer shrink-0"
+                >
+                  显示黑名单岗位
+                </button>
+              </div>
+            )}
 
             {/* Phase 3：AI 深度分析队列（有进行中/排队或未忽略的失败任务时展示；队列空闲时支持关闭隐藏，有新失败自动恢复） */}
             {(() => {
@@ -4380,6 +4435,26 @@ const AnalysisContent = memo(function AnalysisContent({
                                     {platform === "soe" ? "立即拉取" : "增量快扫刷新"}
                                   </Button>
                                 )}
+                              </div>
+                            </>
+                          ) : !showBlacklisted && !hideVetoed && blacklistedHiddenCount > 0 ? (
+                            <>
+                              <p className="celadon-serif text-sm font-medium text-foreground/85">
+                                当前条件下的 {blacklistedHiddenCount} 个岗位均命中全局黑名单，已自动隐藏
+                              </p>
+                              <p className="text-xs text-muted-foreground max-w-md">
+                                命中黑名单的岗位仍保留在本地库中；如需核对是否误伤，可临时显示或前往「求职意向 → 黑名单」调整规则。
+                              </p>
+                              <div className="mt-1.5 flex flex-wrap items-center justify-center gap-2">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => updateShowBlacklisted(true)}
+                                  className="h-8 rounded-full px-4 text-xs"
+                                >
+                                  显示黑名单岗位（{blacklistedHiddenCount} 岗）
+                                </Button>
                               </div>
                             </>
                           ) : (
@@ -5736,6 +5811,18 @@ const AnalysisContent = memo(function AnalysisContent({
                 className="h-3.5 w-3.5 accent-rose-600"
               />
               <span>隐藏红线岗位 (D)</span>
+            </label>
+            <label
+              className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer"
+              title="默认隐藏命中全局黑名单（公司/职位/正文/招聘者）的岗位，勾选后恢复显示；若同时开启「隐藏红线岗位 (D)」，仍会被红线开关隐藏"
+            >
+              <input
+                type="checkbox"
+                checked={showBlacklisted}
+                onChange={(e) => updateShowBlacklisted(e.target.checked)}
+                className="h-3.5 w-3.5 accent-amber-600"
+              />
+              <span>显示黑名单岗位</span>
             </label>
             {hasHrActiveStatus && (
               <label className="flex items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-slate-100 dark:hover:bg-white/10 cursor-pointer">

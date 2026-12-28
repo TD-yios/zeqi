@@ -497,9 +497,49 @@ public class BossRecommendationService {
             boolean unexpiredOnly,
             GeoLocationService.GeoPoint distanceOrigin, String discoveryCursor
     ) {
+        return listWithDiscoveryCursor(
+                platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
+                filterHeadhunter, grades, observationFilter, hideVetoed, false, activeHrOnly, changedOnly, freshOnly,
+                aiAnalyzedOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
+                recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin, discoveryCursor
+        );
+    }
+
+    public RecommendationPagedResult listWithDiscoveryCursor(
+            String platform,
+            List<String> deliveryStatuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            boolean filterHeadhunter,
+            List<String> grades,
+            String observationFilter,
+            boolean hideVetoed,
+            boolean hideBlacklisted,
+            boolean activeHrOnly,
+            boolean changedOnly,
+            boolean freshOnly,
+            boolean aiAnalyzedOnly,
+            String sortBy,
+            int page,
+            int size,
+            String industry,
+            String sourceKeyword,
+            String trackerFilter,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String majorFilter,
+            boolean unexpiredOnly,
+            GeoLocationService.GeoPoint distanceOrigin, String discoveryCursor
+    ) {
         return listPlatformRecommendationsInternal(
                 platform, deliveryStatuses, location, experience, degree, minK, maxK, keyword,
-                filterHeadhunter, grades, observationFilter, hideVetoed, activeHrOnly, changedOnly, freshOnly,
+                filterHeadhunter, grades, observationFilter, hideVetoed, hideBlacklisted, activeHrOnly, changedOnly, freshOnly,
                 aiAnalyzedOnly, sortBy, page, size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
                 recruitmentType, entryType, majorFilter, unexpiredOnly, distanceOrigin,
                 null, null, null, null, true, discoveryCursor
@@ -520,7 +560,7 @@ public class BossRecommendationService {
     ) {
         return listPlatformRecommendationsInternal(
                 platform, List.of("未投递"), null, null, null, null, null, null,
-                false, null, "DEFAULT", true, false, false, false, false,
+                false, null, "DEFAULT", true, false, false, false, false, false,
                 "score", 1, Integer.MAX_VALUE, null, null, null, trackId, null,
                 null, null, null, false, null,
                 preloadedCanonicalJobs, preloadedTracks, preloadedTrackKeywords, preloadedProfile, false, null
@@ -540,6 +580,7 @@ public class BossRecommendationService {
             List<String> grades,
             String observationFilter,
             boolean hideVetoed,
+            boolean hideBlacklisted,
             boolean activeHrOnly,
             boolean changedOnly,
             boolean freshOnly,
@@ -687,6 +728,7 @@ public class BossRecommendationService {
         }
         long unseenCount = 0L;
         long ignoredCount = 0L;
+        long blacklistedHiddenCount = 0L;
         long aiDeepCount = 0L;
         long trackedCount = 0L;
         long interviewingCount = 0L;
@@ -764,11 +806,19 @@ public class BossRecommendationService {
             boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
             // 红线过滤（基于叠加了实时黑名单兜底的 preSummary 与 AI 复评红线）
+            boolean hitGlobalBlacklist = preSummary != null
+                    && preSummary.getVetoReasons() != null
+                    && preSummary.getVetoReasons().stream().anyMatch(BossRecommendationService::isBlacklistVetoReason);
             boolean effectiveVetoed = (preSummary != null && preSummary.isVetoTriggered())
                     || (ai != null && Integer.valueOf(1).equals(ai.getVetoTriggered()));
             if (hideVetoed && effectiveVetoed) {
                 continue;
             }
+            // 全局黑名单默认隐藏开关（独立于「隐藏红线岗位 (D)」，且在投后跟进与已忽略/关闭视图中不隐藏，确保已跟进或已忽略岗位可随时找回）
+            boolean suppressBlacklistedInView = hideBlacklisted
+                    && hitGlobalBlacklist
+                    && normTrackerFilter.isEmpty()
+                    && !"IGNORED_ONLY".equals(obsFilter);
 
             // 仅看近期活跃 HR 快捷筛选（与市场洞察大盘口径 100% 一致）
             if (activeHrOnly && !MarketInsightService.isActiveHrStatus(BossService.recentHrStatus(job, now))) {
@@ -803,7 +853,7 @@ public class BossRecommendationService {
             boolean visibleInCurrentView = !normTrackerFilter.isEmpty()
                     ? matchesTrackerFilter(tracker, normTrackerFilter)
                     : observationMatches;
-            if (visibleInCurrentView) {
+            if (visibleInCurrentView && !suppressBlacklistedInView) {
                 String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType());
                 if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(st)) {
                     sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED, 1L, Long::sum);
@@ -819,9 +869,9 @@ public class BossRecommendationService {
                 continue;
             }
 
-            if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus)) unseenCount++;
+            if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus) && !suppressBlacklistedInView) unseenCount++;
             if (userIgnored || platformClosed) ignoredCount++;
-            if (ai != null) aiDeepCount++;
+            if (ai != null && !suppressBlacklistedInView) aiDeepCount++;
 
             if (!"DEFAULT".equals(obsFilter) && !observationMatches) continue;
 
@@ -861,6 +911,14 @@ public class BossRecommendationService {
 
             // 仅显式勾选「仅看已研判」时排除未研判岗位；选择「AI 深度分 ↓」排序时保留全部岗位（已研判置顶，未研判按规则分排后），避免搜索静默变 0 岗。
             if (aiAnalyzedOnly && ai == null) {
+                continue;
+            }
+
+            // 命中全局黑名单且当前视图隐藏黑名单岗位时，不计入列表与等级计数，仅统计可一键显露的隐藏数量
+            if (suppressBlacklistedInView) {
+                if (gradeSet.isEmpty() || gradeSet.contains("D")) {
+                    blacklistedHiddenCount++;
+                }
                 continue;
             }
 
@@ -1015,6 +1073,7 @@ public class BossRecommendationService {
                 .gradeCounts(gradeCounts)
                 .unseenCount(unseenCount)
                 .ignoredCount(ignoredCount)
+                .blacklistedHiddenCount(blacklistedHiddenCount)
                 .aiDeepCount(aiDeepCount)
                 .trackedCount(trackedCount)
                 .interviewingCount(interviewingCount)

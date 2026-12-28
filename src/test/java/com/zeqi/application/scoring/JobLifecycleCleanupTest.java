@@ -953,4 +953,130 @@ class JobLifecycleCleanupTest {
         assertEquals("ACTIVE", jdbc.queryForObject("SELECT observation_status FROM boss_data WHERE id=2", String.class));
         verifySvc.shutdown();
     }
+
+    @Test
+    void batchAndSingleActiveIgnoreRecordsUnspecifiedFeedbackOnlyForUpdatedRowsAndRevokesOnUndo(@TempDir Path dir) {
+        SQLiteDataSource ds = createBossDb(dir, "ignore-feedback-loop.db");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        String fixedUpdatedAt = "2026-12-20T09:00:00";
+        LocalDateTime now = LocalDateTime.now();
+
+        jdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary, recruitment_status,
+                                       observation_status, user_ignored, user_archived, last_seen_at, search_keywords, source_type, updated_at)
+                VALUES
+                  (1, 'e1', 'u1', '甲司', '运维岗1', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', ?),
+                  (2, 'e2', 'u2', '乙司', '运维岗2', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', ?),
+                  (3, 'e3', 'u3', '丙司', '已停招岗', '15-20K', '停止招聘', 'CLOSED_CONFIRMED', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', ?),
+                  (4, 'e4', 'u4', '丁司', '久未见岗', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', ?)
+                """,
+                now.minusHours(1).toString(), fixedUpdatedAt,
+                now.minusHours(1).toString(), fixedUpdatedAt,
+                now.minusHours(1).toString(), fixedUpdatedAt,
+                now.minusDays(12).toString(), fixedUpdatedAt);
+
+        BossService bossService = newBossServiceWithDb(ds);
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder()
+                .unseenWarnDays(7).unseenDemoteDays(14).build());
+
+        // 用内存列表驱动 JobFeedbackMapper，验证真实 JobFeedbackService 与 JobLifecycleCleanupService 闭环
+        List<com.zeqi.application.scoring.entity.JobFeedbackEntity> fbStore = new ArrayList<>();
+        java.util.concurrent.atomic.AtomicLong fbSeq = new java.util.concurrent.atomic.AtomicLong(1);
+        com.zeqi.application.scoring.mapper.JobFeedbackMapper fbMapper =
+                Mockito.mock(com.zeqi.application.scoring.mapper.JobFeedbackMapper.class);
+        when(fbMapper.selectList(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> q = inv.getArgument(0);
+            q.getSqlSegment();
+            Map<String, Object> params = q.getParamNameValuePairs();
+            String jk = params.values().stream().filter(String.class::isInstance).map(String.class::cast)
+                    .filter(s -> s.contains(":")).findFirst().orElse(null);
+            Long tid = params.values().stream().filter(Long.class::isInstance).map(Long.class::cast)
+                    .findFirst().orElse(null);
+            if (jk == null) return new ArrayList<>(fbStore);
+            return fbStore.stream().filter(r -> jk.equals(r.getJobKey()) && Objects.equals(tid, r.getTrackId())).toList();
+        });
+        when(fbMapper.insert(any(com.zeqi.application.scoring.entity.JobFeedbackEntity.class))).thenAnswer(inv -> {
+            var e = (com.zeqi.application.scoring.entity.JobFeedbackEntity) inv.getArgument(0);
+            e.setId(fbSeq.getAndIncrement());
+            fbStore.add(e);
+            return 1;
+        });
+        when(fbMapper.updateById(any(com.zeqi.application.scoring.entity.JobFeedbackEntity.class))).thenReturn(1);
+        when(fbMapper.delete(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> q = inv.getArgument(0);
+            q.getSqlSegment();
+            Collection<Object> vals = q.getParamNameValuePairs().values();
+            int before = fbStore.size();
+            fbStore.removeIf(r -> JobFeedbackService.ACTION_IGNORE.equals(r.getActionType())
+                    && (vals.contains(r.getSourceRowId()) || vals.contains(r.getJobKey())));
+            return before - fbStore.size();
+        });
+
+        JobFeedbackService feedbackSvc = new JobFeedbackService(fbMapper, registry, profileSvc, null);
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+        cleanupSvc.setJobFeedbackServiceForTesting(feedbackSvc);
+
+        // 1. 批量忽略 [#1, #2, #3(已停招)]：仅 #1/#2 实际更新并写入 UNSPECIFIED 反馈，#3 不入账，updated_at 不变
+        var batchIgnore = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_IGNORED)
+                        .ids(List.of(1L, 2L, 3L))
+                        .trackId(5L)
+                        .build(), now);
+        assertEquals(List.of(1L, 2L), batchIgnore.getAffectedIds());
+        assertEquals(2, fbStore.size());
+        assertTrue(fbStore.stream().allMatch(r -> JobFeedbackService.REASON_UNSPECIFIED.equals(r.getReasonCode())
+                && Long.valueOf(5L).equals(r.getTrackId())));
+
+        // 2. 精确撤销（RESTORE_STATES）应同步清理刚写入的 2 条忽略反馈
+        var undoRes = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_RESTORE_STATES)
+                        .restoreStates(batchIgnore.getPreviousStates())
+                        .build(), now);
+        assertEquals(2, undoRes.getAffectedCount());
+        assertTrue(fbStore.isEmpty(), "撤销批量忽略必须清理刚写入的忽略反馈");
+
+        // 3. 模式 B 久未见软收起（STALE_ARCHIVED）与手动停招归档（CLOSED_CONFIRMED）均不得记入忽略反馈
+        var staleFold = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_STALE_UNSEEN)
+                        .olderThanDays(7)
+                        .build(), now);
+        assertEquals(List.of(4L), staleFold.getAffectedIds());
+        assertTrue(fbStore.isEmpty(), "久未见软收起不得写入忽略反馈");
+
+        var manualClose = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_CLOSED_CONFIRMED)
+                        .ids(List.of(2L))
+                        .build(), now);
+        assertEquals(List.of(2L), manualClose.getAffectedIds());
+        assertTrue(fbStore.isEmpty(), "手动确认停招不得写入忽略反馈");
+
+        // 4. 单个忽略（不传 reasonCode）也应自动记入 UNSPECIFIED，单个恢复为 ACTIVE 时撤销该反馈
+        var controller = new com.zeqi.application.scoring.controller.ScoringController(
+                profileSvc, null, null, null, null, null, null, null, null, null, null, null, null, null, registry);
+        ReflectionTestUtils.setField(controller, "jobFeedbackService", feedbackSvc);
+
+        var singleIgnoreResp = controller.updatePlatformJobObservationStatus(
+                "boss", 1L, Map.of("status", BossService.OBS_IGNORED, "trackId", "5"));
+        assertTrue(singleIgnoreResp.getStatusCode().is2xxSuccessful());
+        assertEquals(1, fbStore.size());
+        assertEquals(JobFeedbackService.REASON_UNSPECIFIED, fbStore.getFirst().getReasonCode());
+        assertEquals(Long.valueOf(5L), fbStore.getFirst().getTrackId());
+
+        var singleRestoreResp = controller.updatePlatformJobObservationStatus(
+                "boss", 1L, Map.of("status", BossService.OBS_ACTIVE));
+        assertTrue(singleRestoreResp.getStatusCode().is2xxSuccessful());
+        assertTrue(fbStore.isEmpty(), "单个恢复在招应撤销刚记录的忽略反馈");
+
+        // 5. 全程 updated_at 严禁修改
+        assertEquals(List.of(fixedUpdatedAt, fixedUpdatedAt, fixedUpdatedAt, fixedUpdatedAt),
+                jdbc.queryForList("SELECT updated_at FROM boss_data ORDER BY id", String.class));
+    }
 }

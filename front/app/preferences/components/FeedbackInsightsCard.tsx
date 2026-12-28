@@ -34,6 +34,7 @@ export interface FeedbackInsightsPayload {
   totalCount: number
   ignoreCount: number
   blacklistCount: number
+  unclassifiedCount?: number
   reasonDistribution: FeedbackReasonStat[]
   topIndustries: FeedbackNameCount[]
   topScales: FeedbackNameCount[]
@@ -97,6 +98,7 @@ export default function FeedbackInsightsCard({
   }, [fetchInsights, refreshSignal])
 
   const totalCount = insights?.totalCount ?? 0
+  const unclassifiedCount = insights?.unclassifiedCount ?? 0
   const topReason = insights?.reasonDistribution?.[0]
   const suggestions = insights?.suggestions ?? []
 
@@ -154,7 +156,7 @@ export default function FeedbackInsightsCard({
             <p className="text-xs text-muted-foreground mt-0.5 truncate">
               {totalCount === 0
                 ? '在岗位列表或 AI 参谋中忽略/拉黑岗位时顺手点选原因，这里会为你归纳常拒特征并生成透明可解释的筛选调优建议。'
-                : `累计记录 ${totalCount} 次筛选反馈（忽略 ${insights?.ignoreCount ?? 0} / 拉黑 ${insights?.blacklistCount ?? 0}）${topReason ? `，首要原因：${topReason.label}（${topReason.count} 次）` : ''}`}
+                : `累计记录 ${totalCount} 次筛选反馈（忽略 ${insights?.ignoreCount ?? 0} / 拉黑 ${insights?.blacklistCount ?? 0}${unclassifiedCount > 0 ? ` · 未标原因 ${unclassifiedCount}` : ''}）${topReason ? `，首要明确原因：${topReason.label}（${topReason.count} 次）` : ''}`}
             </p>
           </div>
         </div>
@@ -193,27 +195,38 @@ export default function FeedbackInsightsCard({
                 {/* 原因分布 */}
                 <div className="rounded-xl border border-border/65 bg-background/60 p-3.5 space-y-2.5">
                   <div className="text-xs font-semibold text-foreground">常拒原因分布</div>
-                  <div className="space-y-2">
-                    {(insights?.reasonDistribution ?? []).map((item) => {
-                      const pct = Math.max(4, Math.round(item.share * 100))
-                      return (
-                        <div key={item.code} className="space-y-1">
-                          <div className="flex items-center justify-between text-xs">
-                            <span className="text-foreground/85">{item.label}</span>
-                            <span className="tabular-nums text-muted-foreground">
-                              {item.count} 次（{Math.round(item.share * 100)}%）
-                            </span>
+                  {(insights?.reasonDistribution ?? []).length > 0 ? (
+                    <div className="space-y-2">
+                      {(insights?.reasonDistribution ?? []).map((item) => {
+                        const pct = Math.max(4, Math.round(item.share * 100))
+                        return (
+                          <div key={item.code} className="space-y-1">
+                            <div className="flex items-center justify-between text-xs">
+                              <span className="text-foreground/85">{item.label}</span>
+                              <span className="tabular-nums text-muted-foreground">
+                                {item.count} 次（{Math.round(item.share * 100)}%）
+                              </span>
+                            </div>
+                            <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
+                              <div
+                                className="h-full rounded-full bg-primary/75 transition-all"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
                           </div>
-                          <div className="h-1.5 w-full rounded-full bg-muted overflow-hidden">
-                            <div
-                              className="h-full rounded-full bg-primary/75 transition-all"
-                              style={{ width: `${pct}%` }}
-                            />
-                          </div>
-                        </div>
-                      )
-                    })}
-                  </div>
+                        )
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      暂无细分原因标签（已记录的未标原因忽略仍参与下方排雷词与画像分析）。
+                    </p>
+                  )}
+                  {unclassifiedCount > 0 && (insights?.reasonDistribution ?? []).length > 0 && (
+                    <p className="pt-1 text-[11px] text-muted-foreground border-t border-border/40">
+                      另有 {unclassifiedCount} 次忽略未标具体原因（不计入上方明确原因占比，但仍参与排雷词与画像分析）。
+                    </p>
+                  )}
                 </div>
 
                 {/* 常拒特征画像 */}

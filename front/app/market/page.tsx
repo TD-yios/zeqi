@@ -385,7 +385,10 @@ export default function CrossPlatformMarketPage() {
       const res = await fetch(`${API_BASE}/api/scoring/${drawerPlatform}/jobs/${job.id}/observation-status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       setActionNotice({
@@ -421,7 +424,10 @@ export default function CrossPlatformMarketPage() {
       const res = await fetch(`${API_BASE}/api/scoring/${drawerPlatform}/jobs/${job.id}/observation-status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       setActionNotice({

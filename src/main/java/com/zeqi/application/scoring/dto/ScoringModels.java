@@ -486,6 +486,7 @@ public final class ScoringModels {
         private Map<String, Long> gradeCounts;
         private long unseenCount;
         private long ignoredCount;
+        private long blacklistedHiddenCount;
         private long aiDeepCount;
         private long trackedCount;
         private long interviewingCount;

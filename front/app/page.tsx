@@ -996,7 +996,10 @@ export default function HomeOverviewPage() {
       const res = await fetch(`${API_BASE}/api/scoring/${norm}/jobs/${job.id}/observation-status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+        }),
       })
       const body = await res.json().catch(() => ({}))
       if (body.success) {

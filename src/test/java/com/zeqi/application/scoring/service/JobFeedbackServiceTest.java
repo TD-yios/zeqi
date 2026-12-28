@@ -884,6 +884,179 @@ class JobFeedbackServiceTest {
         assertTrue(belowFloor.isEmpty(), "未覆盖在招背景样本不足 MIN_BACKGROUND_JOBS 时不得生成建议: " + belowFloor);
     }
 
+    @Test
+    void unspecifiedFeedbackBatchUpgradesWithoutDowngradeAndRevokesOnUndo() {
+        List<JobFeedbackEntity> store = new ArrayList<>();
+        AtomicLong seq = new AtomicLong(1);
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        when(mapper.selectList(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> query = inv.getArgument(0);
+            query.getSqlSegment();
+            Map<String, Object> params = query.getParamNameValuePairs();
+            String jobKey = params.values().stream()
+                    .filter(String.class::isInstance).map(String.class::cast)
+                    .filter(s -> s.contains(":")).findFirst().orElse(null);
+            Long trackId = params.values().stream()
+                    .filter(Long.class::isInstance).map(Long.class::cast).findFirst().orElse(null);
+            return store.stream()
+                    .filter(row -> (jobKey == null || jobKey.equals(row.getJobKey()))
+                            && Objects.equals(trackId, row.getTrackId()))
+                    .toList();
+        });
+        when(mapper.insert(any(JobFeedbackEntity.class))).thenAnswer(inv -> {
+            JobFeedbackEntity e = inv.getArgument(0);
+            e.setId(seq.getAndIncrement());
+            store.add(e);
+            return 1;
+        });
+        when(mapper.updateById(any(JobFeedbackEntity.class))).thenReturn(1);
+        when(mapper.delete(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> query = inv.getArgument(0);
+            query.getSqlSegment();
+            Collection<Object> vals = query.getParamNameValuePairs().values();
+            int before = store.size();
+            store.removeIf(row -> JobFeedbackService.ACTION_IGNORE.equals(row.getActionType())
+                    && (vals.contains(row.getSourceRowId()) || vals.contains(row.getJobKey())));
+            return before - store.size();
+        });
+
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.getJobById(10L)).thenReturn(CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN).id(10L).jobKey("zhilian:j10").jobName("运维A").build());
+        when(adapter.getJobById(11L)).thenReturn(CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN).id(11L).jobKey("zhilian:j11").jobName("运维B").build());
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.find(ScoringModels.PLATFORM_ZHILIAN)).thenReturn(Optional.of(adapter));
+
+        JobFeedbackService service = new JobFeedbackService(mapper, registry, null, null);
+
+        // 1. 批量自动记入 UNSPECIFIED
+        int recorded = service.recordFeedbackBatch(JobFeedbackService.BatchFeedbackRecordRequest.builder()
+                .platform("zhilian")
+                .jobIds(List.of(10L, 11L, 10L))
+                .trackId(3L)
+                .actionType(JobFeedbackService.ACTION_IGNORE)
+                .reasonCode(JobFeedbackService.REASON_UNSPECIFIED)
+                .build());
+        assertEquals(2, recorded);
+        assertEquals(2, store.size());
+        assertTrue(store.stream().allMatch(r -> JobFeedbackService.REASON_UNSPECIFIED.equals(r.getReasonCode())));
+        assertTrue(store.stream().allMatch(r -> Long.valueOf(3L).equals(r.getTrackId())));
+
+        // 2. 10 分钟内补选明确原因 -> 原地升级，不新增重复行
+        int upgraded = service.recordFeedbackBatch(JobFeedbackService.BatchFeedbackRecordRequest.builder()
+                .platform("zhilian")
+                .jobIds(List.of(10L, 11L))
+                .trackId(3L)
+                .actionType(JobFeedbackService.ACTION_IGNORE)
+                .reasonCode(JobFeedbackService.REASON_ROLE_MISMATCH)
+                .build());
+        assertEquals(2, upgraded);
+        assertEquals(2, store.size());
+        assertTrue(store.stream().allMatch(r -> JobFeedbackService.REASON_ROLE_MISMATCH.equals(r.getReasonCode())));
+
+        // 3. 再次收到自动 UNSPECIFIED 不得把已选好的明确原因降级回 UNSPECIFIED
+        service.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                .platform("zhilian").jobId(10L).trackId(3L)
+                .actionType(JobFeedbackService.ACTION_IGNORE)
+                .reasonCode(JobFeedbackService.REASON_UNSPECIFIED)
+                .build());
+        assertEquals(JobFeedbackService.REASON_ROLE_MISMATCH, store.get(0).getReasonCode());
+
+        // 4. 撤销忽略 -> 清理近期忽略反馈
+        int revoked = service.revokeRecentIgnoreFeedback("zhilian", List.of(10L, 11L), LocalDateTime.now().minusMinutes(15));
+        assertEquals(2, revoked);
+        assertTrue(store.isEmpty());
+    }
+
+    @Test
+    void unspecifiedIgnoresExcludeFromReasonSharesButFeedKeywordSuggestionsWithHonestCopy() {
+        LocalDateTime now = LocalDateTime.now();
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        List<JobFeedbackEntity> feedbacks = new ArrayList<>();
+        List<CanonicalJob> jobs = new ArrayList<>();
+
+        // 2 条明确「薪资偏低」
+        for (int i = 1; i <= 2; i++) {
+            feedbacks.add(row((long) i, "zhilian", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_SALARY_LOW, "计算机软件", "100-499人", 8.0, now));
+        }
+        // 8 条未标原因（UNSPECIFIED）的批量忽略，含「高压电工」与「弱电」
+        for (int i = 3; i <= 10; i++) {
+            String key = "zhilian:k" + i;
+            JobFeedbackEntity fb = row((long) i, "zhilian", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_UNSPECIFIED, "计算机软件", "100-499人", 12.0, now);
+            fb.setJobKey(key);
+            feedbacks.add(fb);
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_ZHILIAN)
+                    .id((long) i)
+                    .jobKey(key)
+                    .jobName("运维工程师")
+                    .jobLabels(i <= 8 ? "[\"高压电工\",\"弱电\"]" : "[\"Linux\"]")
+                    .jobDescription(i <= 8 ? "需要高压电工证并负责弱电施工" : "常规服务器维护")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        // 1 条已收藏含「弱电」的正向保护样本
+        jobs.add(CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .id(50L).jobKey("zhilian:fav-1")
+                .jobName("弱电系统运维").jobDescription("负责弱电及网络维护")
+                .isPlatformFavorite(1).userIgnored(0).observationStatus("ACTIVE")
+                .lastSeenAt(now.minusDays(1)).build());
+        // 12 条在招对照样本
+        for (int i = 101; i <= 112; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_ZHILIAN)
+                    .id((long) i).jobKey("zhilian:bg-" + i)
+                    .jobName("Linux系统运维").jobDescription("负责Linux服务器与自动化运维")
+                    .userIgnored(0).observationStatus("ACTIVE")
+                    .lastSeenAt(now.minusDays(1)).build());
+        }
+        when(mapper.selectList(any())).thenReturn(feedbacks);
+
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
+        when(adapter.listAllJobs()).thenReturn(jobs);
+        PlatformJobAdapterRegistry reg = mock(PlatformJobAdapterRegistry.class);
+        when(reg.listAllAdapters()).thenReturn(List.of(adapter));
+        when(reg.find(ScoringModels.PLATFORM_ZHILIAN)).thenReturn(Optional.of(adapter));
+
+        PreferenceProfileService profileSvc = mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux"))
+                .excludeKeywords(List.of())
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        JobFeedbackService svc = new JobFeedbackService(mapper, reg, profileSvc, null);
+        JobFeedbackService.FeedbackInsightsDto insights = svc.getInsights(30, null);
+
+        assertEquals(10, insights.getTotalCount());
+        assertEquals(10, insights.getIgnoreCount());
+        assertEquals(8, insights.getUnclassifiedCount());
+        // 明确原因占比分母只计明确原因（2/2 = 100%），UNSPECIFIED 不得进入原因分布
+        assertEquals(1, insights.getReasonDistribution().size());
+        assertEquals(JobFeedbackService.REASON_SALARY_LOW, insights.getReasonDistribution().getFirst().getCode());
+        assertEquals(1.0, insights.getReasonDistribution().getFirst().getShare());
+
+        List<JobFeedbackService.TuningSuggestionDto> kwSugs = insights.getSuggestions().stream()
+                .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .toList();
+        List<String> terms = kwSugs.stream().map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue).toList();
+        assertTrue(terms.contains("高压电工"), "未标原因忽略样本应能驱动排雷词建议: " + terms);
+        assertFalse(terms.contains("弱电"), "未标原因样本仍须严守正向收藏零误伤保护");
+        JobFeedbackService.TuningSuggestionDto hv = kwSugs.stream()
+                .filter(s -> "高压电工".equals(s.getSuggestedValue()))
+                .findFirst().orElseThrow();
+        assertTrue(hv.getDetail().startsWith("近 30 天忽略的 8 个岗位中"),
+                "包含未标原因样本时文案不得冒充「因岗位方向或技能不符」: " + hv.getDetail());
+    }
+
     private static JobFeedbackEntity row(
             Long id, String platform, String action, String reason, String industry, String scale, Double salaryK, LocalDateTime at
     ) {

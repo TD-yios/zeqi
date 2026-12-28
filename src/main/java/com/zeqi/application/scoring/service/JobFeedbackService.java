@@ -40,6 +40,9 @@ public class JobFeedbackService {
     public static final String REASON_COMPANY_RISK = "COMPANY_RISK";
     public static final String REASON_THRESHOLD_MISMATCH = "THRESHOLD_MISMATCH";
     public static final String REASON_OTHER = "OTHER";
+    /** 用户主动忽略岗位但未点选细分原因时的自动占位码（不计入明确原因占比，但参与画像与共同排雷词分析） */
+    public static final String REASON_UNSPECIFIED = "UNSPECIFIED";
+    private static final long UNDO_REVOKE_WINDOW_MINUTES = 15L;
 
     public static final String SUGGEST_RAISE_HARD_FLOOR = "RAISE_HARD_FLOOR";
     public static final String SUGGEST_ADD_EXCLUDE_KEYWORD = "ADD_EXCLUDE_KEYWORD";
@@ -142,6 +145,19 @@ public class JobFeedbackService {
     @Builder
     @NoArgsConstructor
     @AllArgsConstructor
+    public static class BatchFeedbackRecordRequest {
+        private String platform;
+        private List<Long> jobIds;
+        private Long trackId;
+        private String actionType;
+        private String reasonCode;
+        private String reasonNote;
+    }
+
+    @Data
+    @Builder
+    @NoArgsConstructor
+    @AllArgsConstructor
     public static class ReasonStatDto {
         private String code;
         private String label;
@@ -181,6 +197,7 @@ public class JobFeedbackService {
         private int totalCount;
         private int ignoreCount;
         private int blacklistCount;
+        private int unclassifiedCount;
         private List<ReasonStatDto> reasonDistribution;
         private List<NameCountDto> topIndustries;
         private List<NameCountDto> topScales;
@@ -191,11 +208,18 @@ public class JobFeedbackService {
     public static String normalizeReasonCode(String raw) {
         if (raw == null || raw.isBlank()) return REASON_OTHER;
         String up = raw.trim().toUpperCase(Locale.ROOT);
+        if (REASON_UNSPECIFIED.equals(up)) return REASON_UNSPECIFIED;
         return REASON_LABELS.containsKey(up) ? up : REASON_OTHER;
     }
 
+    public static boolean isExplicitReason(String raw) {
+        return !REASON_UNSPECIFIED.equals(normalizeReasonCode(raw));
+    }
+
     public static String reasonLabel(String code) {
-        return REASON_LABELS.getOrDefault(normalizeReasonCode(code), "其他原因");
+        String normalized = normalizeReasonCode(code);
+        if (REASON_UNSPECIFIED.equals(normalized)) return "未标原因";
+        return REASON_LABELS.getOrDefault(normalized, "其他原因");
     }
 
     public static String normalizeActionType(String raw) {
@@ -251,7 +275,10 @@ public class JobFeedbackService {
                             .orderByDesc("id"));
             if (recent != null && !recent.isEmpty()) {
                 JobFeedbackEntity existing = recent.getFirst();
-                existing.setReasonCode(reasonCode);
+                // 避免后续自动补记的 UNSPECIFIED 覆盖用户已选好的明确原因；明确原因可就地升级 UNSPECIFIED 或改选旧原因
+                if (!REASON_UNSPECIFIED.equals(reasonCode) || !isExplicitReason(existing.getReasonCode())) {
+                    existing.setReasonCode(reasonCode);
+                }
                 if (reasonNote != null) existing.setReasonNote(reasonNote);
                 if (companyName != null && !isNonBlank(existing.getCompanyName())) existing.setCompanyName(companyName);
                 if (jobName != null && !isNonBlank(existing.getJobName())) existing.setJobName(jobName);
@@ -278,6 +305,87 @@ public class JobFeedbackService {
             entity.setCreatedAt(now);
             feedbackMapper.insert(entity);
             return entity;
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    /**
+     * 批量记录或就地升级一组岗位的忽略/筛选原因反馈（复用单条 10 分钟去重与单方向自动补全规则，绝不修改岗位 updated_at）。
+     */
+    public int recordFeedbackBatch(BatchFeedbackRecordRequest req) {
+        if (feedbackMapper == null || req == null || req.getJobIds() == null || req.getJobIds().isEmpty()) {
+            return 0;
+        }
+        Set<Long> uniqueIds = new LinkedHashSet<>();
+        for (Long id : req.getJobIds()) {
+            if (id != null && id > 0) {
+                uniqueIds.add(id);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return 0;
+        }
+        int savedCount = 0;
+        for (Long jobId : uniqueIds) {
+            JobFeedbackEntity saved = recordFeedback(FeedbackRecordRequest.builder()
+                    .platform(req.getPlatform())
+                    .jobId(jobId)
+                    .trackId(req.getTrackId())
+                    .actionType(req.getActionType())
+                    .reasonCode(req.getReasonCode())
+                    .reasonNote(req.getReasonNote())
+                    .build());
+            if (saved != null) {
+                savedCount++;
+            }
+        }
+        return savedCount;
+    }
+
+    /**
+     * 当用户撤销忽略或短时间内恢复岗位至在招状态时，清理近窗口内刚写入的忽略反馈，防止误点+撤销污染反馈统计与洞察。
+     */
+    public int revokeRecentIgnoreFeedback(String rawPlatform, Collection<Long> jobIds, LocalDateTime since) {
+        if (feedbackMapper == null || jobIds == null || jobIds.isEmpty()) {
+            return 0;
+        }
+        Set<Long> uniqueIds = new LinkedHashSet<>();
+        for (Long id : jobIds) {
+            if (id != null && id > 0) {
+                uniqueIds.add(id);
+            }
+        }
+        if (uniqueIds.isEmpty()) {
+            return 0;
+        }
+        String platform = safeNormalizePlatform(rawPlatform);
+        LocalDateTime cutoff = since != null ? since : LocalDateTime.now().minusMinutes(UNDO_REVOKE_WINDOW_MINUTES);
+        Set<String> jobKeys = new LinkedHashSet<>();
+        for (Long id : uniqueIds) {
+            CanonicalJob job = resolveCanonicalJob(platform, id, null);
+            if (job != null && isNonBlank(job.getJobKey())) {
+                jobKeys.add(job.getJobKey().trim());
+            } else {
+                jobKeys.add(platform + ":id:" + id);
+            }
+        }
+        ScoringWriteLock.LOCK.lock();
+        try {
+            QueryWrapper<JobFeedbackEntity> qw = new QueryWrapper<JobFeedbackEntity>()
+                    .eq("platform", platform)
+                    .eq("action_type", ACTION_IGNORE)
+                    .ge("created_at", cutoff)
+                    .and(w -> {
+                        w.in("source_row_id", uniqueIds);
+                        if (!jobKeys.isEmpty()) {
+                            w.or().in("job_key", jobKeys);
+                        }
+                    });
+            return feedbackMapper.delete(qw);
+        } catch (Exception e) {
+            log.debug("撤销近期忽略反馈失败（忽略）: {}", e.getMessage());
+            return 0;
         } finally {
             ScoringWriteLock.LOCK.unlock();
         }
@@ -318,6 +426,7 @@ public class JobFeedbackService {
         int total = rows.size();
         int ignoreCount = 0;
         int blacklistCount = 0;
+        int unclassifiedCount = 0;
         Map<String, Integer> reasonCounts = new LinkedHashMap<>();
         for (String code : REASON_LABELS.keySet()) {
             reasonCounts.put(code, 0);
@@ -337,7 +446,11 @@ public class JobFeedbackService {
             else ignoreCount++;
 
             String rc = normalizeReasonCode(row.getReasonCode());
-            reasonCounts.merge(rc, 1, Integer::sum);
+            if (REASON_UNSPECIFIED.equals(rc)) {
+                unclassifiedCount++;
+            } else {
+                reasonCounts.merge(rc, 1, Integer::sum);
+            }
 
             if (isNonBlank(row.getIndustry())) {
                 industryCounts.merge(row.getIndustry().trim(), 1, Integer::sum);
@@ -359,16 +472,20 @@ public class JobFeedbackService {
             }
         }
 
-        List<ReasonStatDto> reasonStats = reasonCounts.entrySet().stream()
-                .filter(e -> e.getValue() > 0)
-                .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
-                .map(e -> ReasonStatDto.builder()
-                        .code(e.getKey())
-                        .label(reasonLabel(e.getKey()))
-                        .count(e.getValue())
-                        .share(Math.round((e.getValue() * 1000.0) / total) / 1000.0)
-                        .build())
-                .toList();
+        // 未标原因样本（UNSPECIFIED）不计入明确原因占比，防止冲淡真实原因分布
+        int explicitReasonTotal = Math.max(0, total - unclassifiedCount);
+        List<ReasonStatDto> reasonStats = explicitReasonTotal <= 0
+                ? List.of()
+                : reasonCounts.entrySet().stream()
+                        .filter(e -> e.getValue() > 0)
+                        .sorted((a, b) -> Integer.compare(b.getValue(), a.getValue()))
+                        .map(e -> ReasonStatDto.builder()
+                                .code(e.getKey())
+                                .label(reasonLabel(e.getKey()))
+                                .count(e.getValue())
+                                .share(Math.round((e.getValue() * 1000.0) / explicitReasonTotal) / 1000.0)
+                                .build())
+                        .toList();
 
         List<NameCountDto> topIndustries = topN(industryCounts, 5);
         List<NameCountDto> topScales = topN(scaleCounts, 5);
@@ -394,6 +511,7 @@ public class JobFeedbackService {
                 .totalCount(total)
                 .ignoreCount(ignoreCount)
                 .blacklistCount(blacklistCount)
+                .unclassifiedCount(unclassifiedCount)
                 .reasonDistribution(reasonStats)
                 .topIndustries(topIndustries)
                 .topScales(topScales)
@@ -455,9 +573,11 @@ public class JobFeedbackService {
                     .build());
         }
 
-        // 建议 3：基于「岗位方向或技能不符」拒岗内容，经三样本对比与真实排雷匹配器核验后推荐特征排雷词（最多 2 条）
-        int roleMismatchCount = reasonCounts.getOrDefault(REASON_ROLE_MISMATCH, 0);
-        if (!profileLoadFailed && profile != null && roleMismatchCount >= MIN_ROLE_MISMATCH_NEGATIVES && out.size() < 3) {
+        // 建议 3：基于「岗位方向或技能不符」及未标原因的主动忽略样本，经三样本对比与真实排雷匹配器核验后推荐特征排雷词（最多 2 条）
+        long keywordNegativeCount = dedupedRows.stream()
+                .filter(JobFeedbackService::isEligibleForKeywordAnalysis)
+                .count();
+        if (!profileLoadFailed && profile != null && keywordNegativeCount >= MIN_ROLE_MISMATCH_NEGATIVES && out.size() < 3) {
             int maxKwSlots = Math.min(2, 3 - out.size());
             out.addAll(buildRoleMismatchKeywordSuggestions(
                     days, now, since, trackId, multiTrackWorkspace, dedupedRows, observedIndustries, profile, maxKwSlots));
@@ -521,16 +641,21 @@ public class JobFeedbackService {
             return Collections.emptyList();
         }
 
-        Set<String> roleMismatchCompositeKeys = new LinkedHashSet<>();
+        Set<String> candidateNegativeCompositeKeys = new LinkedHashSet<>();
+        Set<String> unspecifiedNegativeCompositeKeys = new HashSet<>();
         Set<String> feedbackPlatforms = new LinkedHashSet<>();
         for (JobFeedbackEntity row : dedupedRows) {
-            if (!REASON_ROLE_MISMATCH.equals(normalizeReasonCode(row.getReasonCode()))) continue;
+            if (!isEligibleForKeywordAnalysis(row)) continue;
             if (!isNonBlank(row.getJobKey())) continue;
             String plat = safeNormalizePlatform(row.getPlatform());
+            String ck = compositeKey(plat, row.getJobKey());
             feedbackPlatforms.add(plat);
-            roleMismatchCompositeKeys.add(compositeKey(plat, row.getJobKey()));
+            candidateNegativeCompositeKeys.add(ck);
+            if (REASON_UNSPECIFIED.equals(normalizeReasonCode(row.getReasonCode()))) {
+                unspecifiedNegativeCompositeKeys.add(ck);
+            }
         }
-        if (roleMismatchCompositeKeys.size() < MIN_ROLE_MISMATCH_NEGATIVES) {
+        if (candidateNegativeCompositeKeys.size() < MIN_ROLE_MISMATCH_NEGATIVES) {
             return Collections.emptyList();
         }
 
@@ -591,7 +716,7 @@ public class JobFeedbackService {
 
                 if (!inTrack) continue;
 
-                if (roleMismatchCompositeKeys.contains(ck)) {
+                if (candidateNegativeCompositeKeys.contains(ck)) {
                     // 已撤销忽略恢复至在招状态的岗位不再作为有效负样本。
                     if (isStillIgnoredOrClosed(job)) {
                         negativePool.add(toJobTextSample(job));
@@ -751,11 +876,20 @@ public class JobFeedbackService {
                 impactPart = String.format("当前在招岗位中有 %d 个会受影响，已收藏及已投递岗位均未命中。", eval.bgHits());
             }
 
+            boolean includesUnspecifiedNegatives = negativePool.stream().anyMatch(sample ->
+                    sample.job() != null && isNonBlank(sample.job().getJobKey())
+                            && unspecifiedNegativeCompositeKeys.contains(
+                            compositeKey(safeNormalizePlatform(sample.job().getPlatform()), sample.job().getJobKey())));
+            String leadPart = includesUnspecifiedNegatives
+                    ? String.format("近 %d 天忽略的 %d 个岗位中，有 %d 个提到「%s」；%s",
+                            days, negTotal, eval.negHits(), eval.term(), impactPart)
+                    : String.format("近 %d 天因「岗位方向或技能不符」忽略的 %d 个岗位中，有 %d 个提到「%s」；%s",
+                            days, negTotal, eval.negHits(), eval.term(), impactPart);
+
             results.add(TuningSuggestionDto.builder()
                     .id("exclude-content-" + eval.term())
                     .title("考虑将「" + eval.term() + "」加入扣分提醒词")
-                    .detail(String.format("近 %d 天因「岗位方向或技能不符」忽略的 %d 个岗位中，有 %d 个提到「%s」；%s",
-                            days, negTotal, eval.negHits(), eval.term(), impactPart))
+                    .detail(leadPart)
                     .actionType(SUGGEST_ADD_EXCLUDE_KEYWORD)
                     .suggestedValue(eval.term())
                     .actionLabel("加入扣分提醒词")
@@ -1227,6 +1361,14 @@ public class JobFeedbackService {
                 .toList();
     }
 
+    private static boolean isEligibleForKeywordAnalysis(JobFeedbackEntity row) {
+        if (row == null) return false;
+        String rc = normalizeReasonCode(row.getReasonCode());
+        if (REASON_ROLE_MISMATCH.equals(rc)) return true;
+        return REASON_UNSPECIFIED.equals(rc)
+                && !ACTION_BLACKLIST_COMPANY.equalsIgnoreCase(row.getActionType());
+    }
+
     private static FeedbackInsightsDto emptyInsights(int days, Long trackId) {
         return FeedbackInsightsDto.builder()
                 .days(days)
@@ -1234,6 +1376,7 @@ public class JobFeedbackService {
                 .totalCount(0)
                 .ignoreCount(0)
                 .blacklistCount(0)
+                .unclassifiedCount(0)
                 .reasonDistribution(List.of())
                 .topIndustries(List.of())
                 .topScales(List.of())

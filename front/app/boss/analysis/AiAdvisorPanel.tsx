@@ -1267,7 +1267,10 @@ export default function AiAdvisorPanel({
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${target.jobId}/observation-status`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
@@ -1311,7 +1314,7 @@ export default function AiAdvisorPanel({
   const handleBatchIgnoreSkip = async () => {
     if (batchIgnoringSkip || skippableSkipItems.length === 0) return
     setBatchIgnoringSkip(true)
-    let succeeded = 0
+    const succeededIds: number[] = []
     let failed = 0
     try {
       for (const item of skippableSkipItems) {
@@ -1319,15 +1322,19 @@ export default function AiAdvisorPanel({
           const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${item.jobId}/observation-status`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ status: "IGNORED" }),
+            body: JSON.stringify({
+              status: "IGNORED",
+              ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+            }),
           })
           const data = await res.json().catch(() => ({}))
-          if (res.ok && data.success) succeeded++
+          if (res.ok && data.success) succeededIds.push(item.jobId)
           else failed++
         } catch {
           failed++
         }
       }
+      const succeeded = succeededIds.length
       setConfirmIgnoreAllSkipOpen(false)
       setNotice({
         success: failed === 0,
@@ -1337,6 +1344,13 @@ export default function AiAdvisorPanel({
             : `已忽略 ${succeeded} 个跳过岗，${failed} 个更新失败`,
       })
       if (succeeded > 0) {
+        emitJobFeedbackPrompt({
+          platform,
+          jobIds: succeededIds,
+          batchCount: succeeded,
+          trackId: selectedTrackId ?? null,
+          actionType: "IGNORE",
+        })
         await loadPool(true)
         onDataMutated?.()
       }
@@ -1355,7 +1369,10 @@ export default function AiAdvisorPanel({
       const res = await fetch(`${API_BASE}/api/scoring/${platform}/jobs/${target.id}/observation-status`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(selectedTrackId != null ? { trackId: String(selectedTrackId) } : {}),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       setNotice({

@@ -608,6 +608,7 @@ public class ScoringController {
             @RequestParam(value = "grades", required = false) String grades,
             @RequestParam(value = "observationFilter", required = false, defaultValue = "DEFAULT") String observationFilter,
             @RequestParam(value = "hideVetoed", required = false, defaultValue = "false") Boolean hideVetoed,
+            @RequestParam(value = "hideBlacklisted", required = false, defaultValue = "false") Boolean hideBlacklisted,
             @RequestParam(value = "activeHrOnly", required = false, defaultValue = "false") Boolean activeHrOnly,
             @RequestParam(value = "changedOnly", required = false, defaultValue = "false") Boolean changedOnly,
             @RequestParam(value = "freshOnly", required = false, defaultValue = "false") Boolean freshOnly,
@@ -644,6 +645,7 @@ public class ScoringController {
                 splitCsv(grades),
                 observationFilter,
                 Boolean.TRUE.equals(hideVetoed),
+                Boolean.TRUE.equals(hideBlacklisted),
                 Boolean.TRUE.equals(activeHrOnly),
                 Boolean.TRUE.equals(changedOnly),
                 Boolean.TRUE.equals(freshOnly),
@@ -653,6 +655,46 @@ public class ScoringController {
                 exportAll ? Integer.MAX_VALUE : size, industry, sourceKeyword, trackerFilter, trackId, sourceFilter,
                 recruitmentType, entryType, major, Boolean.TRUE.equals(unexpiredOnly), distanceOrigin, exportAll ? null : discoveryCursor
         );
+    }
+
+    public RecommendationPagedResult listPlatformRecommendations(
+            String platform,
+            String statuses,
+            String location,
+            String experience,
+            String degree,
+            Double minK,
+            Double maxK,
+            String keyword,
+            String sourceKeyword,
+            String industry,
+            Boolean filterHeadhunter,
+            String grades,
+            String observationFilter,
+            Boolean hideVetoed,
+            Boolean activeHrOnly,
+            Boolean changedOnly,
+            Boolean freshOnly,
+            Boolean aiAnalyzedOnly,
+            String trackerFilter,
+            String sortBy,
+            Integer page,
+            Integer size,
+            boolean exportAll,
+            Long trackId,
+            String sourceFilter,
+            String recruitmentType,
+            String entryType,
+            String major,
+            Boolean unexpiredOnly,
+            Double originLng,
+            Double originLat,
+            String discoveryCursor
+    ) {
+        return listPlatformRecommendations(platform, statuses, location, experience, degree, minK, maxK, keyword,
+                sourceKeyword, industry, filterHeadhunter, grades, observationFilter, hideVetoed, false, activeHrOnly,
+                changedOnly, freshOnly, aiAnalyzedOnly, trackerFilter, sortBy, page, size, exportAll, trackId,
+                sourceFilter, recruitmentType, entryType, major, unexpiredOnly, originLng, originLat, discoveryCursor);
     }
 
     public RecommendationPagedResult listPlatformRecommendations(
@@ -749,25 +791,38 @@ public class ScoringController {
         String normPlatform = ScoringModels.normalizePlatform(platform);
         String status = body != null ? body.get("status") : null;
         PlatformJobAdapter adapter = adapterRegistry.getRequired(normPlatform);
+        boolean wasAlreadyIgnored = false;
+        try {
+            var priorJob = adapterRegistry.getScoringViewById(normPlatform, id);
+            wasAlreadyIgnored = priorJob != null && BossService.isUserIgnored(priorJob);
+        } catch (Exception ignore) {}
         boolean ok = adapter.updateObservationStatus(id, status);
         if (ok) {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(normPlatform);
             try {
                 var job = adapterRegistry.getScoringViewById(normPlatform, id);
-                if (BossService.OBS_IGNORED.equals(status) && jobFeedbackService != null && body != null
-                        && body.get("reasonCode") != null && !body.get("reasonCode").isBlank()) {
-                    Long trackId = null;
-                    if (body.get("trackId") != null && !body.get("trackId").isBlank()) {
-                        try { trackId = Long.parseLong(body.get("trackId").trim()); } catch (NumberFormatException ignored) {}
+                if (jobFeedbackService != null) {
+                    if (BossService.OBS_IGNORED.equals(status)) {
+                        String explicitReason = body != null && body.get("reasonCode") != null && !body.get("reasonCode").isBlank()
+                                ? body.get("reasonCode")
+                                : null;
+                        if (explicitReason != null || !wasAlreadyIgnored) {
+                            Long trackId = null;
+                            if (body != null && body.get("trackId") != null && !body.get("trackId").isBlank()) {
+                                try { trackId = Long.parseLong(body.get("trackId").trim()); } catch (NumberFormatException ignored) {}
+                            }
+                            jobFeedbackService.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                                    .platform(normPlatform)
+                                    .jobId(id)
+                                    .trackId(trackId)
+                                    .actionType(JobFeedbackService.ACTION_IGNORE)
+                                    .reasonCode(explicitReason != null ? explicitReason : JobFeedbackService.REASON_UNSPECIFIED)
+                                    .reasonNote(body != null ? body.get("reasonNote") : null)
+                                    .build());
+                        }
+                    } else if (BossService.OBS_ACTIVE.equals(status)) {
+                        jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, List.of(id), null);
                     }
-                    jobFeedbackService.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
-                            .platform(normPlatform)
-                            .jobId(id)
-                            .trackId(trackId)
-                            .actionType(JobFeedbackService.ACTION_IGNORE)
-                            .reasonCode(body.get("reasonCode"))
-                            .reasonNote(body.get("reasonNote"))
-                            .build());
                 }
                 if (platformCommSyncService != null) {
                     if (BossService.OBS_CLOSED_CONFIRMED.equals(status)) {
@@ -940,6 +995,31 @@ public class ScoringController {
         } catch (Exception e) {
             log.warn("记录岗位反馈原因失败: {}", e.getMessage());
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "记录反馈失败：" + e.getMessage()));
+        }
+    }
+
+    /**
+     * M3（Issue #5）：批量记录或就地升级岗位忽略/筛选原因反馈（不修改岗位 updated_at）
+     */
+    @PostMapping("/feedback/batch")
+    public ResponseEntity<Map<String, Object>> recordJobFeedbackBatch(
+            @RequestBody JobFeedbackService.BatchFeedbackRecordRequest req
+    ) {
+        if (jobFeedbackService == null) {
+            return ResponseEntity.status(503).body(Map.of("success", false, "message", "反馈服务未就绪"));
+        }
+        try {
+            int count = jobFeedbackService.recordFeedbackBatch(req);
+            String normalizedReason = req != null ? JobFeedbackService.normalizeReasonCode(req.getReasonCode()) : null;
+            Map<String, Object> resp = new LinkedHashMap<>();
+            resp.put("success", count > 0);
+            resp.put("count", count);
+            resp.put("reasonCode", normalizedReason);
+            resp.put("message", count > 0 ? ("已为 " + count + " 个岗位记录筛选原因") : "未能记录筛选原因");
+            return ResponseEntity.ok(resp);
+        } catch (Exception e) {
+            log.warn("批量记录岗位反馈原因失败: {}", e.getMessage());
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "批量记录反馈失败：" + e.getMessage()));
         }
     }
 
