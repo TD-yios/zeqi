@@ -6,7 +6,7 @@ import { FloatingTopBar } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
-import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
+import { dismissJobFeedbackPrompt, emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import MarketInsightsPanel, {
   type MarketInsightsMetaSnapshot,
   type PlatformBreakdownItem,
@@ -399,12 +399,15 @@ export default function CrossPlatformMarketPage() {
         if (nextStatus === 'IGNORED') {
           emitJobFeedbackPrompt({
             platform: drawerPlatform,
+            feedbackId: typeof data.feedbackId === 'number' ? data.feedbackId : null,
             jobId: job.id,
             trackId: selectedTrackId ?? null,
             actionType: 'IGNORE',
             jobName: job.jobName,
             companyName: job.companyName,
           })
+        } else if (nextStatus === 'ACTIVE') {
+          dismissJobFeedbackPrompt()
         }
         setRefreshSignal((n) => n + 1)
         void handleOpenJobDetail(job.id, drawerPlatform)

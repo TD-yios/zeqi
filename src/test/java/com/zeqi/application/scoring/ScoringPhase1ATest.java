@@ -2578,6 +2578,19 @@ class ScoringPhase1ATest {
         assertEquals(1L, afterUnblock.getBlacklistedHiddenCount());
         assertTrue(afterUnblock.getItems().stream().anyMatch(it -> Long.valueOf(2L).equals(it.getId())
                 && !"D".equals(it.getPreScreen().getGrade())));
+
+        // 7. P3-1：已忽略/关闭页签下的 unseenCount 须与「近期未见」页签黑名单隐藏口径一致（不把黑名单未见岗计入 unseenCount）
+        trackedBlackJob.setLastSeenAt(now.minusDays(10));
+        RecommendationPagedResult ignoredTabView = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "IGNORED_ONLY", false, true, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        RecommendationPagedResult unseenTabView = service.listWithDiscoveryCursor(
+                ScoringModels.PLATFORM_BOSS, null, null, null, null, null, null, null, false,
+                null, "UNSEEN_ONLY", false, true, false, false, false, false,
+                "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
+        assertEquals(unseenTabView.getTotal(), ignoredTabView.getUnseenCount(),
+                "在 IGNORED_ONLY 视图下看到的「近期未见」计数必须与切入 UNSEEN_ONLY 后实际数量一致");
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(

@@ -797,21 +797,22 @@ public class ScoringController {
             wasAlreadyIgnored = priorJob != null && BossService.isUserIgnored(priorJob);
         } catch (Exception ignore) {}
         boolean ok = adapter.updateObservationStatus(id, status);
+        Long recordedFeedbackId = null;
         if (ok) {
             if (pendingQueueCountService != null) pendingQueueCountService.invalidate(normPlatform);
             try {
                 var job = adapterRegistry.getScoringViewById(normPlatform, id);
                 if (jobFeedbackService != null) {
+                    Long trackId = null;
+                    if (body != null && body.get("trackId") != null && !body.get("trackId").isBlank()) {
+                        try { trackId = Long.parseLong(body.get("trackId").trim()); } catch (NumberFormatException ignored) {}
+                    }
                     if (BossService.OBS_IGNORED.equals(status)) {
                         String explicitReason = body != null && body.get("reasonCode") != null && !body.get("reasonCode").isBlank()
                                 ? body.get("reasonCode")
                                 : null;
                         if (explicitReason != null || !wasAlreadyIgnored) {
-                            Long trackId = null;
-                            if (body != null && body.get("trackId") != null && !body.get("trackId").isBlank()) {
-                                try { trackId = Long.parseLong(body.get("trackId").trim()); } catch (NumberFormatException ignored) {}
-                            }
-                            jobFeedbackService.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                            var savedFb = jobFeedbackService.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
                                     .platform(normPlatform)
                                     .jobId(id)
                                     .trackId(trackId)
@@ -819,9 +820,20 @@ public class ScoringController {
                                     .reasonCode(explicitReason != null ? explicitReason : JobFeedbackService.REASON_UNSPECIFIED)
                                     .reasonNote(body != null ? body.get("reasonNote") : null)
                                     .build());
+                            if (savedFb != null) {
+                                recordedFeedbackId = savedFb.getId();
+                            }
                         }
                     } else if (BossService.OBS_ACTIVE.equals(status)) {
-                        jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, List.of(id), null);
+                        Long exactFeedbackId = null;
+                        if (body != null && body.get("feedbackId") != null && !body.get("feedbackId").isBlank()) {
+                            try { exactFeedbackId = Long.parseLong(body.get("feedbackId").trim()); } catch (NumberFormatException ignored) {}
+                        }
+                        if (exactFeedbackId != null && exactFeedbackId > 0) {
+                            jobFeedbackService.deleteFeedbackByIds(normPlatform, List.of(exactFeedbackId));
+                        } else {
+                            jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, List.of(id), trackId, null);
+                        }
                     }
                 }
                 if (platformCommSyncService != null) {
@@ -857,6 +869,9 @@ public class ScoringController {
         Map<String, Object> resp = new LinkedHashMap<>();
         resp.put("success", ok);
         resp.put("status", status);
+        if (recordedFeedbackId != null) {
+            resp.put("feedbackId", recordedFeedbackId);
+        }
         resp.put("message", ok ? "岗位状态已更新" : "更新失败：无效的岗位 ID 或状态值");
         return ok ? ResponseEntity.ok(resp) : ResponseEntity.badRequest().body(resp);
     }
@@ -990,7 +1005,7 @@ public class ScoringController {
             resp.put("success", saved != null);
             resp.put("id", saved != null ? saved.getId() : null);
             resp.put("reasonCode", saved != null ? saved.getReasonCode() : null);
-            resp.put("message", saved != null ? "已记录筛选原因" : "未能记录筛选原因");
+            resp.put("message", saved != null ? "已记录筛选原因" : "对应的忽略记录已撤销或不存在");
             return ResponseEntity.ok(resp);
         } catch (Exception e) {
             log.warn("记录岗位反馈原因失败: {}", e.getMessage());
@@ -1009,13 +1024,16 @@ public class ScoringController {
             return ResponseEntity.status(503).body(Map.of("success", false, "message", "反馈服务未就绪"));
         }
         try {
-            int count = jobFeedbackService.recordFeedbackBatch(req);
+            var result = jobFeedbackService.recordFeedbackBatchDetailed(req);
+            int count = result.savedCount();
             String normalizedReason = req != null ? JobFeedbackService.normalizeReasonCode(req.getReasonCode()) : null;
             Map<String, Object> resp = new LinkedHashMap<>();
             resp.put("success", count > 0);
             resp.put("count", count);
+            resp.put("failedCount", result.failedCount());
+            resp.put("feedbackIds", result.feedbackIds());
             resp.put("reasonCode", normalizedReason);
-            resp.put("message", count > 0 ? ("已为 " + count + " 个岗位记录筛选原因") : "未能记录筛选原因");
+            resp.put("message", count > 0 ? ("已为 " + count + " 个岗位记录筛选原因") : "对应的忽略记录已撤销或不存在");
             return ResponseEntity.ok(resp);
         } catch (Exception e) {
             log.warn("批量记录岗位反馈原因失败: {}", e.getMessage());

@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input'
 import { Select } from '@/components/ui/select'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
-import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
+import { dismissJobFeedbackPrompt, emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import SpotlightTour, { type SpotlightStep, useSpotlightTourOnce } from '@/app/components/SpotlightTour'
@@ -1657,11 +1657,14 @@ function OffersWorkbenchInner() {
         if (nextStatus === 'IGNORED') {
           emitJobFeedbackPrompt({
             platform: p,
+            feedbackId: typeof data.feedbackId === 'number' ? data.feedbackId : null,
             jobId: job.id,
             actionType: 'IGNORE',
             jobName: job.jobName,
             companyName: job.companyName,
           })
+        } else if (nextStatus === 'ACTIVE') {
+          dismissJobFeedbackPrompt()
         }
       } else {
         setNotice({ ok: false, text: data.message || '更新岗位状态失败' })

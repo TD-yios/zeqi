@@ -222,6 +222,8 @@ public class JobLifecycleCleanupService {
         private List<Long> ids;
         /** mode=RESTORE_STATES 时的精确变更前状态快照列表 */
         private List<SqlPlatformTableHelper.PriorObservationState> restoreStates;
+        /** 可选：mode=RESTORE_STATES 时精确撤销对应的忽略反馈 ID 列表（不受 15 分钟窗口限制） */
+        private List<Long> restoreFeedbackIds;
         /** mode=STALE_UNSEEN 时的未出现天数阈值（1~180，默认取当前偏好 unseenWarnDays） */
         private Integer olderThanDays;
         /** 可选：仅限定某个求职岗位方向 */
@@ -253,6 +255,10 @@ public class JobLifecycleCleanupService {
         private List<Long> affectedIds;
         /** 本次实际变更记录的变更前精确状态快照，用于「撤销」按原状态回滚 */
         private List<SqlPlatformTableHelper.PriorObservationState> previousStates;
+        /** 批量忽略时实际写入/更新的反馈记录 ID 列表，供前端原因补选与精确撤销复用 */
+        private List<Long> feedbackIds;
+        /** 批量忽略时反馈写入失败数量（>0 时岗位忽略仍成功，仅如实提示反馈写入部分失败） */
+        private int feedbackFailedCount;
         private int protectedSkippedCount;
         private String message;
     }
@@ -544,16 +550,22 @@ public class JobLifecycleCleanupService {
                     pendingQueueCountService.invalidate(normPlatform);
                 }
                 if (jobFeedbackService != null) {
-                    Set<Long> restoredSet = new HashSet<>(restoredIds);
-                    List<Long> unignoredIds = restoreStates.stream()
-                            .filter(s -> s != null && s.id() != null && restoredSet.contains(s.id())
-                                    && s.userIgnored() == 0
-                                    && (s.appliedUserIgnored() == null || Integer.valueOf(1).equals(s.appliedUserIgnored())))
-                            .map(SqlPlatformTableHelper.PriorObservationState::id)
-                            .distinct()
-                            .toList();
-                    if (!unignoredIds.isEmpty()) {
-                        jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, unignoredIds, null);
+                    List<Long> exactFeedbackIds = req != null ? req.getRestoreFeedbackIds() : null;
+                    if (exactFeedbackIds != null && !exactFeedbackIds.isEmpty()) {
+                        jobFeedbackService.deleteFeedbackByIds(normPlatform, exactFeedbackIds);
+                    } else {
+                        Set<Long> restoredSet = new HashSet<>(restoredIds);
+                        List<Long> unignoredIds = restoreStates.stream()
+                                .filter(s -> s != null && s.id() != null && restoredSet.contains(s.id())
+                                        && s.userIgnored() == 0
+                                        && (s.appliedUserIgnored() == null || Integer.valueOf(1).equals(s.appliedUserIgnored())))
+                                .map(SqlPlatformTableHelper.PriorObservationState::id)
+                                .distinct()
+                                .toList();
+                        if (!unignoredIds.isEmpty()) {
+                            jobFeedbackService.revokeRecentIgnoreFeedback(
+                                    normPlatform, unignoredIds, req != null ? req.getTrackId() : null, null);
+                        }
                     }
                 }
                 rescoreAffectedCompanies(normPlatform, restoredIds, Map.of());
@@ -670,6 +682,8 @@ public class JobLifecycleCleanupService {
             }
         }
 
+        List<Long> recordedFeedbackIds = List.of();
+        int feedbackFailedCount = 0;
         if (!updatedIds.isEmpty()) {
             if (pendingQueueCountService != null) {
                 pendingQueueCountService.invalidate(normPlatform);
@@ -680,19 +694,27 @@ public class JobLifecycleCleanupService {
                         String effectiveReason = (req != null && req.getReasonCode() != null && !req.getReasonCode().isBlank())
                                 ? req.getReasonCode()
                                 : JobFeedbackService.REASON_UNSPECIFIED;
-                        jobFeedbackService.recordFeedbackBatch(JobFeedbackService.BatchFeedbackRecordRequest.builder()
-                                .platform(normPlatform)
-                                .jobIds(updatedIds)
-                                .trackId(req != null ? req.getTrackId() : null)
-                                .actionType(JobFeedbackService.ACTION_IGNORE)
-                                .reasonCode(effectiveReason)
-                                .reasonNote(req != null ? req.getReasonNote() : null)
-                                .build());
+                        JobFeedbackService.BatchFeedbackResult fbResult = jobFeedbackService.recordFeedbackBatchDetailed(
+                                JobFeedbackService.BatchFeedbackRecordRequest.builder()
+                                        .platform(normPlatform)
+                                        .jobIds(updatedIds)
+                                        .trackId(req != null ? req.getTrackId() : null)
+                                        .actionType(JobFeedbackService.ACTION_IGNORE)
+                                        .reasonCode(effectiveReason)
+                                        .reasonNote(req != null ? req.getReasonNote() : null)
+                                        .build());
+                        recordedFeedbackIds = fbResult.feedbackIds();
+                        feedbackFailedCount = fbResult.failedCount();
+                        if (feedbackFailedCount > 0) {
+                            log.warn("批量忽略已更新 {} 个岗位，但 {} 条筛选反馈写入失败", updatedIds.size(), feedbackFailedCount);
+                        }
                     } else if (BossService.OBS_ACTIVE.equals(requestedStatus)) {
-                        jobFeedbackService.revokeRecentIgnoreFeedback(normPlatform, updatedIds, null);
+                        jobFeedbackService.revokeRecentIgnoreFeedback(
+                                normPlatform, updatedIds, req != null ? req.getTrackId() : null, null);
                     }
                 } catch (Exception e) {
-                    log.debug("批量更新岗位状态后的筛选反馈同步失败（忽略）: {}", e.getMessage());
+                    feedbackFailedCount = BossService.OBS_IGNORED.equals(requestedStatus) ? updatedIds.size() : 0;
+                    log.warn("批量更新岗位状态后的筛选反馈同步失败: {}", e.getMessage());
                 }
             }
             try {
@@ -734,6 +756,8 @@ public class JobLifecycleCleanupService {
                 .affectedCount(displayCount)
                 .affectedIds(updatedIds)
                 .previousStates(previousStates)
+                .feedbackIds(recordedFeedbackIds)
+                .feedbackFailedCount(feedbackFailedCount)
                 .protectedSkippedCount(protectedSkippedCount)
                 .message(message)
                 .build();

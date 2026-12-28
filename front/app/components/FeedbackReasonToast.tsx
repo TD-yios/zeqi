@@ -17,6 +17,8 @@ export type FeedbackReasonCode =
 
 export interface FeedbackPromptPayload {
   platform: string
+  feedbackId?: number | null
+  feedbackIds?: number[]
   jobId?: number | null
   jobIds?: number[]
   batchCount?: number
@@ -113,10 +115,14 @@ export default function FeedbackReasonToast() {
     const promptId = promptIdRef.current
     setError(null)
     setSubmittingCode(pill.code)
+    const batchFeedbackIds = Array.isArray(active.feedbackIds)
+      ? active.feedbackIds.filter((id): id is number => typeof id === 'number' && id > 0)
+      : []
     const batchJobIds = Array.isArray(active.jobIds)
       ? active.jobIds.filter((id): id is number => typeof id === 'number' && id > 0)
       : []
-    const isBatch = batchJobIds.length > 0
+    const isBatch = batchFeedbackIds.length > 0 || batchJobIds.length > 0
+    const isIgnoreUpdate = active.actionType === 'IGNORE'
     try {
       const res = await fetch(
         isBatch ? `${API_BASE}/api/scoring/feedback/batch` : `${API_BASE}/api/scoring/feedback`,
@@ -127,12 +133,15 @@ export default function FeedbackReasonToast() {
             isBatch
               ? {
                   platform: active.platform || 'boss',
-                  jobIds: batchJobIds,
+                  feedbackIds: batchFeedbackIds.length > 0 ? batchFeedbackIds : undefined,
+                  jobIds: batchFeedbackIds.length === 0 ? batchJobIds : undefined,
                   trackId: active.trackId ?? null,
                   actionType: active.actionType,
                   reasonCode: pill.code,
+                  updateOnly: isIgnoreUpdate,
                 }
               : {
+                  feedbackId: active.feedbackId ?? null,
                   platform: active.platform || 'boss',
                   jobId: active.jobId ?? null,
                   jobKey: active.jobKey ?? null,
@@ -141,6 +150,7 @@ export default function FeedbackReasonToast() {
                   reasonCode: pill.code,
                   companyName: active.companyName ?? null,
                   jobName: active.jobName ?? null,
+                  updateOnly: isIgnoreUpdate,
                 }
           ),
         }
@@ -150,7 +160,7 @@ export default function FeedbackReasonToast() {
       if (res.ok && data.success) {
         setSavedLabel(pill.shortLabel)
       } else {
-        setError('原因未保存，请再试一次。')
+        setError(typeof data.message === 'string' && data.message ? data.message : '原因未保存，请再试一次。')
       }
     } catch {
       if (promptId === promptIdRef.current) setError('原因未保存，请检查后端连接。')
@@ -161,9 +171,11 @@ export default function FeedbackReasonToast() {
 
   if (!active) return null
 
-  const batchTotal = Array.isArray(active.jobIds) && active.jobIds.length > 0
-    ? (active.batchCount ?? active.jobIds.length)
-    : 0
+  const batchTotal =
+    (Array.isArray(active.feedbackIds) && active.feedbackIds.length > 0) ||
+    (Array.isArray(active.jobIds) && active.jobIds.length > 0)
+      ? (active.batchCount ?? active.feedbackIds?.length ?? active.jobIds?.length ?? 0)
+      : 0
   const isBatch = batchTotal > 0
   const titleSubject =
     isBatch

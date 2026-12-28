@@ -2,6 +2,7 @@
 
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'next/navigation'
+import { dismissJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import {
   AlertTriangle,
   BarChart3,
@@ -1056,10 +1057,16 @@ function ExplorePageContent() {
       const res = await fetch(`${API_BASE}/api/scoring/${targetPlatform}/jobs/${job.id}/observation-status`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status: nextStatus }),
+        body: JSON.stringify({
+          status: nextStatus,
+          ...(drawerTrackId != null ? { trackId: String(drawerTrackId) } : {}),
+        }),
       })
       const data = await res.json().catch(() => ({}))
       if (res.ok && data.success) {
+        if (nextStatus === 'ACTIVE') {
+          dismissJobFeedbackPrompt()
+        }
         setDrawerJob((prev) =>
           prev && prev.id === job.id && activeDrawerRef.current?.platform === targetPlatform
             ? { ...prev, userIgnored: nextStatus === 'IGNORED', observationStatus: nextStatus }

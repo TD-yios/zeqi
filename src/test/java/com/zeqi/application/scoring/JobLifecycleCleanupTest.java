@@ -1079,4 +1079,157 @@ class JobLifecycleCleanupTest {
         assertEquals(List.of(fixedUpdatedAt, fixedUpdatedAt, fixedUpdatedAt, fixedUpdatedAt),
                 jdbc.queryForList("SELECT updated_at FROM boss_data ORDER BY id", String.class));
     }
+
+    @Test
+    void exactFeedbackIdsIsolateMultiTrackUndoPreventLateReasonReinsertAndSurviveFifteenMinutes(@TempDir Path dir) {
+        SQLiteDataSource ds = createBossDb(dir, "real-mybatis-feedback.db");
+        JdbcTemplate jdbc = new JdbcTemplate(ds);
+        LocalDateTime now = LocalDateTime.now();
+
+        // 构造两条具有相同业务键 (e_dup:u_dup) 但不同行/不同方向的记录 + 两条普通记录
+        jdbc.update("""
+                INSERT INTO boss_data (id, encrypt_id, encrypt_user_id, company_name, job_name, salary, recruitment_status,
+                                       observation_status, user_ignored, user_archived, last_seen_at, search_keywords, source_type, updated_at)
+                VALUES
+                  (1, 'e_dup', 'u_dup', '甲司', '运维A', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', '2026-12-20T09:00:00'),
+                  (2, 'e_dup', 'u_dup', '甲司', '运维B', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', '2026-12-20T09:00:00'),
+                  (3, 'e3', 'u3', '丙司', '运维C', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', '2026-12-20T09:00:00'),
+                  (4, 'e4', 'u4', '丁司', '运维D', '15-20K', '招聘中', 'ACTIVE', 0, 0, ?, '["运维"]', 'KEYWORD_SEARCH', '2026-12-20T09:00:00')
+                """,
+                now.minusHours(1).toString(), now.minusHours(1).toString(),
+                now.minusHours(1).toString(), now.minusHours(1).toString());
+
+        // 绑定真实 MyBatis-Plus JobFeedbackMapper 到真实 SQLite 数据库，检验实际生成的 SQL 条件
+        var mybatisConfig = new com.baomidou.mybatisplus.core.MybatisConfiguration();
+        mybatisConfig.setMapUnderscoreToCamelCase(true);
+        mybatisConfig.addMapper(com.zeqi.application.scoring.mapper.JobFeedbackMapper.class);
+        mybatisConfig.setEnvironment(new org.apache.ibatis.mapping.Environment(
+                "test", new org.mybatis.spring.transaction.SpringManagedTransactionFactory(), ds));
+        var sessionFactory = new com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder().build(mybatisConfig);
+        var sqlSession = new org.mybatis.spring.SqlSessionTemplate(sessionFactory);
+        var realFbMapper = sqlSession.getMapper(com.zeqi.application.scoring.mapper.JobFeedbackMapper.class);
+
+        BossService bossService = newBossServiceWithDb(ds);
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(new BossPlatformJobAdapter(bossService)));
+        PreferenceProfileService profileSvc = Mockito.mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(ScoringModels.PreferenceProfileDto.builder()
+                .unseenWarnDays(7).unseenDemoteDays(14).build());
+
+        JobFeedbackService feedbackSvc = new JobFeedbackService(realFbMapper, registry, profileSvc, null);
+        JobLifecycleCleanupService cleanupSvc = new JobLifecycleCleanupService(registry, profileSvc);
+        cleanupSvc.setJobFeedbackServiceForTesting(feedbackSvc);
+
+        // 1. P1-1：同业务键不同方向/不同行记录 -> 仅恢复行 #1（方向 1）绝不可误删行 #2（方向 2）的反馈
+        var fbTrack1 = feedbackSvc.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                .platform("boss").jobId(1L).trackId(1L)
+                .actionType(JobFeedbackService.ACTION_IGNORE).reasonCode(JobFeedbackService.REASON_SALARY_LOW).build());
+        var fbTrack2 = feedbackSvc.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                .platform("boss").jobId(2L).trackId(2L)
+                .actionType(JobFeedbackService.ACTION_IGNORE).reasonCode(JobFeedbackService.REASON_LOCATION_BAD).build());
+        assertNotNull(fbTrack1.getId());
+        assertNotNull(fbTrack2.getId());
+
+        int revoked = feedbackSvc.revokeRecentIgnoreFeedback("boss", List.of(1L), 1L, null);
+        assertEquals(1, revoked);
+        assertNull(realFbMapper.selectById(fbTrack1.getId()), "行 #1 方向 1 反馈应被删除");
+        var survived = realFbMapper.selectById(fbTrack2.getId());
+        assertNotNull(survived, "行 #2 方向 2 反馈绝不可因共享 job_key 被误删");
+        assertEquals(JobFeedbackService.REASON_LOCATION_BAD, survived.getReasonCode());
+        realFbMapper.deleteById(fbTrack2.getId());
+
+        // 2. P1-2：批量忽略 -> 立即撤销 -> 迟到的批量/单条补选原因请求绝不能重新插入幽灵反馈
+        var batchRes = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_IGNORED)
+                        .ids(List.of(3L, 4L))
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(2, batchRes.getFeedbackIds().size());
+        assertEquals(0, batchRes.getFeedbackFailedCount());
+
+        var undoRes = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_RESTORE_STATES)
+                        .restoreStates(batchRes.getPreviousStates())
+                        .restoreFeedbackIds(batchRes.getFeedbackIds())
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(2, undoRes.getAffectedCount());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log", Integer.class));
+
+        var lateBatchSupplement = feedbackSvc.recordFeedbackBatchDetailed(JobFeedbackService.BatchFeedbackRecordRequest.builder()
+                .platform("boss")
+                .feedbackIds(batchRes.getFeedbackIds())
+                .actionType(JobFeedbackService.ACTION_IGNORE)
+                .reasonCode(JobFeedbackService.REASON_ROLE_MISMATCH)
+                .updateOnly(true)
+                .build());
+        assertEquals(0, lateBatchSupplement.savedCount(), "撤销后迟到的批量补选原因不得写回新记录");
+        var lateSingleSupplement = feedbackSvc.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                .feedbackId(batchRes.getFeedbackIds().getFirst())
+                .platform("boss")
+                .jobId(3L)
+                .actionType(JobFeedbackService.ACTION_IGNORE)
+                .reasonCode(JobFeedbackService.REASON_ROLE_MISMATCH)
+                .updateOnly(true)
+                .build());
+        assertNull(lateSingleSupplement, "撤销后迟到的单条补选原因不得写回新记录");
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log", Integer.class));
+
+        // 3. P2-1：超过 15 分钟后的精确撤销（携带 restoreFeedbackIds）仍应准确清除该批反馈
+        var agedBatch = cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_IGNORED)
+                        .ids(List.of(3L, 4L))
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(2, agedBatch.getFeedbackIds().size());
+        jdbc.update("UPDATE job_feedback_log SET created_at = ?", now.minusMinutes(25).toString());
+
+        cleanupSvc.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_RESTORE_STATES)
+                        .restoreStates(agedBatch.getPreviousStates())
+                        .restoreFeedbackIds(agedBatch.getFeedbackIds())
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log", Integer.class),
+                "携带 restoreFeedbackIds 的精确撤销不应受 15 分钟时间窗口限制");
+
+        // 4. P2-4：批量补选/记录接口遇到不存在的岗位 ID 应直接跳过，绝不伪造反馈
+        var invalidRes = feedbackSvc.recordFeedbackBatchDetailed(JobFeedbackService.BatchFeedbackRecordRequest.builder()
+                .platform("boss")
+                .jobIds(List.of(99991L, 99992L))
+                .actionType(JobFeedbackService.ACTION_IGNORE)
+                .reasonCode(JobFeedbackService.REASON_ROLE_MISMATCH)
+                .build());
+        assertEquals(0, invalidRes.savedCount());
+        assertEquals(0, jdbc.queryForObject("SELECT COUNT(*) FROM job_feedback_log", Integer.class));
+
+        // 5. P2-2：批量忽略中单条反馈写入异常不中断后续条目，且如实回报 feedbackFailedCount
+        var flakyMapper = Mockito.mock(com.zeqi.application.scoring.mapper.JobFeedbackMapper.class);
+        java.util.concurrent.atomic.AtomicInteger insertAttempt = new java.util.concurrent.atomic.AtomicInteger(0);
+        when(flakyMapper.selectList(any())).thenReturn(List.of());
+        when(flakyMapper.insert(any(com.zeqi.application.scoring.entity.JobFeedbackEntity.class))).thenAnswer(inv -> {
+            int attempt = insertAttempt.incrementAndGet();
+            if (attempt == 2) throw new RuntimeException("simulated sqlite busy");
+            var entity = (com.zeqi.application.scoring.entity.JobFeedbackEntity) inv.getArgument(0);
+            entity.setId(100L + attempt);
+            return 1;
+        });
+        JobLifecycleCleanupService flakyCleanup = new JobLifecycleCleanupService(registry, profileSvc);
+        flakyCleanup.setJobFeedbackServiceForTesting(new JobFeedbackService(flakyMapper, registry, profileSvc, null));
+        var partialRes = flakyCleanup.executeBatchStatusUpdate("boss",
+                JobLifecycleCleanupService.BatchObservationStatusRequest.builder()
+                        .mode(JobLifecycleCleanupService.MODE_IDS)
+                        .status(BossService.OBS_IGNORED)
+                        .ids(List.of(1L, 3L, 4L))
+                        .trackId(1L)
+                        .build(), now);
+        assertEquals(3, partialRes.getAffectedCount(), "反馈部分失败不应回滚已完成的岗位忽略");
+        assertEquals(2, partialRes.getFeedbackIds().size(), "第 2 条失败后第 3 条仍应正常写入");
+        assertEquals(1, partialRes.getFeedbackFailedCount(), "必须如实返回反馈写入失败数");
+    }
 }

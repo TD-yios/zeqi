@@ -13,7 +13,7 @@ import { API_BASE } from "@/lib/api"
 import { handleControlledJobLinkClick, openInControlledBrowser } from "@/lib/controlled-browser"
 import { usePrivacy } from "@/app/components/PrivacyProvider"
 import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
-import { emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
+import { dismissJobFeedbackPrompt, emitJobFeedbackPrompt } from "@/app/components/FeedbackReasonToast"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { formatVetoReasonsForDisplay } from "@/lib/veto-display"
 import { createSSEWithBackoff } from "@/lib/sse"
@@ -1290,12 +1290,15 @@ export default function AiAdvisorPanel({
         if (nextStatus === "IGNORED") {
           emitJobFeedbackPrompt({
             platform,
+            feedbackId: typeof data.feedbackId === "number" ? data.feedbackId : null,
             jobId: target.jobId,
             trackId: selectedTrackId ?? null,
             actionType: "IGNORE",
             jobName: target.jobName,
             companyName: target.companyName,
           })
+        } else if (nextStatus === "ACTIVE") {
+          dismissJobFeedbackPrompt()
         }
         await loadPool(true)
         onDataMutated?.()
@@ -1315,6 +1318,7 @@ export default function AiAdvisorPanel({
     if (batchIgnoringSkip || skippableSkipItems.length === 0) return
     setBatchIgnoringSkip(true)
     const succeededIds: number[] = []
+    const succeededFeedbackIds: number[] = []
     let failed = 0
     try {
       for (const item of skippableSkipItems) {
@@ -1328,8 +1332,14 @@ export default function AiAdvisorPanel({
             }),
           })
           const data = await res.json().catch(() => ({}))
-          if (res.ok && data.success) succeededIds.push(item.jobId)
-          else failed++
+          if (res.ok && data.success) {
+            succeededIds.push(item.jobId)
+            if (typeof data.feedbackId === "number" && data.feedbackId > 0) {
+              succeededFeedbackIds.push(data.feedbackId)
+            }
+          } else {
+            failed++
+          }
         } catch {
           failed++
         }
@@ -1344,13 +1354,16 @@ export default function AiAdvisorPanel({
             : `已忽略 ${succeeded} 个跳过岗，${failed} 个更新失败`,
       })
       if (succeeded > 0) {
-        emitJobFeedbackPrompt({
-          platform,
-          jobIds: succeededIds,
-          batchCount: succeeded,
-          trackId: selectedTrackId ?? null,
-          actionType: "IGNORE",
-        })
+        if (succeededFeedbackIds.length > 0) {
+          emitJobFeedbackPrompt({
+            platform,
+            feedbackIds: succeededFeedbackIds,
+            jobIds: succeededIds,
+            batchCount: succeededFeedbackIds.length,
+            trackId: selectedTrackId ?? null,
+            actionType: "IGNORE",
+          })
+        }
         await loadPool(true)
         onDataMutated?.()
       }
@@ -1385,12 +1398,15 @@ export default function AiAdvisorPanel({
         if (nextStatus === "IGNORED") {
           emitJobFeedbackPrompt({
             platform,
+            feedbackId: typeof data.feedbackId === "number" ? data.feedbackId : null,
             jobId: target.id,
             trackId: selectedTrackId ?? null,
             actionType: "IGNORE",
             jobName: target.jobName,
             companyName: target.companyName,
           })
+        } else if (nextStatus === "ACTIVE") {
+          dismissJobFeedbackPrompt()
         }
         await loadSelectedReport(target.id)
         await loadPool(true)

@@ -869,7 +869,8 @@ public class BossRecommendationService {
                 continue;
             }
 
-            if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus) && !suppressBlacklistedInView) unseenCount++;
+            boolean hideBlacklistedInUnseenTab = hideBlacklisted && hitGlobalBlacklist && normTrackerFilter.isEmpty();
+            if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus) && !hideBlacklistedInUnseenTab) unseenCount++;
             if (userIgnored || platformClosed) ignoredCount++;
             if (ai != null && !suppressBlacklistedInView) aiDeepCount++;
 

@@ -18,7 +18,7 @@ import { maskVetoReasonForPrivacy } from '@/lib/veto-display'
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
-import { emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
+import { dismissJobFeedbackPrompt, emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import OnboardingWizardCard, { type WizardStepRequest } from '@/app/components/OnboardingWizardCard'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
 import { WhaleBannerArt } from '@/app/components/WhaleThemeArt'
@@ -1010,12 +1010,15 @@ export default function HomeOverviewPage() {
         if (nextStatus === 'IGNORED') {
           emitJobFeedbackPrompt({
             platform: norm,
+            feedbackId: typeof body.feedbackId === 'number' ? body.feedbackId : null,
             jobId: job.id,
             trackId: selectedTrackId ?? null,
             actionType: 'IGNORE',
             jobName: job.jobName,
             companyName: job.companyName,
           })
+        } else if (nextStatus === 'ACTIVE') {
+          dismissJobFeedbackPrompt()
         }
         if (nextStatus === 'IGNORED' && drawerTarget?.platform === norm && drawerTarget?.jobId === job.id) {
           setDrawerTarget(null)

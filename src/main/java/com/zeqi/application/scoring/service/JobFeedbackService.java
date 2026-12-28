@@ -130,6 +130,7 @@ public class JobFeedbackService {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class FeedbackRecordRequest {
+        private Long feedbackId;
         private String platform;
         private Long jobId;
         private String jobKey;
@@ -139,6 +140,8 @@ public class JobFeedbackService {
         private String reasonNote;
         private String companyName;
         private String jobName;
+        /** 为 true 或指定 feedbackId 时仅原地更新现有反馈，严禁在撤销后回写新记录 */
+        private boolean updateOnly;
     }
 
     @Data
@@ -147,11 +150,20 @@ public class JobFeedbackService {
     @AllArgsConstructor
     public static class BatchFeedbackRecordRequest {
         private String platform;
+        private List<Long> feedbackIds;
         private List<Long> jobIds;
         private Long trackId;
         private String actionType;
         private String reasonCode;
         private String reasonNote;
+        /** 为 true 或指定 feedbackIds 时仅原地更新现有反馈，严禁在撤销后回写新记录 */
+        private boolean updateOnly;
+    }
+
+    public record BatchFeedbackResult(List<Long> feedbackIds, int savedCount, int failedCount) {
+        public static BatchFeedbackResult empty() {
+            return new BatchFeedbackResult(List.of(), 0, 0);
+        }
     }
 
     @Data
@@ -236,6 +248,25 @@ public class JobFeedbackService {
         String reasonCode = normalizeReasonCode(req.getReasonCode());
         String reasonNote = clampNullable(req.getReasonNote(), 300);
 
+        // 指定 feedbackId 时严格走仅更新路径：若该记录已被撤销删除，绝不重新插入幽灵反馈
+        if (req.getFeedbackId() != null && req.getFeedbackId() > 0) {
+            ScoringWriteLock.LOCK.lock();
+            try {
+                JobFeedbackEntity existing = feedbackMapper.selectById(req.getFeedbackId());
+                if (existing == null) return null;
+                if (isNonBlank(req.getPlatform()) && !platform.equalsIgnoreCase(existing.getPlatform())) return null;
+                if (isNonBlank(req.getActionType()) && !actionType.equalsIgnoreCase(existing.getActionType())) return null;
+                if (!REASON_UNSPECIFIED.equals(reasonCode) || !isExplicitReason(existing.getReasonCode())) {
+                    existing.setReasonCode(reasonCode);
+                }
+                if (reasonNote != null) existing.setReasonNote(reasonNote);
+                feedbackMapper.updateById(existing);
+                return existing;
+            } finally {
+                ScoringWriteLock.LOCK.unlock();
+            }
+        }
+
         CanonicalJob job = resolveCanonicalJob(platform, req.getJobId(), req.getJobKey());
         String jobKey = job != null && isNonBlank(job.getJobKey())
                 ? job.getJobKey().trim()
@@ -288,6 +319,9 @@ public class JobFeedbackService {
                 feedbackMapper.updateById(existing);
                 return existing;
             }
+            if (req.isUpdateOnly()) {
+                return null;
+            }
 
             JobFeedbackEntity entity = new JobFeedbackEntity();
             entity.setPlatform(platform);
@@ -311,11 +345,45 @@ public class JobFeedbackService {
     }
 
     /**
-     * 批量记录或就地升级一组岗位的忽略/筛选原因反馈（复用单条 10 分钟去重与单方向自动补全规则，绝不修改岗位 updated_at）。
+     * 批量记录或就地升级一组岗位的忽略/筛选原因反馈（复用单条去重与单方向自动补全规则，单条失败不中断后续，绝不修改岗位 updated_at）。
      */
-    public int recordFeedbackBatch(BatchFeedbackRecordRequest req) {
-        if (feedbackMapper == null || req == null || req.getJobIds() == null || req.getJobIds().isEmpty()) {
-            return 0;
+    public BatchFeedbackResult recordFeedbackBatchDetailed(BatchFeedbackRecordRequest req) {
+        if (feedbackMapper == null || req == null) {
+            return BatchFeedbackResult.empty();
+        }
+        String platform = safeNormalizePlatform(req.getPlatform());
+        List<Long> savedIds = new ArrayList<>();
+        int failedCount = 0;
+
+        // 1. 若传了本批 feedbackIds，严格走按反馈 ID 仅更新路径（已被撤销删除的反馈不会被回写）
+        if (req.getFeedbackIds() != null && !req.getFeedbackIds().isEmpty()) {
+            Set<Long> uniqueFbIds = new LinkedHashSet<>();
+            for (Long fbId : req.getFeedbackIds()) {
+                if (fbId != null && fbId > 0) uniqueFbIds.add(fbId);
+            }
+            for (Long fbId : uniqueFbIds) {
+                try {
+                    JobFeedbackEntity saved = recordFeedback(FeedbackRecordRequest.builder()
+                            .feedbackId(fbId)
+                            .platform(platform)
+                            .actionType(req.getActionType())
+                            .reasonCode(req.getReasonCode())
+                            .reasonNote(req.getReasonNote())
+                            .updateOnly(true)
+                            .build());
+                    if (saved != null && saved.getId() != null) {
+                        savedIds.add(saved.getId());
+                    }
+                } catch (Exception e) {
+                    failedCount++;
+                    log.warn("批量补选筛选原因失败(feedbackId={}): {}", fbId, e.getMessage());
+                }
+            }
+            return new BatchFeedbackResult(savedIds, savedIds.size(), failedCount);
+        }
+
+        if (req.getJobIds() == null || req.getJobIds().isEmpty()) {
+            return BatchFeedbackResult.empty();
         }
         Set<Long> uniqueIds = new LinkedHashSet<>();
         for (Long id : req.getJobIds()) {
@@ -324,29 +392,79 @@ public class JobFeedbackService {
             }
         }
         if (uniqueIds.isEmpty()) {
-            return 0;
+            return BatchFeedbackResult.empty();
         }
-        int savedCount = 0;
         for (Long jobId : uniqueIds) {
-            JobFeedbackEntity saved = recordFeedback(FeedbackRecordRequest.builder()
-                    .platform(req.getPlatform())
-                    .jobId(jobId)
-                    .trackId(req.getTrackId())
-                    .actionType(req.getActionType())
-                    .reasonCode(req.getReasonCode())
-                    .reasonNote(req.getReasonNote())
-                    .build());
-            if (saved != null) {
-                savedCount++;
+            try {
+                // 当平台适配器可用时，跳过库中不存在的无效岗位 ID，避免伪造 platform:id:xxx 反馈
+                if (adapterRegistry != null && resolveCanonicalJob(platform, jobId, null) == null) {
+                    continue;
+                }
+                JobFeedbackEntity saved = recordFeedback(FeedbackRecordRequest.builder()
+                        .platform(platform)
+                        .jobId(jobId)
+                        .trackId(req.getTrackId())
+                        .actionType(req.getActionType())
+                        .reasonCode(req.getReasonCode())
+                        .reasonNote(req.getReasonNote())
+                        .updateOnly(req.isUpdateOnly())
+                        .build());
+                if (saved != null) {
+                    if (saved.getId() != null) {
+                        savedIds.add(saved.getId());
+                    }
+                }
+            } catch (Exception e) {
+                failedCount++;
+                log.warn("批量写入岗位筛选反馈失败(platform={}, jobId={}): {}", platform, jobId, e.getMessage());
             }
         }
-        return savedCount;
+        return new BatchFeedbackResult(savedIds, savedIds.size(), failedCount);
+    }
+
+    public int recordFeedbackBatch(BatchFeedbackRecordRequest req) {
+        return recordFeedbackBatchDetailed(req).savedCount();
     }
 
     /**
-     * 当用户撤销忽略或短时间内恢复岗位至在招状态时，清理近窗口内刚写入的忽略反馈，防止误点+撤销污染反馈统计与洞察。
+     * 按本次忽略操作返回的反馈主键 ID 列表精确撤销，不受时间窗口限制，绝不误删其他求职方向或同业务键其他行记录。
      */
+    public int deleteFeedbackByIds(String rawPlatform, Collection<Long> feedbackIds) {
+        if (feedbackMapper == null || feedbackIds == null || feedbackIds.isEmpty()) {
+            return 0;
+        }
+        Set<Long> uniqueIds = new LinkedHashSet<>();
+        for (Long id : feedbackIds) {
+            if (id != null && id > 0) uniqueIds.add(id);
+        }
+        if (uniqueIds.isEmpty()) {
+            return 0;
+        }
+        String platform = safeNormalizePlatform(rawPlatform);
+        ScoringWriteLock.LOCK.lock();
+        try {
+            QueryWrapper<JobFeedbackEntity> qw = new QueryWrapper<JobFeedbackEntity>()
+                    .eq("platform", platform)
+                    .eq("action_type", ACTION_IGNORE)
+                    .in("id", uniqueIds);
+            return feedbackMapper.delete(qw);
+        } catch (Exception e) {
+            log.warn("按反馈 ID 精确撤销忽略反馈失败: {}", e.getMessage());
+            return 0;
+        } finally {
+            ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
     public int revokeRecentIgnoreFeedback(String rawPlatform, Collection<Long> jobIds, LocalDateTime since) {
+        return revokeRecentIgnoreFeedback(rawPlatform, jobIds, null, since);
+    }
+
+    /**
+     * 当用户在短时间内手动恢复岗位至在招状态且未携带精确 feedbackId 时，按来源行与求职方向清理近窗口内的忽略反馈，
+     * 严禁通过宽泛的 OR job_key 误删其他行或其他求职方向的反馈记录。
+     */
+    public int revokeRecentIgnoreFeedback(String rawPlatform, Collection<Long> jobIds, Long trackId, LocalDateTime since) {
         if (feedbackMapper == null || jobIds == null || jobIds.isEmpty()) {
             return 0;
         }
@@ -360,14 +478,15 @@ public class JobFeedbackService {
             return 0;
         }
         String platform = safeNormalizePlatform(rawPlatform);
+        Long scopedTrackId = trackId != null && trackId > 0 ? trackId : null;
         LocalDateTime cutoff = since != null ? since : LocalDateTime.now().minusMinutes(UNDO_REVOKE_WINDOW_MINUTES);
-        Set<String> jobKeys = new LinkedHashSet<>();
+        Set<String> legacyJobKeys = new LinkedHashSet<>();
         for (Long id : uniqueIds) {
             CanonicalJob job = resolveCanonicalJob(platform, id, null);
             if (job != null && isNonBlank(job.getJobKey())) {
-                jobKeys.add(job.getJobKey().trim());
+                legacyJobKeys.add(job.getJobKey().trim());
             } else {
-                jobKeys.add(platform + ":id:" + id);
+                legacyJobKeys.add(platform + ":id:" + id);
             }
         }
         ScoringWriteLock.LOCK.lock();
@@ -376,15 +495,17 @@ public class JobFeedbackService {
                     .eq("platform", platform)
                     .eq("action_type", ACTION_IGNORE)
                     .ge("created_at", cutoff)
+                    .eq(scopedTrackId != null, "track_id", scopedTrackId)
                     .and(w -> {
                         w.in("source_row_id", uniqueIds);
-                        if (!jobKeys.isEmpty()) {
-                            w.or().in("job_key", jobKeys);
+                        if (!legacyJobKeys.isEmpty()) {
+                            // 仅兜底历史 source_row_id 为空的记录，绝不跨行误删 source_row_id 属于其他行的反馈
+                            w.or(legacy -> legacy.isNull("source_row_id").in("job_key", legacyJobKeys));
                         }
                     });
             return feedbackMapper.delete(qw);
         } catch (Exception e) {
-            log.debug("撤销近期忽略反馈失败（忽略）: {}", e.getMessage());
+            log.warn("撤销近期忽略反馈失败: {}", e.getMessage());
             return 0;
         } finally {
             ScoringWriteLock.LOCK.unlock();
