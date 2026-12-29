@@ -1617,4 +1617,180 @@ class JobTrackMultiDirectionTest {
         assertEquals(List.of("Linux运维"),
                 env.trackService.buildRuntimeJob51Config(base51, emptyTrack, emptyProfile).getKeywords());
     }
+
+    @Test
+    void legacyTrackBackfillRunsOnceAndNeverReassignsNullJobsAfterOriginalDefaultTrackReplaced() throws Exception {
+        Path dbFile = tempDir.resolve("legacy_backfill_once.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE config (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        config_key TEXT UNIQUE NOT NULL,
+                        config_value TEXT,
+                        config_type TEXT,
+                        category TEXT,
+                        description TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            stmt.execute("""
+                    CREATE TABLE boss_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        encrypt_id TEXT,
+                        job_name TEXT,
+                        company_name TEXT,
+                        recruitment_status TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            stmt.execute("""
+                    INSERT INTO boss_data (encrypt_id, job_name, company_name, recruitment_status, created_at, updated_at)
+                    VALUES ('legacy_enc_1', '前端开发', '老公司', '招聘中', '2025-01-10 08:00:00', '2025-01-15 09:30:00')
+                    """);
+            stmt.execute("""
+                    CREATE TABLE user_preference_profile (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        is_active INTEGER NOT NULL DEFAULT 1,
+                        preset_mode TEXT,
+                        target_roles_json TEXT,
+                        home_city TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            stmt.execute("""
+                    INSERT INTO user_preference_profile (id, is_active, preset_mode, target_roles_json, home_city, created_at, updated_at)
+                    VALUES (1, 1, 'BALANCED', '["前端开发"]', '上海', '2025-01-01 00:00:00', '2025-01-01 00:00:00')
+                    """);
+        }
+
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+
+        // 1. 首次升级回填至 Track #1，并写入一次性完成标记；随后模拟用户新增 Track #2、删掉原默认轨 #1，库中存在新的无归属 NULL 岗位
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'legacy_enc_1'")) {
+                assertTrue(rs.next());
+                assertEquals("[1]", rs.getString(1));
+            }
+            try (ResultSet rs = stmt.executeQuery("SELECT config_value FROM config WHERE config_key = 'LEGACY_TRACK_MEMBERSHIP_BACKFILLED'")) {
+                assertTrue(rs.next());
+                assertEquals("1", rs.getString(1));
+            }
+            stmt.execute("""
+                    INSERT INTO user_preference_profile (id, is_active, preset_mode, target_roles_json, home_city, created_at, updated_at)
+                    VALUES (2, 1, 'BALANCED', '["AI产品经理"]', '上海', '2025-02-01 00:00:00', '2025-02-01 00:00:00')
+                    """);
+            stmt.execute("DELETE FROM job_track WHERE id = 1");
+            stmt.execute("""
+                    INSERT INTO job_track (id, name, color_tag, enabled, is_default, priority, quota_weight, profile_id, platforms_json, search_keywords_json)
+                    VALUES (2, 'AI产品经理', 'celadon', 1, 1, 100, 1, 2, '["boss"]', '["AI产品经理"]')
+                    """);
+            stmt.execute("""
+                    INSERT INTO boss_data (encrypt_id, job_name, company_name, recruitment_status, track_ids_json, created_at, updated_at)
+                    VALUES ('unowned_later', '无归属旧记录', '某公司', '招聘中', NULL, '2025-02-02 08:00:00', '2025-02-02 08:00:00')
+                    """);
+        }
+
+        // 2. 再次启动（ensureSchema），绝不得将 NULL 岗位过继给新默认方向 #2，且旧岗 [1] 保持原样为孤儿历史
+        initializer.ensureSchema();
+
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'unowned_later'")) {
+                assertTrue(rs.next());
+                assertNull(rs.getString(1), "后续重启不得再次把无归属 NULL 岗位强行回填给替换后的新默认方向 #2");
+            }
+            try (ResultSet rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'legacy_enc_1'")) {
+                assertTrue(rs.next());
+                assertEquals("[1]", rs.getString(1), "原属已删方向 #1 的历史岗应保持 [1]");
+            }
+            // 3. 即使老库尚无封口标记，但原始 Track #1 已被删除顺延至 Track #2，重启同样绝不得将 NULL 塞给 #2
+            stmt.execute("DELETE FROM config WHERE config_key = 'LEGACY_TRACK_MEMBERSHIP_BACKFILLED'");
+        }
+
+        initializer.ensureSchema();
+
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'unowned_later'")) {
+                assertTrue(rs.next());
+                assertNull(rs.getString(1), "原始 Track #1 已不存在时，首次执行封口也不得将 NULL 岗位回填给 Track #2");
+            }
+            try (ResultSet rs = stmt.executeQuery("SELECT config_value FROM config WHERE config_key = 'LEGACY_TRACK_MEMBERSHIP_BACKFILLED'")) {
+                assertTrue(rs.next());
+                assertEquals("1", rs.getString(1));
+            }
+        }
+    }
+
+    @Test
+    void freshEmptyDatabaseSealsLegacyBackfillSoFirstRestartKeepsUnassignedJobsNull() throws Exception {
+        Path dbFile = tempDir.resolve("fresh_empty_seal.db");
+        SQLiteDataSource ds = new SQLiteDataSource();
+        ds.setUrl("jdbc:sqlite:" + dbFile);
+
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            stmt.execute("""
+                    CREATE TABLE config (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        config_key TEXT UNIQUE NOT NULL,
+                        config_value TEXT,
+                        config_type TEXT,
+                        category TEXT,
+                        description TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+            stmt.execute("""
+                    CREATE TABLE boss_data (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        encrypt_id TEXT,
+                        job_name TEXT,
+                        company_name TEXT,
+                        recruitment_status TEXT,
+                        created_at TEXT,
+                        updated_at TEXT
+                    )
+                    """);
+        }
+
+        // 1. 全新空库首次启动（无存量偏好与方向）即应写入封口标记
+        ScoringSchemaInitializer initializer = new ScoringSchemaInitializer(ds);
+        initializer.ensureSchema();
+
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery("SELECT config_value FROM config WHERE config_key = 'LEGACY_TRACK_MEMBERSHIP_BACKFILLED'")) {
+                assertTrue(rs.next(), "全新空库初始化后应直接写入一次性迁移封口标记");
+                assertEquals("1", rs.getString(1));
+            }
+            // 2. 应用随后自动创建默认方向 #1，且用户通过探索寻岗收录无方向归属岗位（track_ids_json = NULL）
+            stmt.execute("""
+                    INSERT INTO user_preference_profile (id, is_active, preset_mode, target_roles_json, home_city, created_at, updated_at)
+                    VALUES (1, 1, 'BALANCED', '["Java后端"]', '上海', '2026-01-01 00:00:00', '2026-01-01 00:00:00')
+                    """);
+            stmt.execute("""
+                    INSERT INTO job_track (id, name, color_tag, enabled, is_default, priority, quota_weight, profile_id, platforms_json, search_keywords_json)
+                    VALUES (1, 'Java后端', 'celadon', 1, 1, 100, 1, 1, '["boss"]', '["Java后端"]')
+                    """);
+            stmt.execute("""
+                    INSERT INTO boss_data (encrypt_id, job_name, company_name, recruitment_status, track_ids_json, created_at, updated_at)
+                    VALUES ('explore_unowned_1', '探索收录岗', '某科技', '招聘中', NULL, '2026-01-02 09:00:00', '2026-01-02 09:00:00')
+                    """);
+        }
+
+        // 3. 首次重启再次运行 ensureSchema，不得把探索收录的无归属岗位强行写进 [1]
+        initializer.ensureSchema();
+
+        try (Connection conn = ds.getConnection(); Statement stmt = conn.createStatement()) {
+            try (ResultSet rs = stmt.executeQuery("SELECT track_ids_json FROM boss_data WHERE encrypt_id = 'explore_unowned_1'")) {
+                assertTrue(rs.next());
+                assertNull(rs.getString(1), "新库首次重启绝不得将无方向归属岗位错误回填到默认方向 #1");
+            }
+        }
+    }
 }

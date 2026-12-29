@@ -1126,6 +1126,286 @@ class JobFeedbackServiceTest {
         assertFalse(terms.contains("低压"), "即使无长词遮蔽且原生标签直接含「低压」，系统也不得自动推荐: " + terms);
     }
 
+    @Test
+    void deletedTrackFeedbackAndOrphanJobsAreExcludedEvenWhenDownToSingleTrack() {
+        LocalDateTime now = LocalDateTime.now();
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        List<JobFeedbackEntity> allFeedbacks = new ArrayList<>();
+        List<CanonicalJob> jobs = new ArrayList<>();
+
+        // 已删除方向 #2 遗留的 10 条「方向不符(夜班)」+ 4 条「薪资偏低(9K)」反馈及对应孤儿岗
+        for (int i = 1; i <= 10; i++) {
+            String key = "boss:del-neg-" + i;
+            JobFeedbackEntity fb = row((long) i, "boss", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_ROLE_MISMATCH, "物流", "100-499人", 9.0, now.minusDays(1));
+            fb.setJobKey(key);
+            fb.setTrackId(2L);
+            allFeedbacks.add(fb);
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey(key)
+                    .jobName("夜班调度-" + i)
+                    .jobLabels("[\"夜班\"]")
+                    .jobDescription("需通宵夜班轮班")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .trackIdsJson("[2]")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        for (int i = 1; i <= 4; i++) {
+            JobFeedbackEntity fb = row(20L + i, "boss", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_SALARY_LOW, "物流", "100-499人", 9.0, now.minusDays(1));
+            fb.setJobKey("boss:del-low-" + i);
+            fb.setTrackId(2L);
+            allFeedbacks.add(fb);
+        }
+        for (int i = 1; i <= 12; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id(100L + i)
+                    .jobKey("boss:del-bg-" + i)
+                    .jobName("已删方向背景岗-" + i)
+                    .jobDescription("普通白班")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .trackIdsJson("[2]")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+
+        // 现存唯一有效方向 #1 仅有 1 条普通忽略反馈 + 12 个在招背景岗
+        JobFeedbackEntity activeFb = row(99L, "boss", JobFeedbackService.ACTION_IGNORE,
+                JobFeedbackService.REASON_OTHER, "互联网", "500-999人", 20.0, now.minusDays(1));
+        activeFb.setJobKey("boss:active-1");
+        activeFb.setTrackId(1L);
+        allFeedbacks.add(activeFb);
+        for (int i = 1; i <= 12; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id(200L + i)
+                    .jobKey("boss:active-bg-" + i)
+                    .jobName("后端开发-" + i)
+                    .jobDescription("负责 Java 服务端开发")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .trackIdsJson("[1]")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+
+        when(mapper.selectList(any())).thenAnswer(inv -> allFeedbacks);
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
+        when(adapter.listAllJobs()).thenAnswer(inv -> jobs);
+        PlatformJobAdapterRegistry reg = mock(PlatformJobAdapterRegistry.class);
+        when(reg.listAllAdapters()).thenReturn(List.of(adapter));
+        when(reg.find(ScoringModels.PLATFORM_BOSS)).thenReturn(Optional.of(adapter));
+
+        JobTrackEntity track1 = new JobTrackEntity();
+        track1.setId(1L);
+        track1.setPlatformsJson("[\"boss\"]");
+        JobTrackService trackService = mock(JobTrackService.class);
+        when(trackService.listTrackEntities()).thenReturn(List.of(track1));
+        when(trackService.getProfileForTrack(1L)).thenReturn(PreferenceProfileDto.builder()
+                .targetRoles(List.of("Java后端"))
+                .coreSkills(List.of("Java"))
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        JobFeedbackService svc = new JobFeedbackService(mapper, reg, null, trackService);
+
+        // 1. 全局视图（即使删回单方向）也必须剔除已删方向 #2 的反馈与孤儿岗，严禁给 #1 出错误建议
+        JobFeedbackService.FeedbackInsightsDto global = svc.getInsights(30, null);
+        assertEquals(1, global.getTotalCount(), "已删方向 #2 的旧反馈不得计入有效全局统计");
+        assertTrue(global.getSuggestions().isEmpty(), "已删方向 #2 的反馈与孤儿岗严禁污染现存方向 #1 的调优建议");
+
+        // 2. 指定有效方向 #1 同样仅见本方向 1 条反馈
+        JobFeedbackService.FeedbackInsightsDto forTrack1 = svc.getInsights(30, 1L);
+        assertEquals(1, forTrack1.getTotalCount());
+        assertTrue(forTrack1.getSuggestions().isEmpty());
+
+        // 3. 显式查询已删方向 #2 直接返回空洞察
+        JobFeedbackService.FeedbackInsightsDto forDeletedTrack = svc.getInsights(30, 2L);
+        assertEquals(0, forDeletedTrack.getTotalCount());
+        assertTrue(forDeletedTrack.getSuggestions().isEmpty());
+
+        // 4. 补足有效方向 #1 自己的 9 条「驻场」拒岗后，全局与 #1 视图均应只推荐「驻场」、绝不推荐 #2 的「夜班」
+        for (int i = 1; i <= 9; i++) {
+            String key = "boss:active-neg-" + i;
+            JobFeedbackEntity fb = row(300L + i, "boss", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_ROLE_MISMATCH, "互联网", "500-999人", 18.0, now.minusDays(1));
+            fb.setJobKey(key);
+            fb.setTrackId(1L);
+            allFeedbacks.add(fb);
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id(300L + i)
+                    .jobKey(key)
+                    .jobName("Java工程师-" + i)
+                    .jobLabels("[\"驻场\"]")
+                    .jobDescription("需长期客户现场驻场")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .trackIdsJson("[1]")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        List<String> suggestedGlobal = svc.getInsights(30, null).getSuggestions().stream()
+                .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue)
+                .toList();
+        assertTrue(suggestedGlobal.contains("驻场"), "有效方向 #1 自身样本应正常推荐「驻场」: " + suggestedGlobal);
+        assertFalse(suggestedGlobal.contains("夜班"), "已删方向 #2 的特征词「夜班」绝不可串入推荐: " + suggestedGlobal);
+    }
+
+    @Test
+    void unassignedLegacyFeedbackAndUnownedJobsNeverPolluteTrackLearning() {
+        LocalDateTime now = LocalDateTime.now();
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        List<JobFeedbackEntity> legacyNullFeedbacks = new ArrayList<>();
+        List<CanonicalJob> jobs = new ArrayList<>();
+
+        // 早期无方向归属（track_id = NULL）的 10 条「方向不符(弱电)」+ 4 条「薪资偏低(8K)」反馈，及无 track_ids_json 的老岗位
+        for (int i = 1; i <= 10; i++) {
+            String key = "boss:legacy-null-" + i;
+            JobFeedbackEntity fb = row((long) i, "boss", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_ROLE_MISMATCH, "工程", "100-499人", 8.0, now.minusDays(1));
+            fb.setJobKey(key);
+            fb.setTrackId(null);
+            legacyNullFeedbacks.add(fb);
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id((long) i)
+                    .jobKey(key)
+                    .jobName("弱电工程师-" + i)
+                    .jobLabels("[\"弱电\"]")
+                    .jobDescription("负责弱电施工布线")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .trackIdsJson(null)
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+        for (int i = 1; i <= 4; i++) {
+            JobFeedbackEntity fb = row(30L + i, "boss", JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_SALARY_LOW, "工程", "100-499人", 8.0, now.minusDays(1));
+            fb.setJobKey("boss:legacy-low-" + i);
+            fb.setTrackId(null);
+            legacyNullFeedbacks.add(fb);
+        }
+        for (int i = 1; i <= 12; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id(100L + i)
+                    .jobKey("boss:legacy-bg-" + i)
+                    .jobName("无归属旧岗-" + i)
+                    .jobDescription("普通岗位")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .trackIdsJson(null)
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_BOSS)
+                    .id(200L + i)
+                    .jobKey("boss:t2-bg-" + i)
+                    .jobName("AI产品经理-" + i)
+                    .jobDescription("负责大模型产品规划")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .trackIdsJson("[2]")
+                    .lastSeenAt(now.minusDays(1))
+                    .build());
+        }
+
+        when(mapper.selectList(any())).thenAnswer(inv -> {
+            com.baomidou.mybatisplus.core.conditions.query.QueryWrapper<?> query = inv.getArgument(0);
+            String sql = query.getSqlSegment() == null ? "" : query.getSqlSegment();
+            if (sql.contains("track_id")) {
+                assertFalse(sql.toUpperCase(Locale.ROOT).contains("IS NULL"),
+                        "方向体系启用后即使只剩单方向，按方向查询也不得拼接 OR track_id IS NULL");
+            }
+            return legacyNullFeedbacks;
+        });
+
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
+        when(adapter.listAllJobs()).thenReturn(jobs);
+        // 同时验证：跨轨岗位 [2, 99] 在 99 已删后自动归属 #2；多已删方向 [99, 100] 保留已删方向 ID 而非退化为 NULL
+        CanonicalJob crossWithDeleted = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS)
+                .id(500L)
+                .jobKey("boss:cross-del")
+                .jobName("AI产品专员")
+                .trackIdsJson("[2,99]")
+                .build();
+        CanonicalJob allDeletedCross = CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS)
+                .id(501L)
+                .jobKey("boss:all-del-cross")
+                .jobName("多已删方向历史岗")
+                .trackIdsJson("[99,100]")
+                .build();
+        when(adapter.getJobById(500L)).thenReturn(crossWithDeleted);
+        when(adapter.getJobById(501L)).thenReturn(allDeletedCross);
+
+        PlatformJobAdapterRegistry reg = mock(PlatformJobAdapterRegistry.class);
+        when(reg.listAllAdapters()).thenReturn(List.of(adapter));
+        when(reg.find(ScoringModels.PLATFORM_BOSS)).thenReturn(Optional.of(adapter));
+
+        JobTrackEntity track2 = new JobTrackEntity();
+        track2.setId(2L);
+        track2.setPlatformsJson("[\"boss\"]");
+        JobTrackService trackService = mock(JobTrackService.class);
+        when(trackService.listTrackEntities()).thenReturn(List.of(track2));
+        when(trackService.getProfileForTrack(2L)).thenReturn(PreferenceProfileDto.builder()
+                .targetRoles(List.of("AI产品经理"))
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        JobFeedbackService svc = new JobFeedbackService(mapper, reg, null, trackService);
+
+        // 1. 指定方向 #2 严格不包含无方向归属旧反馈
+        JobFeedbackService.FeedbackInsightsDto track2Insights = svc.getInsights(30, 2L);
+        assertEquals(0, track2Insights.getTotalCount(), "无方向归属旧反馈不得计入指定方向 #2 统计");
+        assertTrue(track2Insights.getSuggestions().isEmpty(), "无方向归属旧反馈不得生成方向 #2 调优建议");
+
+        // 2. 全局视图只读展示不崩，但学习建议严格排除 track_id IS NULL 旧记录，绝不把旧记录混进新方向 #2 学习
+        JobFeedbackService.FeedbackInsightsDto globalInsights = svc.getInsights(30, null);
+        assertEquals(14, globalInsights.getTotalCount(), "全局只读视图仍可看到未归属汇总");
+        assertTrue(globalInsights.getSuggestions().isEmpty(),
+                "单方向全局视图下 track_id IS NULL 的无归属旧反馈绝不得参与调优学习");
+
+        // 3. 仅剩唯一有效归属的跨轨岗位在全部方向视图操作时自动回填有效 trackId
+        JobFeedbackMapper writeMapper = mock(JobFeedbackMapper.class);
+        when(writeMapper.selectList(any())).thenReturn(List.of());
+        when(writeMapper.insert(any(JobFeedbackEntity.class))).thenReturn(1);
+        JobFeedbackService writeSvc = new JobFeedbackService(writeMapper, reg, null, trackService);
+        JobFeedbackEntity saved = writeSvc.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                .platform("boss")
+                .jobId(500L)
+                .reasonCode(JobFeedbackService.REASON_ROLE_MISMATCH)
+                .build());
+        assertNotNull(saved);
+        assertEquals(2L, saved.getTrackId(), "跨轨岗位其余方向已删时应自动归属至唯一剩余有效方向 #2");
+
+        // 4. 多个历史方向均已删除的跨轨岗位 [99, 100] 写反馈时保留已删方向 ID，避免退化为 NULL 混入全局统计
+        JobFeedbackEntity savedAllDeleted = writeSvc.recordFeedback(JobFeedbackService.FeedbackRecordRequest.builder()
+                .platform("boss")
+                .jobId(501L)
+                .reasonCode(JobFeedbackService.REASON_ROLE_MISMATCH)
+                .build());
+        assertNotNull(savedAllDeleted);
+        assertEquals(99L, savedAllDeleted.getTrackId(), "多已删方向孤儿岗应保留历史方向 ID 而非落成 NULL");
+        JobFeedbackMapper singleRowMapper = mock(JobFeedbackMapper.class);
+        when(singleRowMapper.selectList(any())).thenReturn(List.of(savedAllDeleted));
+        JobFeedbackService checkSvc = new JobFeedbackService(singleRowMapper, reg, null, trackService);
+        assertEquals(0, checkSvc.getInsights(30, null).getTotalCount(),
+                "多已删方向孤儿岗反馈不得计入有效全局统计");
+    }
+
     private static JobFeedbackEntity row(
             Long id, String platform, String action, String reason, String industry, String scale, Double salaryK, LocalDateTime at
     ) {

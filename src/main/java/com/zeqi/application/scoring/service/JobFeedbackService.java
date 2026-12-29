@@ -286,11 +286,24 @@ public class JobFeedbackService {
         Double salaryMedianK = resolveSalaryMedianK(job != null ? job.getSalary() : null);
 
         Long trackId = req.getTrackId() != null && req.getTrackId() > 0 ? req.getTrackId() : null;
-        // 在「全部方向」视图操作且岗位仅归属唯一求职方向时，自动补全 trackId，减少无方向归属反馈。
+        // 在「全部方向」视图操作且岗位仅归属唯一有效求职方向时，自动补全 trackId，减少无方向归属反馈；
+        // 若岗位显式记录的多个历史方向均已删除，保留其历史方向 ID，避免退化为 NULL 混入全局无归属统计。
         if (trackId == null && job != null && isNonBlank(job.getTrackIdsJson())) {
             List<Long> ownerTracks = JobTrackService.parseTrackIds(job.getTrackIdsJson());
             if (ownerTracks.size() == 1) {
                 trackId = ownerTracks.get(0);
+            } else if (ownerTracks.size() > 1 && jobTrackService != null) {
+                TrackWorkspaceState ws = inspectTrackWorkspace();
+                if (ws.trackScoped()) {
+                    List<Long> activeOwners = ownerTracks.stream()
+                            .filter(ws.validTrackIds()::contains)
+                            .toList();
+                    if (activeOwners.size() == 1) {
+                        trackId = activeOwners.get(0);
+                    } else if (activeOwners.isEmpty()) {
+                        trackId = ownerTracks.get(0);
+                    }
+                }
             }
         }
 
@@ -542,15 +555,22 @@ public class JobFeedbackService {
         }
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime since = now.minusDays(days);
-        TrackWorkspaceCheck trackCheck = checkMultiTrackWorkspace();
-        boolean multiTrackWorkspace = trackCheck.multiTrack();
+        TrackWorkspaceState trackState = inspectTrackWorkspace();
+        boolean multiTrackWorkspace = trackState.multiTrack();
+
+        // 若显式请求的 trackId 已不属于当前有效方向表（已删除方向），直接返回空洞察
+        if (trackId != null && trackId > 0
+                && trackState.trackScoped()
+                && !trackState.validTrackIds().contains(trackId)) {
+            return emptyInsights(days, trackId);
+        }
 
         QueryWrapper<JobFeedbackEntity> qw = new QueryWrapper<JobFeedbackEntity>()
                 .ge("created_at", since)
                 .orderByDesc("created_at");
         if (trackId != null && trackId > 0) {
-            if (multiTrackWorkspace) {
-                // 多求职方向下严格按 track_id 隔离，防止不同方向或全局 NULL 反馈交叉污染调优建议。
+            if (trackState.trackScoped() || trackState.failed()) {
+                // 方向体系启用后严格按 track_id 隔离，不再把 track_id IS NULL 的历史无归属反馈混入指定方向。
                 qw.eq("track_id", trackId);
             } else {
                 qw.and(w -> w.eq("track_id", trackId).or().isNull("track_id"));
@@ -561,12 +581,86 @@ public class JobFeedbackService {
             return emptyInsights(days, trackId);
         }
 
+        // 先隔离已删除方向的旧反馈（及指定方向场景下的非本方向/无归属旧记录），再去重，避免已删方向记录覆盖有效方向。
+        List<JobFeedbackEntity> scopedRows = filterFeedbackRowsByWorkspace(rawRows, trackId, trackState);
+        if (scopedRows.isEmpty()) {
+            return emptyInsights(days, trackId);
+        }
+
         // 按 (platform, job_key) 去重，保留最近一次反馈，避免同一岗位重复操作放大计数。
-        List<JobFeedbackEntity> rows = deduplicateFeedbackRows(rawRows);
+        List<JobFeedbackEntity> rows = deduplicateFeedbackRows(scopedRows);
         if (rows.isEmpty()) {
             return emptyInsights(days, trackId);
         }
 
+        FeedbackAggregate displayAgg = aggregateFeedback(rows);
+
+        List<TuningSuggestionDto> suggestions;
+        // 多方向工作区未指定具体 trackId（如全局汇总视图）或方向列表读取失败时，只展示只读统计画像，不生成跨方向混合的可执行调优建议。
+        if (trackState.failed() || (multiTrackWorkspace && (trackId == null || trackId <= 0))) {
+            suggestions = Collections.emptyList();
+        } else {
+            Long learningTrackId = (trackId != null && trackId > 0) ? trackId : trackState.singleTrackId();
+            List<JobFeedbackEntity> learningRows;
+            if (trackState.trackScoped() && learningTrackId != null) {
+                if (trackId != null && trackId > 0) {
+                    learningRows = rows;
+                } else {
+                    // 单方向工作区在全局视图下生成调优建议时，严格只学习归属该有效方向的反馈，排除 track_id IS NULL 的旧记录。
+                    List<JobFeedbackEntity> ownedRaw = scopedRows.stream()
+                            .filter(r -> r != null && learningTrackId.equals(r.getTrackId()))
+                            .toList();
+                    learningRows = deduplicateFeedbackRows(ownedRaw);
+                }
+            } else {
+                learningRows = rows;
+            }
+
+            if (learningRows.isEmpty()) {
+                suggestions = Collections.emptyList();
+            } else {
+                FeedbackAggregate learningAgg = learningRows == rows
+                        ? displayAgg
+                        : aggregateFeedback(learningRows);
+                ProfileLoadResult profileResult = loadProfileWithStatus(learningTrackId);
+                suggestions = buildDeterministicSuggestions(
+                        days, now, since, learningTrackId, trackState, learningRows,
+                        learningAgg.reasonStats(), learningAgg.reasonCounts(),
+                        learningAgg.salaryLowSamples(), learningAgg.observedIndustries(),
+                        profileResult.profile(), profileResult.failed());
+            }
+        }
+
+        return FeedbackInsightsDto.builder()
+                .days(days)
+                .trackId(trackId)
+                .totalCount(displayAgg.total())
+                .ignoreCount(displayAgg.ignoreCount())
+                .blacklistCount(displayAgg.blacklistCount())
+                .unclassifiedCount(displayAgg.unclassifiedCount())
+                .reasonDistribution(displayAgg.reasonStats())
+                .topIndustries(displayAgg.topIndustries())
+                .topScales(displayAgg.topScales())
+                .salaryBands(displayAgg.salaryBands())
+                .suggestions(suggestions)
+                .build();
+    }
+
+    private record FeedbackAggregate(
+            int total,
+            int ignoreCount,
+            int blacklistCount,
+            int unclassifiedCount,
+            Map<String, Integer> reasonCounts,
+            List<ReasonStatDto> reasonStats,
+            List<Double> salaryLowSamples,
+            Set<String> observedIndustries,
+            List<NameCountDto> topIndustries,
+            List<NameCountDto> topScales,
+            List<NameCountDto> salaryBands
+    ) {}
+
+    private static FeedbackAggregate aggregateFeedback(List<JobFeedbackEntity> rows) {
         int total = rows.size();
         int ignoreCount = 0;
         int blacklistCount = 0;
@@ -638,30 +732,38 @@ public class JobFeedbackService {
                 .map(e -> new NameCountDto(e.getKey(), e.getValue()))
                 .toList();
 
-        List<TuningSuggestionDto> suggestions;
-        // 多方向工作区未指定具体 trackId（如全局汇总视图）或方向列表读取失败时，只展示只读统计画像，不生成跨方向混合的可执行调优建议。
-        if (trackCheck.failed() || (multiTrackWorkspace && (trackId == null || trackId <= 0))) {
-            suggestions = Collections.emptyList();
-        } else {
-            ProfileLoadResult profileResult = loadProfileWithStatus(trackId);
-            suggestions = buildDeterministicSuggestions(
-                    days, now, since, trackId, multiTrackWorkspace, rows, reasonStats, reasonCounts,
-                    salaryLowSamples, industryCounts.keySet(), profileResult.profile(), profileResult.failed());
-        }
+        return new FeedbackAggregate(
+                total, ignoreCount, blacklistCount, unclassifiedCount,
+                reasonCounts, reasonStats, salaryLowSamples,
+                industryCounts.keySet(), topIndustries, topScales, salaryBands
+        );
+    }
 
-        return FeedbackInsightsDto.builder()
-                .days(days)
-                .trackId(trackId)
-                .totalCount(total)
-                .ignoreCount(ignoreCount)
-                .blacklistCount(blacklistCount)
-                .unclassifiedCount(unclassifiedCount)
-                .reasonDistribution(reasonStats)
-                .topIndustries(topIndustries)
-                .topScales(topScales)
-                .salaryBands(salaryBands)
-                .suggestions(suggestions)
-                .build();
+    private static List<JobFeedbackEntity> filterFeedbackRowsByWorkspace(
+            List<JobFeedbackEntity> rawRows,
+            Long requestedTrackId,
+            TrackWorkspaceState trackState
+    ) {
+        if (rawRows == null || rawRows.isEmpty()) return Collections.emptyList();
+        if (!trackState.trackScoped()) {
+            return rawRows;
+        }
+        List<JobFeedbackEntity> out = new ArrayList<>(rawRows.size());
+        for (JobFeedbackEntity row : rawRows) {
+            if (row == null) continue;
+            Long rowTrackId = row.getTrackId();
+            if (requestedTrackId != null && requestedTrackId > 0) {
+                if (requestedTrackId.equals(rowTrackId)) {
+                    out.add(row);
+                }
+            } else {
+                // 全局统计剔除指向已删除方向的旧反馈；无方向归属记录仅保留于只读统计，学习阶段再严格排除。
+                if (rowTrackId == null || trackState.validTrackIds().contains(rowTrackId)) {
+                    out.add(row);
+                }
+            }
+        }
+        return out;
     }
 
     private List<TuningSuggestionDto> buildDeterministicSuggestions(
@@ -669,7 +771,7 @@ public class JobFeedbackService {
             LocalDateTime now,
             LocalDateTime since,
             Long trackId,
-            boolean multiTrackWorkspace,
+            TrackWorkspaceState trackState,
             List<JobFeedbackEntity> dedupedRows,
             List<ReasonStatDto> reasonStats,
             Map<String, Integer> reasonCounts,
@@ -686,9 +788,10 @@ public class JobFeedbackService {
         // 建议 1：因薪资偏低多次忽略 -> 建议提高硬底薪
         int salaryLowCount = reasonCounts.getOrDefault(REASON_SALARY_LOW, 0);
         if (salaryLowCount >= 3 && !salaryLowSamples.isEmpty()) {
-            Collections.sort(salaryLowSamples);
-            int p75Idx = Math.min(salaryLowSamples.size() - 1, (int) Math.floor(salaryLowSamples.size() * 0.75));
-            int rejectedCapK = Math.max(1, (int) Math.round(salaryLowSamples.get(p75Idx)));
+            List<Double> sortedLow = new ArrayList<>(salaryLowSamples);
+            Collections.sort(sortedLow);
+            int p75Idx = Math.min(sortedLow.size() - 1, (int) Math.floor(sortedLow.size() * 0.75));
+            int rejectedCapK = Math.max(1, (int) Math.round(sortedLow.get(p75Idx)));
             int suggestedFloor = Math.min(200, rejectedCapK + 1);
             if (currentFloor == null || suggestedFloor > currentFloor) {
                 out.add(TuningSuggestionDto.builder()
@@ -724,7 +827,7 @@ public class JobFeedbackService {
         if (!profileLoadFailed && profile != null && keywordNegativeCount >= MIN_ROLE_MISMATCH_NEGATIVES && out.size() < 3) {
             int maxKwSlots = Math.min(2, 3 - out.size());
             out.addAll(buildRoleMismatchKeywordSuggestions(
-                    days, now, since, trackId, multiTrackWorkspace, dedupedRows, observedIndustries, profile, maxKwSlots));
+                    days, now, since, trackId, trackState, dedupedRows, observedIndustries, profile, maxKwSlots));
         }
 
         // 建议 4：学历或经验门槛高频不符 -> 仅温和提醒核对筛选（不直接一键开启严格学历一票否决）
@@ -775,7 +878,7 @@ public class JobFeedbackService {
             LocalDateTime now,
             LocalDateTime since,
             Long trackId,
-            boolean multiTrackWorkspace,
+            TrackWorkspaceState trackState,
             List<JobFeedbackEntity> dedupedRows,
             Set<String> observedIndustries,
             PreferenceProfileDto profile,
@@ -805,12 +908,12 @@ public class JobFeedbackService {
 
         // 正向保护与受影响统计必须覆盖当前方向全部相关平台（防止在智联拒岗、在 Boss 收藏被跨平台误伤）；
         // 任一依赖数据读取异常时，本轮必须 Fail-Closed 停止生成排雷词建议，绝不将未知状态描述为零误伤。
-        LinkedHashMap<String, PlatformJobAdapter> adaptersByPlatform = resolveRelatedAdapters(trackId, feedbackPlatforms);
+        LinkedHashMap<String, PlatformJobAdapter> adaptersByPlatform = resolveRelatedAdapters(trackId, feedbackPlatforms, trackState);
         if (adaptersByPlatform == null || adaptersByPlatform.isEmpty()) {
             return Collections.emptyList();
         }
 
-        Set<String> trackedPositiveKeys = loadTrackedPositiveCompositeKeys(trackId);
+        Set<String> trackedPositiveKeys = loadTrackedPositiveCompositeKeys(trackId, trackState);
         if (trackedPositiveKeys == null) {
             return Collections.emptyList();
         }
@@ -843,9 +946,14 @@ public class JobFeedbackService {
 
             for (CanonicalJob job : jobs) {
                 if (job == null || !isNonBlank(job.getJobKey())) continue;
+                // 已删除求职方向的历史孤儿岗一律隔离，不参与当前方向负样本、背景池或正向保护计算
+                if (trackState.trackScoped()
+                        && JobTrackService.isOrphanedDeletedTrackJob(job.getTrackIdsJson(), trackState.validTrackIds())) {
+                    continue;
+                }
                 String key = job.getJobKey().trim();
                 String ck = compositeKey(platform, key);
-                boolean inTrack = belongsToTrack(job, trackId, multiTrackWorkspace);
+                boolean inTrack = belongsToTrack(job, trackId, trackState.trackScoped());
 
                 boolean isPositiveProtected = starredKeys.contains(key)
                         || CanonicalJob.isPlatformFavorite(job.getIsPlatformFavorite(), job.getSourceType())
@@ -1042,7 +1150,11 @@ public class JobFeedbackService {
         return results;
     }
 
-    private LinkedHashMap<String, PlatformJobAdapter> resolveRelatedAdapters(Long trackId, Set<String> feedbackPlatforms) {
+    private LinkedHashMap<String, PlatformJobAdapter> resolveRelatedAdapters(
+            Long trackId,
+            Set<String> feedbackPlatforms,
+            TrackWorkspaceState trackState
+    ) {
         LinkedHashMap<String, PlatformJobAdapter> map = new LinkedHashMap<>();
         List<PlatformJobAdapter> registered;
         try {
@@ -1061,17 +1173,22 @@ public class JobFeedbackService {
         // 兼容仅 stub find(platform) 的单测场景，并补齐当前轨道配置平台
         Set<String> extraPlatforms = new LinkedHashSet<>(feedbackPlatforms);
         if (trackId != null && trackId > 0 && jobTrackService != null) {
-            try {
-                JobTrackEntity track = jobTrackService.listTrackEntities().stream()
-                        .filter(t -> trackId.equals(t.getId()))
-                        .findFirst()
-                        .orElse(null);
-                if (track != null) {
-                    extraPlatforms.addAll(JobTrackService.resolveStoredPlatforms(track.getPlatformsJson()));
+            JobTrackEntity cachedTrack = trackState != null ? trackState.tracksById().get(trackId) : null;
+            if (cachedTrack != null) {
+                extraPlatforms.addAll(JobTrackService.resolveStoredPlatforms(cachedTrack.getPlatformsJson()));
+            } else {
+                try {
+                    JobTrackEntity track = jobTrackService.listTrackEntities().stream()
+                            .filter(t -> trackId.equals(t.getId()))
+                            .findFirst()
+                            .orElse(null);
+                    if (track != null) {
+                        extraPlatforms.addAll(JobTrackService.resolveStoredPlatforms(track.getPlatformsJson()));
+                    }
+                } catch (Exception e) {
+                    log.warn("读取求职方向 {} 关联平台配置失败，为避免正向保护漏检已暂停本轮排雷词建议: {}", trackId, e.getMessage());
+                    return null;
                 }
-            } catch (Exception e) {
-                log.warn("读取求职方向 {} 关联平台配置失败，为避免正向保护漏检已暂停本轮排雷词建议: {}", trackId, e.getMessage());
-                return null;
             }
         }
         for (String p : extraPlatforms) {
@@ -1088,7 +1205,7 @@ public class JobFeedbackService {
         return map;
     }
 
-    private Set<String> loadTrackedPositiveCompositeKeys(Long trackId) {
+    private Set<String> loadTrackedPositiveCompositeKeys(Long trackId, TrackWorkspaceState trackState) {
         if (applicationTrackerMapper == null) return Collections.emptySet();
         try {
             QueryWrapper<JobApplicationTrackerEntity> qw = new QueryWrapper<JobApplicationTrackerEntity>()
@@ -1099,7 +1216,12 @@ public class JobFeedbackService {
             Set<String> keys = new HashSet<>();
             for (JobApplicationTrackerEntity item : tracked) {
                 if (item == null || !isNonBlank(item.getJobKey())) continue;
-                if (trackId != null && trackId > 0 && item.getTrackId() != null && !trackId.equals(item.getTrackId())) {
+                Long itemTrackId = item.getTrackId();
+                if (itemTrackId != null && trackState != null && trackState.trackScoped()
+                        && !trackState.validTrackIds().contains(itemTrackId)) {
+                    continue;
+                }
+                if (trackId != null && trackId > 0 && itemTrackId != null && !trackId.equals(itemTrackId)) {
                     continue;
                 }
                 keys.add(compositeKey(safeNormalizePlatform(item.getPlatform()), item.getJobKey()));
@@ -1111,16 +1233,41 @@ public class JobFeedbackService {
         }
     }
 
-    private record TrackWorkspaceCheck(boolean multiTrack, boolean failed) {}
+    private record TrackWorkspaceState(
+            boolean trackScoped,
+            boolean multiTrack,
+            Long singleTrackId,
+            Set<Long> validTrackIds,
+            Map<Long, JobTrackEntity> tracksById,
+            boolean failed
+    ) {}
 
-    private TrackWorkspaceCheck checkMultiTrackWorkspace() {
-        if (jobTrackService == null) return new TrackWorkspaceCheck(false, false);
+    private TrackWorkspaceState inspectTrackWorkspace() {
+        if (jobTrackService == null) {
+            return new TrackWorkspaceState(false, false, null, Set.of(), Map.of(), false);
+        }
         try {
             List<JobTrackEntity> tracks = jobTrackService.listTrackEntities();
-            return new TrackWorkspaceCheck(tracks != null && tracks.size() > 1, false);
+            if (tracks == null || tracks.isEmpty()) {
+                return new TrackWorkspaceState(false, false, null, Set.of(), Map.of(), false);
+            }
+            LinkedHashSet<Long> validIds = new LinkedHashSet<>();
+            Map<Long, JobTrackEntity> byId = new LinkedHashMap<>();
+            for (JobTrackEntity t : tracks) {
+                if (t != null && t.getId() != null && t.getId() > 0) {
+                    validIds.add(t.getId());
+                    byId.put(t.getId(), t);
+                }
+            }
+            if (validIds.isEmpty()) {
+                return new TrackWorkspaceState(false, false, null, Set.of(), Map.of(), false);
+            }
+            boolean multi = validIds.size() > 1;
+            Long singleId = validIds.size() == 1 ? validIds.iterator().next() : null;
+            return new TrackWorkspaceState(true, multi, singleId, Set.copyOf(validIds), Map.copyOf(byId), false);
         } catch (Exception e) {
             log.warn("读取求职方向列表失败，为避免跨方向串扰已暂停本轮调优建议: {}", e.getMessage());
-            return new TrackWorkspaceCheck(false, true);
+            return new TrackWorkspaceState(false, false, null, Set.of(), Map.of(), true);
         }
     }
 
@@ -1145,11 +1292,14 @@ public class JobFeedbackService {
         return new JobTextSample(job, labels, metaHaystack, jdLower);
     }
 
-    private static boolean belongsToTrack(CanonicalJob job, Long trackId, boolean multiTrackWorkspace) {
-        if (trackId == null || trackId <= 0) return true;
+    private static boolean belongsToTrack(CanonicalJob job, Long trackId, boolean trackScoped) {
+        if (trackId == null || trackId <= 0) {
+            return !trackScoped;
+        }
         List<Long> ids = JobTrackService.parseTrackIds(job.getTrackIdsJson());
         if (ids.isEmpty()) {
-            return !multiTrackWorkspace;
+            // 方向体系启用后，无 track_ids_json 的历史无归属旧岗位不再混入按方向学习样本
+            return !trackScoped;
         }
         return ids.contains(trackId);
     }

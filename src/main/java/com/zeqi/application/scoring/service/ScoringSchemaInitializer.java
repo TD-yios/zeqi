@@ -68,8 +68,8 @@ public class ScoringSchemaInitializer {
             ensureGeoCacheTable(stmt);
             ensureJobChangeLogTable(stmt);
             ensureApplicationTrackerTable(stmt);
-            ensureJobTrackTable(conn, stmt);
-            backfillLegacyTrackMembership(stmt);
+            boolean justMigratedLegacyTrack = ensureJobTrackTable(conn, stmt);
+            backfillLegacyTrackMembership(conn, stmt, justMigratedLegacyTrack);
             ensureNotificationTables(conn, stmt);
             ensureM3IntelAndHistoryTables(stmt);
             ensurePlatformCommTables(stmt);
@@ -1117,7 +1117,7 @@ public class ScoringSchemaInitializer {
     /**
      * M1.5：创建「求职岗位（job_track）」中枢表并无损迁移存量单偏好档案为默认 Track #1。
      */
-    private void ensureJobTrackTable(Connection conn, Statement stmt) throws SQLException {
+    private boolean ensureJobTrackTable(Connection conn, Statement stmt) throws SQLException {
         stmt.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS job_track (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1146,7 +1146,7 @@ public class ScoringSchemaInitializer {
             if (rs.next()) trackCount = rs.getLong(1);
         }
         if (trackCount > 0) {
-            return;
+            return false;
         }
 
         // 若存量库已有 user_preference_profile，自动包装为默认求职岗位 Track #1，实现单岗用户零感无损升级
@@ -1168,7 +1168,7 @@ public class ScoringSchemaInitializer {
             }
         }
         if (profileId == null) {
-            return;
+            return false;
         }
 
         if (activeResumeId != null && loadTableColumns(stmt, "boss_config").contains("default_resume_id")) {
@@ -1204,20 +1204,71 @@ public class ScoringSchemaInitializer {
             ps.executeUpdate();
         }
         log.info("已将存量活跃偏好 (profileId={}) 无损迁移为默认求职岗位 Track #1「{}」", profileId, defaultName);
-
+        return true;
     }
 
-    private void backfillLegacyTrackMembership(Statement stmt) throws SQLException {
-        long defaultTrackId;
-        try (ResultSet rs = stmt.executeQuery("SELECT id FROM job_track ORDER BY is_default DESC, priority, id LIMIT 1")) {
-            if (!rs.next()) return;
-            defaultTrackId = rs.getLong(1);
+    private static final String CONFIG_KEY_LEGACY_TRACK_BACKFILLED = "LEGACY_TRACK_MEMBERSHIP_BACKFILLED";
+
+    private void backfillLegacyTrackMembership(Connection conn, Statement stmt, boolean justMigratedLegacyTrack) throws SQLException {
+        boolean hasConfigTable = loadTableColumns(stmt, "config").contains("config_key");
+        if (hasConfigTable) {
+            try (ResultSet rs = stmt.executeQuery(
+                    "SELECT config_value FROM config WHERE config_key = '" + CONFIG_KEY_LEGACY_TRACK_BACKFILLED + "' LIMIT 1")) {
+                if (rs.next() && "1".equals(rs.getString(1))) {
+                    return;
+                }
+            } catch (SQLException ignore) {}
         }
+
+        if (justMigratedLegacyTrack) {
+            runLegacyTrackBackfillSql(stmt, 1L);
+            if (hasConfigTable) {
+                markLegacyTrackBackfilled(conn);
+            }
+            return;
+        }
+
+        if (!hasConfigTable) {
+            return;
+        }
+
+        List<Long> trackIds = new ArrayList<>();
+        try (ResultSet rs = stmt.executeQuery("SELECT id FROM job_track ORDER BY is_default DESC, priority, id")) {
+            while (rs.next()) {
+                trackIds.add(rs.getLong(1));
+            }
+        }
+        if (trackIds.isEmpty()) {
+            // 全新空库在 ensureJobTrackTable 中未发现存量偏好，无需历史迁移；直接封口避免首次重启把新收录的无归属岗位误归给默认方向 #1。
+            markLegacyTrackBackfilled(conn);
+            return;
+        }
+        // 仅在仍保持初始单一默认轨 Track #1 时执行一次存量回填；若已演进为多方向或原始 Track #1 已删除顺延新默认轨，
+        // 绝不再将无方向归属的 NULL 记录强行挂给后续默认方向，直接封口标记即可。
+        if (trackIds.size() == 1 && trackIds.get(0) == 1L) {
+            runLegacyTrackBackfillSql(stmt, 1L);
+        }
+        markLegacyTrackBackfilled(conn);
+    }
+
+    private void runLegacyTrackBackfillSql(Statement stmt, long targetTrackId) throws SQLException {
         for (String table : new String[]{"boss_data", "liepin_data", "zhilian_data", "job51_data"}) {
             if (!loadTableColumns(stmt, table).contains("track_ids_json")) continue;
-            stmt.executeUpdate("UPDATE " + table + " SET track_ids_json = '[" + defaultTrackId
+            stmt.executeUpdate("UPDATE " + table + " SET track_ids_json = '[" + targetTrackId
                     + "]' WHERE track_ids_json IS NULL OR TRIM(track_ids_json) = ''");
         }
+    }
+
+    private void markLegacyTrackBackfilled(Connection conn) {
+        String nowIso = java.time.LocalDateTime.now().toString();
+        try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                "INSERT OR REPLACE INTO config (config_key, config_value, config_type, category, description, created_at, updated_at) " +
+                "VALUES (?, '1', 'string', 'custom', '存量单偏好岗位轨道归属已完成一次性回填', ?, ?)")) {
+            ps.setString(1, CONFIG_KEY_LEGACY_TRACK_BACKFILLED);
+            ps.setString(2, nowIso);
+            ps.setString(3, nowIso);
+            ps.executeUpdate();
+        } catch (SQLException ignore) {}
     }
 
     private static String inferFirstRoleName(String targetRolesJson) {
