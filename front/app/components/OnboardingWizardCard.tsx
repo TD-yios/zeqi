@@ -23,6 +23,7 @@ import {
 } from '@/app/components/CityDistrictPicker'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
+import { normalizePlatformId } from '@/lib/platforms'
 import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 import type { CommAutoSyncConfig } from '@/lib/offers-badge'
 import {
@@ -2317,8 +2318,11 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                 >
                   <span className="privacy-mask-strong leading-snug">
                     {latestResumeSync.message}
-                    {latestResumeSync.stage === 'REVIEW_REQUIRED' && latestResumeSync.platform === 'gxrc' && (
-                      <Link href="/resumes?review=gxrc" className="ml-2 font-semibold text-primary underline">
+                    {latestResumeSync.stage === 'REVIEW_REQUIRED' && latestResumeSync.platform && (
+                      <Link
+                        href={`/resumes?review=${encodeURIComponent(normalizePlatformId(latestResumeSync.platform))}`}
+                        className="ml-2 font-semibold text-primary underline"
+                      >
                         去简历中心核对
                       </Link>
                     )}

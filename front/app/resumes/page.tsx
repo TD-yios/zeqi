@@ -66,7 +66,7 @@ import { InfoTip, Tooltip } from '@/components/ui/tooltip'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { openInControlledBrowser } from '@/lib/controlled-browser'
-import { getPlatformOnlineResumeUrl } from '@/lib/platforms'
+import { getPlatformDescriptor, getPlatformOnlineResumeUrl } from '@/lib/platforms'
 import { isImeSafeEnter } from '@/lib/utils'
 import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
@@ -560,7 +560,8 @@ export default function ResumesCenterPage() {
       void loadList()
     }
     window.addEventListener(SINGLE_DELIVER_FINISHED_EVENT, handleDeliverFinished)
-    const reviewPlatformRaw = new URLSearchParams(window.location.search).get('review')?.trim().toLowerCase() ?? ''
+    const reviewParamRaw = new URLSearchParams(window.location.search).get('review')?.trim().toLowerCase() ?? ''
+    const reviewPlatformRaw = reviewParamRaw === '51job' ? 'job51' : reviewParamRaw
     const validReviewPlatforms = new Set(['boss', 'zhilian', 'liepin', 'job51', 'wpin', 'gxrc'])
     if (validReviewPlatforms.has(reviewPlatformRaw)) {
       const controller = new AbortController()
@@ -3374,7 +3375,7 @@ export default function ResumesCenterPage() {
         open={Boolean(syncReview)}
         onClose={() => setSyncReview(null)}
         onConfirm={() => { if (syncReview) void handleSyncPlatformResume(syncReview.platform, syncReview.token) }}
-        title="更新广西人才网在线简历？"
+        title={syncReview ? `更新本机保存的${getPlatformDescriptor(syncReview.platform).displayName}在线简历？` : '更新本机保存的在线简历？'}
         description={useAi && aiConfigured
           ? '确认后会用本次预览的脱敏正文更新母版，并交给已配置的模型整理画像。取消则保留原内容。'
           : '确认后会用本次预览的脱敏正文更新母版和本地画像。取消则保留原内容。'}

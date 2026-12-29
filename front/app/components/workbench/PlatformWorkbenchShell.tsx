@@ -151,7 +151,17 @@ export default function PlatformWorkbenchShell({
 }: PlatformWorkbenchShellProps) {
   const desc = getPlatformDescriptor(platform)
 
-  const [activeView, setActiveView] = useState<WorkbenchView>(desc.requiresLogin ? 'charts' : 'jobs')
+  const [activeView, setActiveViewState] = useState<WorkbenchView>(desc.requiresLogin ? 'charts' : 'jobs')
+  const setActiveView = useCallback((next: WorkbenchView) => {
+    setActiveViewState(next)
+    if (typeof window === 'undefined') return
+    try {
+      const url = new URL(window.location.href)
+      url.searchParams.set('tab', next)
+      url.searchParams.delete('jobId')
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+    } catch {}
+  }, [])
   const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [isLoggedIn, setIsLoggedIn] = useState(!desc.requiresLogin)
   const [hasSavedSession, setHasSavedSession] = useState(false)
@@ -280,7 +290,7 @@ export default function PlatformWorkbenchShell({
     const params = new URLSearchParams(window.location.search)
     const tab = params.get('tab')
     if (tab === 'charts' || tab === 'jobs' || tab === 'advisor' || tab === 'config') {
-      setActiveView(tab)
+      setActiveViewState(tab)
     }
     const trackIdParam = params.get('trackId')
     if (trackIdParam) {
@@ -306,7 +316,7 @@ export default function PlatformWorkbenchShell({
         if (tab === 'advisor') {
           setAdvisorFocusJobId(parsedId)
         } else {
-          if (!tab) setActiveView('jobs')
+          if (!tab) setActiveViewState('jobs')
           setJobsFocusJobId(parsedId)
         }
       }

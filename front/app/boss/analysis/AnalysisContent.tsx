@@ -548,6 +548,9 @@ const AnalysisContent = memo(function AnalysisContent({
 
   // 多选批量操作（送入 AI 深度分析 / 批量忽略）
   const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const selectedIdsRef = useRef<number[]>(selectedIds)
+  selectedIdsRef.current = selectedIds
+  const lastListQueryKeyRef = useRef<string | null>(null)
 
   // 右侧滑出详情抽屉（JD核对 / 10维评分 / 公司观测与异动档案；同时支持从地图直达）
   const [drawerJobId, setDrawerJobId] = useState<number | null>(null)
@@ -563,6 +566,8 @@ const AnalysisContent = memo(function AnalysisContent({
   onFocusJobConsumedRef.current = onFocusJobConsumed
   useLayoutEffect(() => {
     detailRequestRef.current += 1
+    selectedIdsRef.current = []
+    setSelectedIds([])
   }, [platform, selectedTrackId])
 
   const fetchJobDetailById = useCallback(
@@ -1050,13 +1055,19 @@ const AnalysisContent = memo(function AnalysisContent({
         return !(hp.includes("猎头") || hp.includes("獵頭"))
       })
       const resolvedPage = data.page || toPage
+      const resolvedSize = data.size || toSize
+      const resolvedParams = new URLSearchParams(params)
+      resolvedParams.delete("discoveryCursor")
+      resolvedParams.set("page", String(resolvedPage))
+      resolvedParams.set("size", String(resolvedSize))
+      const resolvedQueryKey = `${platform}|${resolvedParams.toString()}`
       setItems(filteredItems)
       setHasDistanceResults(data.hasDistanceResults ?? null)
       setResolvedDistanceOrigin(data.distanceOrigin ?? null)
       setTotal(data.total || 0)
       setPage(resolvedPage)
       setInputPage(resolvedPage)
-      setSize(data.size || toSize)
+      setSize(resolvedSize)
       if (data.gradeCounts) setGradeCounts(data.gradeCounts)
       setUnseenCount(data.unseenCount || 0)
       setIgnoredCount(data.ignoredCount || 0)
@@ -1077,9 +1088,31 @@ const AnalysisContent = memo(function AnalysisContent({
       if (data.sourceCounts && typeof data.sourceCounts === "object") {
         setSourceCounts(data.sourceCounts)
       }
-      // 仅保留仍在当前页中的勾选 ID，避免翻页/筛选后残留看不见的选中项
+      // 仅保留仍在当前页中的勾选 ID，避免翻页/筛选后残留看不见的选中项；若因切换筛选/搜索/页码清空了勾选，给轻量提示
+      const prevQueryKey = lastListQueryKeyRef.current
+      lastListQueryKeyRef.current = resolvedQueryKey
+      const samePlatformQueryChanged =
+        prevQueryKey !== null &&
+        prevQueryKey.startsWith(`${platform}|`) &&
+        prevQueryKey !== resolvedQueryKey
       const pageIdSet = new Set(filteredItems.map((j) => j.id))
-      setSelectedIds((prev) => prev.filter((id) => pageIdSet.has(id)))
+      const prevSelected = selectedIdsRef.current
+      const nextSelected = prevSelected.filter((id) => pageIdSet.has(id))
+      const droppedCount = prevSelected.length - nextSelected.length
+      if (droppedCount > 0) {
+        selectedIdsRef.current = nextSelected
+        setSelectedIds(nextSelected)
+        if (samePlatformQueryChanged) {
+          setActionNotice({
+            success: true,
+            tone: "warn",
+            text:
+              nextSelected.length > 0
+                ? `筛选条件或页码已变化，已取消不在当前页的 ${droppedCount} 项勾选（仍保留 ${nextSelected.length} 项）`
+                : `筛选条件或页码已变化，已清空之前的 ${droppedCount} 项勾选`,
+          })
+        }
+      }
     } catch (e) {
       if (reqId === listReqSeqRef.current) {
         setHasDistanceResults(null)
@@ -1231,6 +1264,7 @@ const AnalysisContent = memo(function AnalysisContent({
       })
       const data = await res.json().catch(() => ({}))
       if (data.success) {
+        setSelectedIds((ids) => ids.filter((id) => id !== job.id))
         setActionNotice({
           success: true,
           text:
@@ -1279,6 +1313,7 @@ const AnalysisContent = memo(function AnalysisContent({
       })
       const data = await res.json().catch(() => ({}))
       if (data.success) {
+        setSelectedIds((ids) => ids.filter((id) => id !== job.id))
         setActionNotice({
           success: true,
           text: job.userArchived ? "已取消手动归档，显示状态由平台观测决定。" : "已手动归档，后续监控将跳过详情点击。",
@@ -4181,6 +4216,7 @@ const AnalysisContent = memo(function AnalysisContent({
                 <div className="flex items-center gap-2 font-medium text-blue-900 dark:text-blue-200">
                   <span>
                     已选 <strong>{selectedIds.length}</strong> 个岗位
+                    <span className="ml-1 text-[11px] font-normal text-blue-700/80 dark:text-blue-300/80">（仅当前页）</span>
                   </span>
                   <span className="text-blue-400">|</span>
                   <button

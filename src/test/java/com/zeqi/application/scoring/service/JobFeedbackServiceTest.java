@@ -1049,12 +1049,81 @@ class JobFeedbackServiceTest {
                 .toList();
         List<String> terms = kwSugs.stream().map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue).toList();
         assertTrue(terms.contains("高压电工"), "未标原因忽略样本应能驱动排雷词建议: " + terms);
+        assertFalse(terms.contains("高压"), "内置挖掘池不得再推荐跨行业高歧义短词「高压」: " + terms);
         assertFalse(terms.contains("弱电"), "未标原因样本仍须严守正向收藏零误伤保护");
         JobFeedbackService.TuningSuggestionDto hv = kwSugs.stream()
                 .filter(s -> "高压电工".equals(s.getSuggestedValue()))
                 .findFirst().orElseThrow();
         assertTrue(hv.getDetail().startsWith("近 30 天忽略的 8 个岗位中"),
                 "包含未标原因样本时文案不得冒充「因岗位方向或技能不符」: " + hv.getDetail());
+    }
+
+    @Test
+    void nativeJobLabelsNeverAutoSuggestAmbiguousShortTermsLikeHighOrLowVoltage() {
+        LocalDateTime now = LocalDateTime.now();
+        JobFeedbackMapper mapper = mock(JobFeedbackMapper.class);
+        List<JobFeedbackEntity> feedbacks = new ArrayList<>();
+        List<CanonicalJob> jobs = new ArrayList<>();
+
+        for (int i = 1; i <= 8; i++) {
+            String key = "job51:neg-amb-" + i;
+            JobFeedbackEntity fb = row((long) i, ScoringModels.PLATFORM_JOB51, JobFeedbackService.ACTION_IGNORE,
+                    JobFeedbackService.REASON_ROLE_MISMATCH, "物业管理", "500-999人", 7.0, now.minusHours(i));
+            fb.setJobKey(key);
+            feedbacks.add(fb);
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_JOB51)
+                    .id((long) i)
+                    .jobKey(key)
+                    .jobName("值班员-" + i)
+                    // 仅放孤立「高压」「低压」与无关精确词「暖通」，不放「高压电工」，防止被子串去重规则遮蔽测试结果
+                    .jobLabels("[\"高压\",\"低压\",\"暖通\"]")
+                    .jobDescription("负责机房暖通与常规设施巡检值班")
+                    .userIgnored(1)
+                    .observationStatus("IGNORED")
+                    .lastSeenAt(now)
+                    .build());
+        }
+        for (int i = 1; i <= 12; i++) {
+            jobs.add(CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_JOB51)
+                    .id(100L + i)
+                    .jobKey("job51:bg-amb-" + i)
+                    .jobName("监控运维工程师-" + i)
+                    .jobLabels("[\"Linux\",\"监控\"]")
+                    .jobDescription("负责服务器与应用监控告警响应")
+                    .userIgnored(0)
+                    .observationStatus("ACTIVE")
+                    .lastSeenAt(now)
+                    .build());
+        }
+
+        when(mapper.selectList(any())).thenReturn(feedbacks);
+        PlatformJobAdapter adapter = mock(PlatformJobAdapter.class);
+        when(adapter.platform()).thenReturn(ScoringModels.PLATFORM_JOB51);
+        when(adapter.listAllJobs()).thenReturn(jobs);
+        PlatformJobAdapterRegistry reg = mock(PlatformJobAdapterRegistry.class);
+        when(reg.listAllAdapters()).thenReturn(List.of(adapter));
+        when(reg.find(ScoringModels.PLATFORM_JOB51)).thenReturn(Optional.of(adapter));
+
+        PreferenceProfileService profileSvc = mock(PreferenceProfileService.class);
+        when(profileSvc.getOrCreateActiveProfile()).thenReturn(PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux"))
+                .excludeKeywords(List.of())
+                .hardVetoRules(new HardVetoRules())
+                .build());
+
+        JobFeedbackService svc = new JobFeedbackService(mapper, reg, profileSvc, null);
+        JobFeedbackService.FeedbackInsightsDto insights = svc.getInsights(30, null);
+        List<String> terms = insights.getSuggestions().stream()
+                .filter(s -> JobFeedbackService.SUGGEST_ADD_EXCLUDE_KEYWORD.equals(s.getActionType()))
+                .map(JobFeedbackService.TuningSuggestionDto::getSuggestedValue)
+                .toList();
+
+        assertTrue(terms.contains("暖通"), "同批无歧义原生标签「暖通」应正常推荐: " + terms);
+        assertFalse(terms.contains("高压"), "即使无长词遮蔽且原生标签直接含「高压」，系统也不得自动推荐: " + terms);
+        assertFalse(terms.contains("低压"), "即使无长词遮蔽且原生标签直接含「低压」，系统也不得自动推荐: " + terms);
     }
 
     private static JobFeedbackEntity row(

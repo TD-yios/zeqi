@@ -1833,7 +1833,8 @@ public class AiDeepAnalysisService {
                         .append(" | 远程偏好：").append(safe(profile.getRemotePreference())).append("\n");
             }
             if (profile.getExcludeKeywords() != null && !profile.getExcludeKeywords().isEmpty()) {
-                sb.append("- 个人排雷词：").append(joinList(profile.getExcludeKeywords())).append("\n");
+                sb.append("- 个人排雷词：").append(joinList(profile.getExcludeKeywords()))
+                        .append("（请结合求职者目标方向判断本岗实际职责、用工与作息特征；若仅为跨团队配合对象或明显歧义表达，勿机械扣分）\n");
             }
             if (profile.getDimensionStars() != null && !profile.getDimensionStars().isEmpty()) {
                 List<String> topFocus = profile.getDimensionStars().entrySet().stream()

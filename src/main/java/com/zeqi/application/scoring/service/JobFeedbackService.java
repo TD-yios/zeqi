@@ -66,14 +66,17 @@ public class JobFeedbackService {
         REASON_LABELS.put(REASON_OTHER, "其他原因");
     }
 
-    /** 常见非技能型拒岗高频特征短词（0-Key 本地兜底候选，最终统一经真实排雷匹配器核验） */
+    /** 常见非技能型拒岗高频特征短词（0-Key 本地兜底候选，最终统一经真实排雷匹配器核验；避免放“高压/低压”等跨行业多义短词） */
     private static final List<String> COMMON_PITFALL_TERMS = List.of(
-            "高压电工", "低压电工", "高压", "低压", "弱电", "强电", "电工证", "登高", "高处作业", "特种作业",
+            "高压电工", "低压电工", "高压配电", "高压入网", "高低压", "高压设备", "弱电", "强电", "电工证", "登高", "高处作业", "特种作业",
             "视频监控", "安防监控", "门禁", "消防", "机房", "驻场", "出差", "外派", "倒班", "夜班",
             "三班倒", "两班倒", "轮班", "值班", "单休", "大小周", "电销", "电话销售", "网销", "地推",
             "客服", "售后", "物业", "搬运", "装卸", "司机", "驾驶证", "自带车", "培训贷", "招生",
             "课程顾问", "催收", "保险代理", "房产中介", "劳务派遣", "外包", "驻外", "出国", "销售"
     );
+
+    /** 跨行业高歧义短词（统一禁止系统自动推荐为排雷词，仍允许用户按需手动添加） */
+    private static final Set<String> AMBIGUOUS_AUTO_SUGGEST_TERMS = Set.of("高压", "低压");
 
     /** 岗位标签中常见的福利/通用属性停用词，避免被误提为排雷建议 */
     private static final Set<String> LABEL_STOP_WORDS = Set.of(
@@ -755,7 +758,7 @@ public class JobFeedbackService {
         return out.size() > 3 ? out.subList(0, 3) : out;
     }
 
-    private record JobTextSample(CanonicalJob job, List<String> labels, String haystackLower) {}
+    private record JobTextSample(CanonicalJob job, List<String> labels, String metaHaystackLower, String jdLower) {}
 
     private record CandidateEvaluation(
             String term,
@@ -920,7 +923,7 @@ public class JobFeedbackService {
             }
             for (String pitfall : COMMON_PITFALL_TERMS) {
                 for (String splitPitfall : PreferenceProfileService.splitAndCleanTagList(List.of(pitfall))) {
-                    if (PreScreenScoringService.matchesExcludeKeyword(neg.haystackLower(), splitPitfall)
+                    if (matchesTrackExcludeSample(neg, splitPitfall)
                             && !isBlockedCandidate(splitPitfall, whitelistLower, userCoreAndRoleLower, activeExcludeRules)) {
                         candidatesByLower.putIfAbsent(splitPitfall.toLowerCase(Locale.ROOT), splitPitfall);
                     }
@@ -931,7 +934,7 @@ public class JobFeedbackService {
                 if (rawCanon == null || rawCanon.isBlank()) continue;
                 for (String canon : PreferenceProfileService.splitAndCleanTagList(List.of(rawCanon))) {
                     if (canon.length() < 2 || canon.length() > 14) continue;
-                    if (PreScreenScoringService.matchesExcludeKeyword(neg.haystackLower(), canon)
+                    if (matchesTrackExcludeSample(neg, canon)
                             && !isBlockedCandidate(canon, whitelistLower, userCoreAndRoleLower, activeExcludeRules)) {
                         candidatesByLower.putIfAbsent(canon.toLowerCase(Locale.ROOT), canon);
                     }
@@ -950,7 +953,7 @@ public class JobFeedbackService {
         for (String term : candidatesByLower.values()) {
             int negHits = 0;
             for (JobTextSample neg : negativePool) {
-                if (PreScreenScoringService.matchesExcludeKeyword(neg.haystackLower(), term)) {
+                if (matchesTrackExcludeSample(neg, term)) {
                     negHits++;
                 }
             }
@@ -958,7 +961,7 @@ public class JobFeedbackService {
 
             boolean hitsPositive = false;
             for (JobTextSample pos : positivePool) {
-                if (PreScreenScoringService.matchesExcludeKeyword(pos.haystackLower(), term)) {
+                if (matchesTrackExcludeSample(pos, term)) {
                     hitsPositive = true;
                     break;
                 }
@@ -968,7 +971,7 @@ public class JobFeedbackService {
             int bgHits = 0;
             List<String> sampleTitles = new ArrayList<>(2);
             for (JobTextSample bg : backgroundPool) {
-                if (PreScreenScoringService.matchesExcludeKeyword(bg.haystackLower(), term)) {
+                if (matchesTrackExcludeSample(bg, term)) {
                     bgHits++;
                     if (sampleTitles.size() < 2 && isNonBlank(bg.job().getJobName())) {
                         String title = bg.job().getJobName().trim();
@@ -1136,9 +1139,10 @@ public class JobFeedbackService {
 
     private static JobTextSample toJobTextSample(CanonicalJob job) {
         List<String> labels = PreScreenScoringService.parseStringList(job.getJobLabels());
-        String haystack = PreScreenScoringService.buildExcludeHaystack(
-                job.getCompanyName(), job.getJobName(), job.getJobDescription(), job.getIndustry(), labels);
-        return new JobTextSample(job, labels, haystack);
+        String metaHaystack = PreScreenScoringService.buildExcludeHaystack(
+                job.getCompanyName(), job.getJobName(), null, job.getIndustry(), labels);
+        String jdLower = job.getJobDescription() == null ? "" : job.getJobDescription().trim().toLowerCase(Locale.ROOT);
+        return new JobTextSample(job, labels, metaHaystack, jdLower);
     }
 
     private static boolean belongsToTrack(CanonicalJob job, Long trackId, boolean multiTrackWorkspace) {
@@ -1294,6 +1298,12 @@ public class JobFeedbackService {
         return new ArrayList<>(dedup.values());
     }
 
+    private static boolean matchesTrackExcludeSample(JobTextSample sample, String rule) {
+        if (sample == null) return false;
+        return PreScreenScoringService.matchesProfileExcludeKeyword(
+                sample.metaHaystackLower(), sample.jdLower(), rule);
+    }
+
     private static boolean isCoveredByActiveJobRules(
             JobTextSample sample,
             List<String> titleExcludeRules,
@@ -1301,10 +1311,10 @@ public class JobFeedbackService {
             List<String> trackExcludeRules
     ) {
         if (sample == null) return false;
-        // 1. 当前方向扣分提醒词与 PreScreenScoringService 同口径，匹配含公司/行业的完整 haystackLower
+        // 1. 当前方向扣分提醒词与 PreScreenScoringService.matchesProfileExcludeKeyword 同口径（含跨团队协作语境豁免）
         if (trackExcludeRules != null && !trackExcludeRules.isEmpty()) {
             for (String rule : trackExcludeRules) {
-                if (PreScreenScoringService.matchesExcludeKeyword(sample.haystackLower(), rule)) {
+                if (matchesTrackExcludeSample(sample, rule)) {
                     return true;
                 }
             }
@@ -1418,6 +1428,7 @@ public class JobFeedbackService {
         String lower = term.trim().toLowerCase(Locale.ROOT);
         if (lower.length() < 2) return true;
         if (LABEL_STOP_WORDS.contains(term.trim())) return true;
+        if (AMBIGUOUS_AUTO_SUGGEST_TERMS.contains(term.trim())) return true;
         if (whitelistLower.contains(lower)) return true;
         // 若候选词本身已被全局黑名单（岗位标题/正文）或当前方向排雷词按同一匹配器覆盖（如已有 DPU 时不再推荐 DPU硬盘），跳过重复建议。
         if (activeExcludeRules != null) {

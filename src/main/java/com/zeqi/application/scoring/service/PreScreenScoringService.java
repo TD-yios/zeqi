@@ -53,7 +53,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.5";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.6";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -2626,6 +2626,150 @@ public class PreScreenScoringService {
         return false;
     }
 
+    private static final Pattern COLLAB_EXPLICIT_VERB = Pattern.compile(
+            "(?:协调|配合|对接|协同|联动|联合|协助)");
+    private static final Pattern COLLAB_PREP_TIGHT = Pattern.compile(
+            "(?<![参给赋亲共合不认])(?:与|和|跟|同)(?:[^，,。；;：:！？!?\\r\\n、/]{1,8}[、/]){0,2}$");
+    private static final Pattern COLLAB_SUFFIX_ACTION = Pattern.compile(
+            "(?:协调|配合|对接|协同|协作|联动|合作|沟通|协助)");
+    private static final Pattern COLLAB_RECRUIT_VERB = Pattern.compile(
+            "(?:招聘|招募|诚聘|寻找)");
+    private static final Pattern COLLAB_OWNERSHIP_VERB = Pattern.compile(
+            "(?:负责|承担|从事|主责|主导|独立完成|担任|胜任|带领|管理)");
+    private static final Pattern COLLAB_SUFFIX_GROUP = Pattern.compile(
+            "^(?:[、/][^，,。；;：:！？!?\\r\\n、/]{1,8}){0,2}等?(?:相关)?(?:团队|部门|小组|同事|人员|同学)");
+    private static final Pattern COLLAB_SUFFIX_LEADERSHIP = Pattern.compile(
+            "^(?:的)?(?:日常)?(?:管理|建设|搭建|组建|考核|指标|业绩|目标|招聘|培训|带领|统筹)");
+
+    /**
+     * 方向排雷词（profile.excludeKeywords）专用匹配（与全局黑名单严格解耦）：
+     * - 公司名、岗位标题、行业与标签走严格词边界 + 否定保护，绝不豁免；
+     * - 仅 JD 正文额外豁免明显的「跨团队协作对象」语境（如“协调二线运维、平台开发、硬件运维等团队处理”），
+     *   全局黑名单与自动投递拦截继续沿用 {@link #matchesExcludeKeyword(String, String)}。
+     */
+    public static boolean matchesProfileExcludeKeyword(
+            String companyName,
+            String jobName,
+            String jobDescription,
+            String industry,
+            List<String> labels,
+            String rawKeyword
+    ) {
+        if (rawKeyword == null || rawKeyword.isBlank()) {
+            return false;
+        }
+        String metaHaystack = buildExcludeHaystack(companyName, jobName, null, industry, labels);
+        String jdLower = safe(jobDescription).toLowerCase(Locale.ROOT);
+        return matchesProfileExcludeKeyword(metaHaystack, jdLower, rawKeyword);
+    }
+
+    /** 预规范化重载，供批量评分与反馈挖掘热循环复用，避免对每条排雷词重复拼接与小写化。 */
+    public static boolean matchesProfileExcludeKeyword(
+            String metaHaystackLower,
+            String jdLower,
+            String rawKeyword
+    ) {
+        if (rawKeyword == null || rawKeyword.isBlank()) {
+            return false;
+        }
+        if (matchesExcludeKeyword(metaHaystackLower, rawKeyword)) {
+            return true;
+        }
+        if (jdLower == null || jdLower.isBlank()) {
+            return false;
+        }
+        return matchesExcludeKeywordInJd(jdLower, rawKeyword);
+    }
+
+    private static boolean matchesExcludeKeywordInJd(String jdLower, String rawKeyword) {
+        String term = rawKeyword.trim().toLowerCase(Locale.ROOT);
+        int termLen = term.length();
+        boolean startsAscii = isAsciiAlphaNum(term.charAt(0));
+        char last = term.charAt(termLen - 1);
+        boolean endsAscii = isAsciiAlphaNum(last);
+        boolean endsPlusOrHash = last == '+' || last == '#';
+        int hayLen = jdLower.length();
+        int idx = jdLower.indexOf(term);
+        while (idx >= 0) {
+            boolean leftOk = !startsAscii || idx == 0 || !isAsciiAlphaNum(jdLower.charAt(idx - 1));
+            int end = idx + termLen;
+            boolean rightOk = (!endsAscii && !endsPlusOrHash) || end >= hayLen || !isRightBoundaryBlocked(jdLower.charAt(end));
+            if (leftOk && rightOk
+                    && !isPrecededByNegation(jdLower, idx)
+                    && !isCrossTeamCollabContext(jdLower, idx, end)) {
+                return true;
+            }
+            idx = jdLower.indexOf(term, idx + 1);
+        }
+        return false;
+    }
+
+    private static boolean isCrossTeamCollabContext(String jdLower, int matchStart, int matchEnd) {
+        String suffix = jdLower.substring(matchEnd, Math.min(jdLower.length(), matchEnd + 24));
+        var groupMatcher = COLLAB_SUFFIX_GROUP.matcher(suffix);
+        if (!groupMatcher.find()) {
+            return false;
+        }
+        // 独立切片 group 后的 24 字，避免被前置并列项挤压截断；“团队(的/日常)管理/建设/招聘/培训”等绝不豁免
+        int afterGroupStart = matchEnd + groupMatcher.end();
+        String afterGroup = jdLower.substring(afterGroupStart, Math.min(jdLower.length(), afterGroupStart + 24));
+        if (COLLAB_SUFFIX_LEADERSHIP.matcher(afterGroup).find()) {
+            return false;
+        }
+        int windowStart = Math.max(0, matchStart - 24);
+        String prefix = jdLower.substring(windowStart, matchStart);
+        int sepIdx = lastClauseSeparator(prefix);
+        if (sepIdx >= 0) {
+            prefix = prefix.substring(sepIdx + 1);
+        }
+        // 词前含招聘目标动词或以「的」结尾（如“招聘善于协调的销售人员”），绝不豁免
+        if (prefix.stripTrailing().endsWith("的") || COLLAB_RECRUIT_VERB.matcher(prefix).find()) {
+            return false;
+        }
+        int lastExplicitCollab = lastMatchStart(COLLAB_EXPLICIT_VERB, prefix);
+        int lastOwnership = lastMatchStart(COLLAB_OWNERSHIP_VERB, prefix);
+        if (lastExplicitCollab >= 0 && lastExplicitCollab > lastOwnership) {
+            return true;
+        }
+        if (lastOwnership < 0 && COLLAB_PREP_TIGHT.matcher(prefix).find()) {
+            int suffixEnd = firstClauseSeparator(afterGroup);
+            String afterGroupClause = suffixEnd >= 0 ? afterGroup.substring(0, suffixEnd) : afterGroup;
+            return COLLAB_SUFFIX_ACTION.matcher(afterGroupClause).find();
+        }
+        return false;
+    }
+
+    private static int lastClauseSeparator(String s) {
+        for (int i = s.length() - 1; i >= 0; i--) {
+            char c = s.charAt(i);
+            if (c == '，' || c == ',' || c == '。' || c == '；' || c == ';' || c == '：' || c == ':'
+                    || c == '！' || c == '!' || c == '？' || c == '?' || c == '\n' || c == '\r') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int firstClauseSeparator(String s) {
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '，' || c == ',' || c == '。' || c == '；' || c == ';' || c == '：' || c == ':'
+                    || c == '！' || c == '!' || c == '？' || c == '?' || c == '\n' || c == '\r') {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int lastMatchStart(Pattern pattern, String text) {
+        var m = pattern.matcher(text);
+        int last = -1;
+        while (m.find()) {
+            last = m.start();
+        }
+        return last;
+    }
+
     public static boolean matchesExcludeKeyword(
             String companyName,
             String jobName,
@@ -2719,16 +2863,17 @@ public class PreScreenScoringService {
             }
         }
 
-        // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分；统一清洗去重并覆盖岗位标签。
+        // 负向排雷词独立于硬红线计分，解除红线后仍保留原扣分；统一清洗去重并覆盖岗位标签（与全局黑名单解耦，正文豁免跨团队协作语境）。
         List<String> excludes = profile != null
                 ? PreferenceProfileService.splitAndCleanTagList(profile.getExcludeKeywords())
                 : Collections.emptyList();
         if (!excludes.isEmpty()) {
-            String haystack = buildExcludeHaystack(
-                    job.getCompanyName(), job.getJobName(), job.getJobDescription(), job.getIndustry(), labels);
+            String metaHaystack = buildExcludeHaystack(
+                    job.getCompanyName(), job.getJobName(), null, job.getIndustry(), labels);
+            String jdLower = safe(job.getJobDescription()).toLowerCase(Locale.ROOT);
             List<String> matched = new ArrayList<>();
             for (String trimmed : excludes) {
-                if (matchesExcludeKeyword(haystack, trimmed)) {
+                if (matchesProfileExcludeKeyword(metaHaystack, jdLower, trimmed)) {
                     matched.add(trimmed);
                 }
             }

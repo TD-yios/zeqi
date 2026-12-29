@@ -1931,7 +1931,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.5", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.6", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))
@@ -2591,6 +2591,141 @@ class ScoringPhase1ATest {
                 "score", 1, 20, null, null, null, null, null, null, null, null, false, null, null);
         assertEquals(unseenTabView.getTotal(), ignoredTabView.getUnseenCount(),
                 "在 IGNORED_ONLY 视图下看到的「近期未见」计数必须与切入 UNSEEN_ONLY 后实际数量一致");
+    }
+
+    @Test
+    void profileExcludeKeywordExemptsCrossTeamCollabWithoutRelaxingGlobalBlacklist() {
+        // 1. 跨团队协作语境（仅 JD 正文，非标题）应豁免方向排雷词
+        assertFalse(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "护航科技", "（上海）监控运维工程师",
+                "对生产故障进行初步分析定位，协调二线运维、平台开发、硬件运维等团队处理，并跟进恢复结果。",
+                "计算机服务", List.of("Linux", "监控"), "硬件运维"),
+                "正文明确为「协调...硬件运维等团队处理」时，不应误伤方向排雷词");
+        assertFalse(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "监控运维工程师",
+                "负责协调硬件运维、平台开发等团队定位线上故障。",
+                "互联网", List.of(), "硬件运维"),
+                "「负责协调...等团队」主责动词修饰的是协调，不应误伤排雷词");
+        assertFalse(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "运维工程师",
+                "与客服团队紧密配合，快速响应线上告警。",
+                "互联网", List.of(), "客服"),
+                "「与客服团队紧密配合」应豁免方向排雷词");
+        assertFalse(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "运维工程师",
+                "与二线运维、平台研发、客服相关团队紧密协作定位线上问题。",
+                "互联网", List.of(), "客服"),
+                "长并列「与...客服相关团队紧密协作」独立切片 afterGroup 并支持「协作」，应正常豁免");
+
+        // 2. 真实职责、标题命中、无协作语义及多义词「高压」均严守不放水（正文用例均使用中性标题避免被 metaHaystack 遮蔽）
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "监控运维工程师",
+                "负责硬件运维及日常服务器配件更换。",
+                "互联网", List.of(), "硬件运维"),
+                "正文为本岗主责「负责硬件运维」必须继续命中");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "监控运维工程师",
+                "协调其他部门并负责硬件运维团队日常排班。",
+                "互联网", List.of(), "硬件运维"),
+                "「负责」出现在协作动词之后修饰该团队时，必须继续命中");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "平台运维工程师",
+                "负责硬件运维与安全团队建设。",
+                "互联网", List.of(), "安全"),
+                "「负责 A 与 B 团队」不得因单字「与」放行");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "业务支持主管",
+                "负责客户沟通及客服团队管理。",
+                "互联网", List.of(), "客服"),
+                "「客户沟通及客服团队管理」属于明确职责，不得被误豁免");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "业务拓展主管",
+                "负责跨部门沟通及销售团队建设。",
+                "互联网", List.of(), "销售"),
+                "「跨部门沟通及销售团队建设」属于明确职责，不得被误豁免");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "业务支持主管",
+                "负责跨部门协调，统筹客服团队的日常建设。",
+                "互联网", List.of(), "客服"),
+                "「团队的日常建设」属于明确职责，不得被误豁免");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "客户代表",
+                "招聘善于沟通的销售人员。",
+                "互联网", List.of(), "销售"),
+                "「招聘善于沟通的销售人员」属于明确招聘目标，不得被误豁免");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "客户代表",
+                "招聘善于协调的销售人员。",
+                "互联网", List.of(), "销售"),
+                "定语「善于协调的销售人员」不得被误豁免");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "业务专员",
+                "参与销售团队客户沟通。",
+                "互联网", List.of(), "销售"),
+                "「参与」不得被单字介词「与」误判为跨团队协作");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "项目专员",
+                "同时要求外包人员配合驻场。",
+                "互联网", List.of(), "外包"),
+                "「同时」不得被单字介词「同」误判为跨团队协作");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "运营专员",
+                "跟进电销人员客户沟通。",
+                "互联网", List.of(), "电销"),
+                "「跟进」不得被单字介词「跟」误判为跨团队协作");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "业务专员",
+                "日常协调事项：销售人员独立完成签约与回款。",
+                "互联网", List.of(), "销售"),
+                "冒号作为分句边界，不得让冒号前的「协调」跨句豁免冒号后的排雷词");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "监控运维工程师",
+                "协调硬件运维团队，同时负责硬件运维。",
+                "互联网", List.of(), "硬件运维"),
+                "同一 JD 既含跨团队协作又含本岗主责时，必须继续命中");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "硬件运维工程师",
+                "协调二线运维、平台开发、硬件运维等团队处理。",
+                "互联网", List.of(), "硬件运维"),
+                "岗位标题命中排雷词绝不豁免");
+        assertTrue(PreScreenScoringService.matchesProfileExcludeKeyword(
+                "示例科技", "运维工程师",
+                "能在高压环境下保持冷静。",
+                "互联网", List.of(), "高压"),
+                "不特判「高压」，尊重主动屏蔽高压工作环境的用户设置");
+
+        // 3. 端到端评分：排雷词不扣分，但全局正文黑名单与自动投递保护绝不放宽
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        PreferenceProfileDto profile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("监控运维工程师"))
+                .coreSkills(List.of("Linux"))
+                .excludeKeywords(List.of("硬件运维"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(12)
+                .homeCity("上海")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity collabJob = new BossJobDataEntity();
+        collabJob.setId(901L);
+        collabJob.setEncryptId("boss-collab-901");
+        collabJob.setCompanyName("护航科技");
+        collabJob.setJobName("（上海）监控运维工程师");
+        collabJob.setSalary("8-9K");
+        collabJob.setLocation("上海·青浦区");
+        collabJob.setJobLabels("[\"Linux\"]");
+        collabJob.setJobDescription("对生产故障进行初步分析定位，协调二线运维、平台开发、硬件运维等团队处理，并跟进恢复结果。");
+
+        JobEvaluationEntity eval = svc.evaluateSingleJob(
+                ScoringModels.PLATFORM_BOSS, collabJob, profile, Set.of(), Set.of(), Set.of(), Set.of(), null, List.of(), LocalDateTime.now());
+        assertEquals(0.0, eval.getRiskPenalty(), "仅在正文跨团队协作语境提及排雷词时不应产生风险扣分");
+
+        List<String> blacklistHits = BossRecommendationService.liveBlacklistHits(
+                collabJob, Set.of(), Set.of(), Set.of("硬件运维"), Set.of());
+        assertFalse(blacklistHits.isEmpty(), "全局岗位正文黑名单必须保持严格拦截，不得被排雷词协作豁免放宽");
+        List<String> deliverBlocks = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
+                collabJob, profile, Set.of(), Set.of(), Set.of("硬件运维"), Set.of(), true);
+        assertFalse(deliverBlocks.isEmpty(), "自动投递的正文黑名单保护绝不能放宽");
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(

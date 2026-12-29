@@ -256,7 +256,18 @@ export default function BossPage() {
   const [runMode, setRunMode] = useState<'monitor' | 'full' | 'single'>('monitor')
   const [openingLogin, setOpeningLogin] = useState(false)
   // 融合顶栏中间 4 态紧凑分段：数据洞察 / 岗位列表 / AI 参谋（独立深度研判与备战工作台）/ 平台配置
-  const [activeView, setActiveView] = useState<'charts' | 'jobs' | 'advisor' | 'config'>('charts')
+  const [activeView, setActiveViewState] = useState<'charts' | 'jobs' | 'advisor' | 'config'>('charts')
+  const setActiveView = useCallback((next: 'charts' | 'jobs' | 'advisor' | 'config') => {
+    setActiveViewState(next)
+    if (typeof window === 'undefined') return
+    try {
+      const url = new URL(window.location.href)
+      url.searchParams.set('tab', next)
+      if (next !== 'config') url.searchParams.delete('focus')
+      url.searchParams.delete('jobId')
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+    } catch {}
+  }, [])
   const [highlightSayHi, setHighlightSayHi] = useState(false)
   const [jobSort, setJobSort] = useState<JobListSort>('score')
   const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
@@ -299,10 +310,10 @@ export default function BossPage() {
     const params = new URLSearchParams(window.location.search)
     const tab = params.get('tab')
     if (tab === 'charts' || tab === 'jobs' || tab === 'advisor' || tab === 'config') {
-      setActiveView(tab)
+      setActiveViewState(tab)
     }
     if (params.get('focus') === 'sayHi') {
-      setActiveView('config')
+      setActiveViewState('config')
       setHighlightSayHi(true)
     }
     const trackIdParam = params.get('trackId')
@@ -329,7 +340,7 @@ export default function BossPage() {
         if (tab === 'advisor') {
           setAdvisorFocusJobId(parsedId)
         } else {
-          if (!tab) setActiveView('jobs')
+          if (!tab) setActiveViewState('jobs')
           setJobsFocusJobId(parsedId)
         }
       }
