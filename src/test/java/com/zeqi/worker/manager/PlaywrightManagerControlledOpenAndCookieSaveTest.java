@@ -74,6 +74,8 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
                 "https://www.zhihu.com/search?type=content&q=test",
                 "https://www.xiaohongshu.com/search_result?keyword=test",
                 "https://maimai.cn/web/search_center?type=feed&query=test",
+                "https://www.nowcoder.com/search/all?query=test",
+                "https://aiqicha.baidu.com/s?q=test",
                 "https://www.qcc.com/web/search?key=test"
         }) {
             assertThrows(IllegalArgumentException.class,
@@ -97,6 +99,14 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
         var maimai = PlaywrightManager.validateResearchCheckUrl("https://maimai.cn/web/search_center?type=feed&query=%E6%98%9F%E6%BE%9C");
         assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, maimai.platform());
 
+        var nowcoder = PlaywrightManager.validateResearchCheckUrl("https://www.nowcoder.com/search/all?query=%E6%98%9F%E6%BE%9C");
+        assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, nowcoder.platform());
+        assertEquals("https://www.nowcoder.com/search/all?query=%E6%98%9F%E6%BE%9C", nowcoder.normalizedUrl());
+
+        var aiqicha = PlaywrightManager.validateResearchCheckUrl("https://aiqicha.baidu.com/s?q=%E6%98%9F%E6%BE%9C");
+        assertEquals(PlaywrightManager.RESEARCH_CHECK_PLATFORM, aiqicha.platform());
+        assertEquals("https://aiqicha.baidu.com/s?q=%E6%98%9F%E6%BE%9C", aiqicha.normalizedUrl());
+
         var qcc = PlaywrightManager.validateResearchCheckUrl("https://www.qcc.com:443/web/search?key=%E6%98%9F%E6%BE%9C");
         assertEquals("https://www.qcc.com/web/search?key=%E6%98%9F%E6%BE%9C", qcc.normalizedUrl());
 
@@ -117,6 +127,11 @@ class PlaywrightManagerControlledOpenAndCookieSaveTest {
                 "https://www.zhihu.com/search?type=evil&q=test",
                 "https://www.xiaohongshu.com/search_result?keyword=test&next=https://evil.com",
                 "https://maimai.cn/web/search_center?type=evil&query=test",
+                "https://evil.nowcoder.com/search/all?query=test",
+                "https://www.nowcoder.com/search/all?query=test&redirect=https://evil.com",
+                "https://sub.aiqicha.baidu.com/s?q=test",
+                "https://aiqicha.baidu.com/s?q=test&next=https://evil.com",
+                "https://www.kanzhun.com/search/?query=test",
                 "https://www.qcc.com/web/search?key=test&url=https://evil.com",
                 "https://www.zhihu.com/search?q=",
                 "https://www.zhihu.com/search?q=%20%20",

@@ -86,6 +86,8 @@ const RESEARCH_CHECK_RULES: ReadonlyArray<{
   { origin: 'https://www.zhihu.com', path: '/search', param: 'q', optionalType: 'content' },
   { origin: 'https://www.xiaohongshu.com', path: '/search_result', param: 'keyword' },
   { origin: 'https://maimai.cn', path: '/web/search_center', param: 'query', optionalType: 'feed' },
+  { origin: 'https://www.nowcoder.com', path: '/search/all', param: 'query' },
+  { origin: 'https://aiqicha.baidu.com', path: '/s', param: 'q' },
   { origin: 'https://www.qcc.com', path: '/web/search', param: 'key' },
 ]
 
@@ -353,7 +355,7 @@ export function handleControlledJobLinkClick(
 }
 
 /**
- * 通过择栖受控浏览器的独立只读通道打开「一键核查」外部搜索页（知乎 / 小红书 / 脉脉 / 企查查）：
+ * 通过择栖受控浏览器的独立只读通道打开「一键核查」外部搜索页（知乎 / 小红书 / 脉脉 / 牛客 / 爱企查 / 企查查）：
  * - 前后端双重校验精确同源与搜索路径，绝不触碰招聘平台凭证；
  * - 若受控窗口正忙或拉起失败，绝不静默跳走系统浏览器，仅展示轻提示并提供手动「改用系统浏览器打开」按钮。
  */

@@ -1781,42 +1781,127 @@ public class ScoringController {
                 : ResponseEntity.badRequest().body(result);
     }
 
+    private record ResolvedCompanyResearchQuery(
+            String companyName,
+            String industry,
+            String cityHint,
+            CompanyResearchService.PlatformCardHint cardHint
+    ) {}
+
+    private ResolvedCompanyResearchQuery resolveCompanyResearchQuery(
+            String companyName,
+            String industry,
+            String cityHint,
+            String platform,
+            Long jobId,
+            String companyNumber,
+            String jobKey,
+            String jobUrl
+    ) {
+        String normalizedPlatform = (platform != null && !platform.isBlank())
+                ? ScoringModels.normalizePlatform(platform)
+                : platform;
+        if (normalizedPlatform != null && !normalizedPlatform.isBlank() && jobId != null && jobId > 0 && adapterRegistry != null) {
+            PlatformJobAdapter adapter = adapterRegistry.find(normalizedPlatform).orElse(null);
+            var canonical = adapter != null ? adapter.getJobById(jobId) : null;
+            if (canonical != null) {
+                if (companyNumber == null || companyNumber.isBlank()) companyNumber = canonical.getCompanyNumber();
+                if (jobKey == null || jobKey.isBlank()) jobKey = canonical.getJobKey();
+                if (jobUrl == null || jobUrl.isBlank()) jobUrl = canonical.getJobUrl();
+                if (companyName == null || companyName.isBlank()) companyName = canonical.getCompanyName();
+                if (industry == null || industry.isBlank()) industry = canonical.getIndustry();
+                if (cityHint == null || cityHint.isBlank()) cityHint = canonical.getLocation();
+            }
+        }
+        return new ResolvedCompanyResearchQuery(
+                companyName,
+                industry,
+                cityHint,
+                new CompanyResearchService.PlatformCardHint(normalizedPlatform, companyNumber, jobKey, jobUrl)
+        );
+    }
+
+    /**
+     * 只读读取公司级背调缓存与人工备注（零联网、零大模型调用、零写库，供抽屉「公司与观测」Tab 在 0-Key 与未跑 AI 研判时直接查看）
+     */
+    @GetMapping("/company-research")
+    public ResponseEntity<Map<String, Object>> getCompanyResearch(
+            @RequestParam(required = false) String companyName,
+            @RequestParam(required = false) String industry,
+            @RequestParam(required = false) String cityHint,
+            @RequestParam(required = false) String platform,
+            @RequestParam(required = false) Long jobId,
+            @RequestParam(required = false) String companyNumber,
+            @RequestParam(required = false) String jobKey,
+            @RequestParam(required = false) String jobUrl
+    ) {
+        Map<String, Object> resp = new LinkedHashMap<>();
+        try {
+            ResolvedCompanyResearchQuery q = resolveCompanyResearchQuery(
+                    companyName, industry, cityHint, platform, jobId, companyNumber, jobKey, jobUrl);
+            CompanyResearchService.CachedCompanyResearch cached =
+                    companyResearchService.getCachedCompanyResearch(q.companyName(), q.industry(), q.cityHint(), q.cardHint());
+            resp.put("success", true);
+            resp.put("companyName", cached.companyName());
+            resp.put("researchKey", cached.researchKey());
+            resp.put("sourceResearchKey", cached.sourceResearchKey());
+            resp.put("hasCachedResearch", cached.hasCachedResearch());
+            resp.put("cacheExpired", cached.cacheExpired());
+            resp.put("cacheVersion", cached.cacheVersion());
+            resp.put("updatedAt", cached.updatedAt());
+            resp.put("expiresAt", cached.expiresAt());
+            resp.put("snapshot", cached.snapshot());
+            resp.put("evidences", cached.evidences());
+            resp.put("redFlags", cached.redFlags());
+            resp.put("userNotes", cached.userNotes());
+            resp.put("userNotesUpdatedAt", cached.userNotesUpdatedAt());
+            resp.put("searchConfigured", cached.searchConfigured());
+            resp.put("configuredSearchProvider", cached.configuredSearchProvider());
+            resp.put("zhilianCardSupported", cached.zhilianCardSupported());
+            return ResponseEntity.ok(resp);
+        } catch (IllegalArgumentException e) {
+            resp.put("success", false);
+            resp.put("message", e.getMessage());
+            return ResponseEntity.badRequest().body(resp);
+        } catch (Exception e) {
+            log.error("读取公司背调缓存失败", e);
+            resp.put("success", false);
+            resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "读取公司背调失败"));
+            return ResponseEntity.internalServerError().body(resp);
+        }
+    }
+
     /**
      * 手动刷新单个公司的联网背调缓存（仅更新缓存并将该公司旧 AI 报告标为待重评，绝不级联重跑 AI）
      */
     @PostMapping("/company-research/refresh")
     public ResponseEntity<Map<String, Object>> refreshCompanyResearch(
-            @RequestBody(required = false) Map<String, String> body
+            @RequestBody(required = false) Map<String, Object> body
     ) {
         Map<String, Object> resp = new LinkedHashMap<>();
         try {
-            String companyName = body != null ? body.get("companyName") : null;
-            String industry = body != null ? body.get("industry") : null;
-            String cityHint = body != null ? body.get("cityHint") : null;
-            String platform = body != null ? body.get("platform") : null;
-            String companyNumber = body != null ? body.get("companyNumber") : null;
-            String jobKey = body != null ? body.get("jobKey") : null;
-            String jobUrl = body != null ? body.get("jobUrl") : null;
-            String jobIdStr = body != null ? body.get("jobId") : null;
-            if (platform != null && !platform.isBlank() && jobIdStr != null && !jobIdStr.isBlank() && adapterRegistry != null) {
+            String companyName = bodyString(body, "companyName");
+            String industry = bodyString(body, "industry");
+            String cityHint = bodyString(body, "cityHint");
+            String platform = bodyString(body, "platform");
+            String companyNumber = bodyString(body, "companyNumber");
+            String jobKey = bodyString(body, "jobKey");
+            String jobUrl = bodyString(body, "jobUrl");
+            String jobIdStr = bodyString(body, "jobId");
+            Object zhilianOnlyRaw = body != null ? body.get("zhilianCardOnly") : null;
+            boolean zhilianCardOnly = Boolean.TRUE.equals(zhilianOnlyRaw)
+                    || (zhilianOnlyRaw instanceof String s && "true".equalsIgnoreCase(s.trim()));
+            Long parsedJobId = null;
+            if (jobIdStr != null && !jobIdStr.isBlank()) {
                 try {
-                    long parsedJobId = Long.parseLong(jobIdStr.trim());
-                    PlatformJobAdapter adapter = adapterRegistry.find(ScoringModels.normalizePlatform(platform)).orElse(null);
-                    var canonical = adapter != null ? adapter.getJobById(parsedJobId) : null;
-                    if (canonical != null) {
-                        if (companyNumber == null || companyNumber.isBlank()) companyNumber = canonical.getCompanyNumber();
-                        if (jobKey == null || jobKey.isBlank()) jobKey = canonical.getJobKey();
-                        if (jobUrl == null || jobUrl.isBlank()) jobUrl = canonical.getJobUrl();
-                        if (companyName == null || companyName.isBlank()) companyName = canonical.getCompanyName();
-                        if (industry == null || industry.isBlank()) industry = canonical.getIndustry();
-                        if (cityHint == null || cityHint.isBlank()) cityHint = canonical.getLocation();
-                    }
+                    parsedJobId = Long.parseLong(jobIdStr.trim());
                 } catch (NumberFormatException ignored) {}
             }
-            CompanyResearchService.PlatformCardHint cardHint = new CompanyResearchService.PlatformCardHint(
-                    platform, companyNumber, jobKey, jobUrl);
+            ResolvedCompanyResearchQuery q = resolveCompanyResearchQuery(
+                    companyName, industry, cityHint, platform, parsedJobId, companyNumber, jobKey, jobUrl);
             CompanyResearchService.RefreshResult result =
-                    companyResearchService.refreshCompanyResearch(companyName, industry, cityHint, cardHint);
+                    companyResearchService.refreshCompanyResearch(
+                            q.companyName(), q.industry(), q.cityHint(), q.cardHint(), zhilianCardOnly);
             if (!result.refreshed()) {
                 resp.put("success", false);
                 resp.put("cacheVersion", result.context().cacheVersion());
@@ -1848,6 +1933,12 @@ public class ScoringController {
             resp.put("message", com.zeqi.application.util.UserFriendlyErrorTranslator.translate(e, "刷新公司背调失败"));
             return ResponseEntity.internalServerError().body(resp);
         }
+    }
+
+    private static String bodyString(Map<String, Object> body, String key) {
+        if (body == null) return null;
+        Object val = body.get(key);
+        return val == null ? null : String.valueOf(val);
     }
 
     /**

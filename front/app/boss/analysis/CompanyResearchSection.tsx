@@ -1,7 +1,7 @@
 "use client"
 
-import { useEffect, useRef, useState } from "react"
-import { Award, Building2, ChevronDown, ChevronUp, ExternalLink, Loader2, MessageSquareQuote, PencilLine, Save, ShieldCheck, Trash2 } from "lucide-react"
+import { useEffect, useRef, useState, type ReactNode } from "react"
+import { AlertTriangle, Award, Building2, ChevronDown, ChevronUp, ExternalLink, Loader2, MessageSquareQuote, PencilLine, Save, ShieldCheck, Trash2 } from "lucide-react"
 import { InfoTip, Tooltip } from "@/components/ui/tooltip"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
 import { API_BASE } from "@/lib/api"
@@ -13,7 +13,7 @@ import {
   setResearchCheckBrowserMode,
   type ResearchCheckBrowserMode,
 } from "@/lib/controlled-browser"
-import type { CompanySnapshot, EvidenceItem } from "./AiDeepReportPanel"
+import type { CompanySnapshot, EvidenceItem, RedFlagItem } from "./AiDeepReportPanel"
 
 function isZhilianDomain(url?: string | null): boolean {
   if (!url) return false
@@ -56,6 +56,8 @@ function buildQuickCheckLinks(companyName: string) {
     { label: "知乎", href: `https://www.zhihu.com/search?type=content&q=${qRisk}` },
     { label: "小红书", href: `https://www.xiaohongshu.com/search_result?keyword=${qRisk}` },
     { label: "脉脉", href: `https://maimai.cn/web/search_center?type=feed&query=${q}` },
+    { label: "牛客", href: `https://www.nowcoder.com/search/all?query=${q}` },
+    { label: "爱企查", href: `https://aiqicha.baidu.com/s?q=${q}` },
     { label: "企查查", href: `https://www.qcc.com/web/search?key=${q}` },
   ]
 }
@@ -79,9 +81,15 @@ export default function CompanyResearchSection({
   location,
   snapshot,
   evidences = [],
+  redFlags,
   userNotes,
   userNotesUpdatedAt,
   compact = false,
+  cacheExpired = false,
+  title,
+  emptyNotice,
+  headerAction,
+  notesDisabledReason,
   onNotesSaved,
 }: {
   platform?: string | null
@@ -90,9 +98,15 @@ export default function CompanyResearchSection({
   location?: string | null
   snapshot?: CompanySnapshot | null
   evidences?: EvidenceItem[]
+  redFlags?: RedFlagItem[]
   userNotes?: string | null
   userNotesUpdatedAt?: string | null
   compact?: boolean
+  cacheExpired?: boolean
+  title?: string
+  emptyNotice?: ReactNode
+  headerAction?: ReactNode
+  notesDisabledReason?: string | null
   onNotesSaved?: (payload: SavedCompanyNotes) => void
 }) {
   const effectiveCompany = (companyName || snapshot?.companyName || "").trim()
@@ -207,7 +221,7 @@ export default function CompanyResearchSection({
   const quickLinks = effectiveCompany ? buildQuickCheckLinks(effectiveCompany) : []
 
   const handleSaveNotes = async (nextNotes: string) => {
-    if (!effectiveCompany || saving) return
+    if (!effectiveCompany || saving || notesDisabledReason) return
     const targetScope = scopeKey
     try {
       setSaving(true)
@@ -260,21 +274,31 @@ export default function CompanyResearchSection({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-semibold text-foreground flex items-center gap-1.5">
           {compact && <Building2 className="h-3.5 w-3.5 text-indigo-500 shrink-0" />}
-          <span>{compact ? "公司背调快照" : "公司背调摘要"}</span>
+          <span>{title || (compact ? "公司背调快照" : "公司背调摘要")}</span>
           {snapshot?.legalEntityName && (
             <span className="font-normal text-muted-foreground">（{snapshot.legalEntityName}）</span>
           )}
         </span>
-        {snapshot?.cacheVersion != null && snapshot.cacheVersion > 0 && (
-          <span className="text-[10.5px] text-muted-foreground tabular-nums">
-            缓存 v{snapshot.cacheVersion}
-            {compact && snapshot.expiresAt ? ` · 有效期至 ${snapshot.expiresAt.slice(0, 10)}` : ""}
-          </span>
-        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {snapshot?.cacheVersion != null && snapshot.cacheVersion > 0 && (
+            <span className="inline-flex items-center gap-1 text-[10.5px] text-muted-foreground tabular-nums">
+              <span>
+                缓存 v{snapshot.cacheVersion}
+                {compact && snapshot.expiresAt ? ` · 有效期至 ${snapshot.expiresAt.slice(0, 10)}` : ""}
+              </span>
+              {cacheExpired && (
+                <span className="rounded bg-amber-500/15 px-1.5 py-0.2 text-[10px] font-medium text-amber-800 dark:text-amber-300">
+                  已过期
+                </span>
+              )}
+            </span>
+          )}
+          {headerAction}
+        </div>
       </div>
 
-      {/* 背调正文摘要 */}
-      {snapshot && (
+      {/* 背调正文摘要或未缓存时的 0-Key / 引导说明 */}
+      {snapshot ? (
         <div className="space-y-1 text-[11.5px] leading-5 text-foreground/85">
           {snapshot.businessSummary && (
             <p>
@@ -294,6 +318,66 @@ export default function CompanyResearchSection({
               {snapshot.reputationSummary}
             </p>
           )}
+        </div>
+      ) : emptyNotice ? (
+        <div className="text-[11.5px] leading-5 text-muted-foreground">{emptyNotice}</div>
+      ) : null}
+
+      {/* 公开背调风险线索（仅在调用方传入 redFlags 时展示，例如抽屉「公司与观测」Tab 0-Key 提前预览） */}
+      {redFlags && redFlags.length > 0 && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.06] px-2.5 py-2 space-y-1.5">
+          <div className="flex items-center gap-1.5 text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+            <AlertTriangle className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>公开背调风险线索（{redFlags.length}）</span>
+          </div>
+          <div className="space-y-1.5">
+            {redFlags.slice(0, 4).map((flag, idx) => {
+              const high = (flag.severity || "").toUpperCase() === "HIGH"
+              const zhilianSource = isZhilianDomain(flag.sourceUrl)
+              return (
+                <div key={idx} className="text-[11px] leading-5 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={`rounded px-1.5 py-0.2 text-[10px] font-semibold shrink-0 ${
+                        high
+                          ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                          : "bg-amber-500/15 text-amber-800 dark:text-amber-300"
+                      }`}
+                    >
+                      {high ? "高风险" : "注意"}
+                    </span>
+                    {flag.verified === false && (
+                      <span className="rounded bg-slate-500/12 px-1.5 py-0.2 text-[10px] text-muted-foreground shrink-0">
+                        待核实
+                      </span>
+                    )}
+                    <span className="font-medium text-foreground">{flag.title || flag.category || "公开风险提示"}</span>
+                    {flag.sourceUrl && (
+                      zhilianSource ? (
+                        <button
+                          type="button"
+                          onClick={() => void openInControlledBrowser(flag.sourceUrl!, "zhilian")}
+                          className="inline-flex items-center gap-0.5 text-[10.5px] text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                        >
+                          来源 <ExternalLink className="h-2.5 w-2.5" />
+                        </button>
+                      ) : (
+                        <a
+                          href={flag.sourceUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-0.5 text-[10.5px] text-blue-600 dark:text-blue-400 hover:underline"
+                        >
+                          来源 <ExternalLink className="h-2.5 w-2.5" />
+                        </a>
+                      )
+                    )}
+                  </div>
+                  {flag.detail && <div className="text-muted-foreground">{flag.detail}</div>}
+                </div>
+              )
+            })}
+          </div>
         </div>
       )}
 
@@ -575,7 +659,7 @@ export default function CompanyResearchSection({
             <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] text-muted-foreground">
               <span className="inline-flex items-center gap-1">
                 <span>一键核查：</span>
-                <InfoTip content="默认在择栖内置专用窗口以只读方式打开（登录一次可自动记住，避免在日常浏览器留下求职搜索记录）；若想直接复用日常浏览器的知乎/小红书/脉脉/企查查登录态，可点右侧切到「系统浏览器」。" />
+                <InfoTip content="默认在择栖内置专用窗口以只读方式打开（登录一次可自动记住，避免在日常浏览器留下求职搜索记录）；若想直接复用日常浏览器的知乎/小红书/脉脉/牛客/爱企查/企查查登录态，可点右侧切到「系统浏览器」。" />
               </span>
               {quickLinks.map((lnk) => (
                 <a
@@ -612,7 +696,7 @@ export default function CompanyResearchSection({
                   type="button"
                   aria-pressed={checkBrowserMode === "system"}
                   onClick={() => handleToggleCheckBrowserMode("system")}
-                  title="改用系统默认浏览器打开，直接复用日常已登录的小红书 / 脉脉 / 知乎 / 企查查账号"
+                  title="改用系统默认浏览器打开，直接复用日常已登录的小红书 / 脉脉 / 知乎 / 牛客 / 爱企查 / 企查查账号"
                   className={`rounded px-1.5 py-0.5 transition-colors cursor-pointer ${
                     checkBrowserMode === "system"
                       ? "bg-white dark:bg-[#171d29] text-foreground font-medium shadow-xs"
@@ -624,14 +708,27 @@ export default function CompanyResearchSection({
               </div>
             </div>
             {!editing && (
-              <button
-                type="button"
-                onClick={() => setEditing(true)}
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline shrink-0"
-              >
-                <PencilLine className="h-3 w-3" />
-                {effectiveNotes ? "编辑人工备注" : "补充人工背调"}
-              </button>
+              notesDisabledReason ? (
+                <Tooltip content={notesDisabledReason}>
+                  <button
+                    type="button"
+                    disabled
+                    className="inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground opacity-55 cursor-not-allowed shrink-0"
+                  >
+                    <PencilLine className="h-3 w-3" />
+                    人工备注暂不可编辑
+                  </button>
+                </Tooltip>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setEditing(true)}
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline shrink-0"
+                >
+                  <PencilLine className="h-3 w-3" />
+                  {effectiveNotes ? "编辑人工备注" : "补充人工背调"}
+                </button>
+              )
             )}
           </div>
           {quickCheckHint && (

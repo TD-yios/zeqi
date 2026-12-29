@@ -24,6 +24,7 @@ import {
   MapPin,
   MessageSquarePlus,
   MoreHorizontal,
+  RefreshCw,
   RotateCcw,
   Search,
   ShieldAlert,
@@ -32,11 +33,17 @@ import {
   User,
   X,
 } from "lucide-react"
-import AiDeepReportPanel, { type AnalysisTask } from "./AiDeepReportPanel"
+import AiDeepReportPanel, {
+  type AnalysisTask,
+  type CompanySnapshot,
+  type EvidenceItem,
+  type RedFlagItem,
+} from "./AiDeepReportPanel"
 import JobIntelPanel from "./JobIntelPanel"
 import NegotiationCard from "./NegotiationCard"
 import { trackerStageLabel, type ApplicationTracker } from "./ApplicationTrackerBar"
-import type { SavedCompanyNotes } from "./CompanyResearchSection"
+import CompanyResearchSection, { type SavedCompanyNotes } from "./CompanyResearchSection"
+import { useAiActionConfirm } from "@/app/components/useAiActionConfirm"
 import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import { buildExploreUrl, notifyStarsChanged } from "@/lib/explore-search"
 import {
@@ -203,6 +210,24 @@ export type UserPreferenceHint = {
 }
 
 export type DrawerTab = "jd" | "score" | "company" | "ai" | "intel"
+
+type DrawerCompanyResearchState = {
+  scopeKey: string
+  loading: boolean
+  notesLoaded: boolean
+  error: string | null
+  hasCachedResearch: boolean
+  cacheExpired: boolean
+  cacheVersion: number
+  snapshot: CompanySnapshot | null
+  evidences: EvidenceItem[]
+  redFlags: RedFlagItem[]
+  userNotes: string | null
+  userNotesUpdatedAt: string | null
+  searchConfigured: boolean
+  configuredSearchProvider: string
+  zhilianCardSupported: boolean
+}
 
 const RISK_HIGHLIGHT_TERMS = [
   "外包",
@@ -436,6 +461,7 @@ export default function BossJobDetailDrawer({
   disableEnterAnimation?: boolean
 }) {
   const { privacyMode } = usePrivacy()
+  const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const initialTrackId = selectedTrackId ?? job?.bestTrackId ?? job?.trackScores?.[0]?.trackId ?? null
@@ -443,6 +469,9 @@ export default function BossJobDetailDrawer({
   const [trackOverrideJob, setTrackOverrideJob] = useState<BossJob | null>(null)
   const [loadingTrackView, setLoadingTrackView] = useState(false)
   const [intelRefreshTick, setIntelRefreshTick] = useState(0)
+  const [companyReloadTick, setCompanyReloadTick] = useState(0)
+  const [companyResearch, setCompanyResearch] = useState<DrawerCompanyResearchState | null>(null)
+  const [refreshingCompanyScope, setRefreshingCompanyScope] = useState<string | null>(null)
   const [localStarOverride, setLocalStarOverride] = useState<{ key: string; starred: boolean } | null>(null)
   const [localTrackerOverride, setLocalTrackerOverride] = useState<{ key: string; tracker: ApplicationTracker | null } | null>(null)
   const [togglingStar, setTogglingStar] = useState(false)
@@ -451,6 +480,12 @@ export default function BossJobDetailDrawer({
   const footerMoreRef = useRef<HTMLDivElement | null>(null)
   const deliverSplitRef = useRef<HTMLDivElement | null>(null)
   const trackViewSeqRef = useRef(0)
+  const companyReqSeqRef = useRef(0)
+  const companyScopeKey = job?.companyName?.trim()
+    ? JSON.stringify([platform, job.id, job.companyName.trim(), job.industry ?? "", job.location ?? ""])
+    : ""
+  const activeCompanyScopeRef = useRef(companyScopeKey)
+  activeCompanyScopeRef.current = companyScopeKey
 
   const currentStarKey = job ? `${platform}:${job.id}` : ""
   const isJobStarred =
@@ -512,6 +547,116 @@ export default function BossJobDetailDrawer({
     setShowFooterMoreMenu(false)
     setShowDeliverSplitMenu(false)
   }, [platform, job?.id, initialTrackId])
+
+  useEffect(() => {
+    if (!job || activeTab !== "company" || !companyScopeKey) return
+    const targetScope = companyScopeKey
+    const reqSeq = ++companyReqSeqRef.current
+    const controller = new AbortController()
+    const params = new URLSearchParams()
+    params.set("companyName", job.companyName!.trim())
+    if (job.industry) params.set("industry", job.industry)
+    if (job.location) params.set("cityHint", job.location)
+    params.set("platform", platform)
+    params.set("jobId", String(job.id))
+    if (job.jobKey) params.set("jobKey", job.jobKey)
+    if (job.jobUrl) params.set("jobUrl", job.jobUrl)
+
+    setCompanyResearch((prev) =>
+      prev && prev.scopeKey === targetScope
+        ? { ...prev, loading: true, error: null }
+        : {
+            scopeKey: targetScope,
+            loading: true,
+            notesLoaded: false,
+            error: null,
+            hasCachedResearch: false,
+            cacheExpired: false,
+            cacheVersion: 0,
+            snapshot: null,
+            evidences: [],
+            redFlags: [],
+            userNotes: null,
+            userNotesUpdatedAt: null,
+            searchConfigured: false,
+            configuredSearchProvider: "NONE",
+            zhilianCardSupported: platform === "zhilian",
+          }
+    )
+
+    void (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/scoring/company-research?${params.toString()}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        })
+        const data = await res.json().catch(() => ({}))
+        if (controller.signal.aborted || reqSeq !== companyReqSeqRef.current || activeCompanyScopeRef.current !== targetScope) {
+          return
+        }
+        if (!res.ok || !data.success) {
+          setCompanyResearch((prev) => ({
+            scopeKey: targetScope,
+            loading: false,
+            notesLoaded: prev && prev.scopeKey === targetScope ? prev.notesLoaded : false,
+            error: typeof data.message === "string" && data.message ? data.message : `HTTP ${res.status}`,
+            hasCachedResearch: prev && prev.scopeKey === targetScope ? prev.hasCachedResearch : false,
+            cacheExpired: prev && prev.scopeKey === targetScope ? prev.cacheExpired : false,
+            cacheVersion: prev && prev.scopeKey === targetScope ? prev.cacheVersion : 0,
+            snapshot: prev && prev.scopeKey === targetScope ? prev.snapshot : null,
+            evidences: prev && prev.scopeKey === targetScope ? prev.evidences : [],
+            redFlags: prev && prev.scopeKey === targetScope ? prev.redFlags : [],
+            userNotes: prev && prev.scopeKey === targetScope ? prev.userNotes : null,
+            userNotesUpdatedAt: prev && prev.scopeKey === targetScope ? prev.userNotesUpdatedAt : null,
+            searchConfigured: prev && prev.scopeKey === targetScope ? prev.searchConfigured : false,
+            configuredSearchProvider: prev && prev.scopeKey === targetScope ? prev.configuredSearchProvider : "NONE",
+            zhilianCardSupported: prev && prev.scopeKey === targetScope ? prev.zhilianCardSupported : platform === "zhilian",
+          }))
+          return
+        }
+        setCompanyResearch({
+          scopeKey: targetScope,
+          loading: false,
+          notesLoaded: true,
+          error: null,
+          hasCachedResearch: Boolean(data.hasCachedResearch),
+          cacheExpired: Boolean(data.cacheExpired),
+          cacheVersion: Number(data.cacheVersion ?? 0),
+          snapshot: (data.snapshot as CompanySnapshot | null) ?? null,
+          evidences: Array.isArray(data.evidences) ? (data.evidences as EvidenceItem[]) : [],
+          redFlags: Array.isArray(data.redFlags) ? (data.redFlags as RedFlagItem[]) : [],
+          userNotes: typeof data.userNotes === "string" ? data.userNotes : null,
+          userNotesUpdatedAt: typeof data.userNotesUpdatedAt === "string" ? data.userNotesUpdatedAt : null,
+          searchConfigured: Boolean(data.searchConfigured),
+          configuredSearchProvider: typeof data.configuredSearchProvider === "string" ? data.configuredSearchProvider : "NONE",
+          zhilianCardSupported: Boolean(data.zhilianCardSupported),
+        })
+      } catch (err) {
+        if (controller.signal.aborted || reqSeq !== companyReqSeqRef.current || activeCompanyScopeRef.current !== targetScope) {
+          return
+        }
+        setCompanyResearch((prev) => ({
+          scopeKey: targetScope,
+          loading: false,
+          notesLoaded: prev && prev.scopeKey === targetScope ? prev.notesLoaded : false,
+          error: err instanceof Error && err.message ? err.message : "加载公司背调缓存失败",
+          hasCachedResearch: prev && prev.scopeKey === targetScope ? prev.hasCachedResearch : false,
+          cacheExpired: prev && prev.scopeKey === targetScope ? prev.cacheExpired : false,
+          cacheVersion: prev && prev.scopeKey === targetScope ? prev.cacheVersion : 0,
+          snapshot: prev && prev.scopeKey === targetScope ? prev.snapshot : null,
+          evidences: prev && prev.scopeKey === targetScope ? prev.evidences : [],
+          redFlags: prev && prev.scopeKey === targetScope ? prev.redFlags : [],
+          userNotes: prev && prev.scopeKey === targetScope ? prev.userNotes : null,
+          userNotesUpdatedAt: prev && prev.scopeKey === targetScope ? prev.userNotesUpdatedAt : null,
+          searchConfigured: prev && prev.scopeKey === targetScope ? prev.searchConfigured : false,
+          configuredSearchProvider: prev && prev.scopeKey === targetScope ? prev.configuredSearchProvider : "NONE",
+          zhilianCardSupported: prev && prev.scopeKey === targetScope ? prev.zhilianCardSupported : platform === "zhilian",
+        }))
+      }
+    })()
+
+    return () => controller.abort()
+  }, [activeTab, platform, job?.id, companyScopeKey, aiReportRefreshKey, companyReloadTick])
 
   useEffect(() => {
     if (!showFooterMoreMenu && !showDeliverSplitMenu) return
@@ -1511,8 +1656,210 @@ export default function BossJobDetailDrawer({
             </>
           )}
 
-          {activeTab === "company" && (
+          {activeTab === "company" && (() => {
+            const currentCompanyData =
+              companyResearch && companyResearch.scopeKey === companyScopeKey ? companyResearch : null
+            const isRefreshingThisCompany = Boolean(companyScopeKey && refreshingCompanyScope === companyScopeKey)
+
+            const runRefreshDrawerCompany = async (zhilianCardOnly = false) => {
+              if (!job.companyName?.trim() || isRefreshingThisCompany || currentCompanyData?.loading) return
+              const targetScope = companyScopeKey
+              const targetJob = job
+              const prevSearchConfigured = currentCompanyData?.searchConfigured ?? false
+              const prevSearchProvider = currentCompanyData?.configuredSearchProvider ?? "NONE"
+              const prevZhilianSupported = currentCompanyData?.zhilianCardSupported ?? (platform === "zhilian")
+              try {
+                setRefreshingCompanyScope(targetScope)
+                const res = await fetch(`${API_BASE}/api/scoring/company-research/refresh`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    companyName: targetJob.companyName,
+                    industry: targetJob.industry || "",
+                    cityHint: targetJob.location || "",
+                    platform,
+                    jobId: String(targetJob.id),
+                    jobKey: targetJob.jobKey || "",
+                    jobUrl: targetJob.jobUrl || "",
+                    zhilianCardOnly,
+                  }),
+                })
+                const data = await res.json().catch(() => ({}))
+                onReportNotice?.({
+                  success: Boolean(data.success),
+                  text: data.message || (data.success ? "公司背调缓存已刷新" : "刷新公司背调失败"),
+                })
+                if (data.success) {
+                  if (activeCompanyScopeRef.current === targetScope) {
+                    // 仅在仍停留当前公司时递增请求序号，防止同公司在途旧 GET 覆盖新版缓存且不误杀新公司读取
+                    companyReqSeqRef.current += 1
+                    const nextSnap = (data.snapshot as CompanySnapshot | null) ?? null
+                    setCompanyResearch((prev) => {
+                      const samePrev = prev && prev.scopeKey === targetScope ? prev : null
+                      return {
+                        scopeKey: targetScope,
+                        loading: false,
+                        notesLoaded: Boolean(nextSnap) || Boolean(samePrev?.notesLoaded),
+                        error: null,
+                        hasCachedResearch: Boolean(nextSnap),
+                        cacheExpired: false,
+                        cacheVersion: Number(data.cacheVersion ?? nextSnap?.cacheVersion ?? samePrev?.cacheVersion ?? 1),
+                        snapshot: nextSnap,
+                        evidences: Array.isArray(data.evidences) ? (data.evidences as EvidenceItem[]) : [],
+                        redFlags: Array.isArray(data.redFlags) ? (data.redFlags as RedFlagItem[]) : [],
+                        userNotes: nextSnap ? (nextSnap.userNotes ?? null) : (samePrev?.userNotes ?? null),
+                        userNotesUpdatedAt: nextSnap
+                          ? (nextSnap.userNotesUpdatedAt ?? null)
+                          : (samePrev?.userNotesUpdatedAt ?? null),
+                        searchConfigured: samePrev
+                          ? samePrev.searchConfigured
+                          : prevSearchConfigured || Boolean(nextSnap?.webSearchEnabled),
+                        configuredSearchProvider: samePrev ? samePrev.configuredSearchProvider : prevSearchProvider,
+                        zhilianCardSupported: samePrev ? samePrev.zhilianCardSupported : prevZhilianSupported,
+                      }
+                    })
+                  }
+                }
+              } catch {
+                onReportNotice?.({ success: false, text: "刷新公司背调失败，请检查后端连接" })
+              } finally {
+                setRefreshingCompanyScope((prev) => (prev === targetScope ? null : prev))
+              }
+            }
+
+            const requestRefreshDrawerCompany = () => {
+              if (!job.companyName?.trim() || isRefreshingThisCompany || currentCompanyData?.loading) return
+              if (!currentCompanyData?.searchConfigured && currentCompanyData?.zhilianCardSupported) {
+                void runRefreshDrawerCompany(true)
+                return
+              }
+              const isRefresh = Boolean(currentCompanyData?.hasCachedResearch)
+              confirmAiAction({
+                title: isRefresh ? "确认刷新公司联网背调？" : "确认仅背调该公司？",
+                description: `将联网检索「${job.companyName}」公开信息${currentCompanyData?.zhilianCardSupported ? "与智联公司/职Q名片" : ""}并更新 14 天缓存，不运行全量 10 维 AI 评分，也不会级联重跑该公司其他岗位。`,
+                note: "按当前设置使用已开启的联网背调引擎查询企业公开信息。",
+                confirmLabel: isRefresh ? "确认刷新" : "开始背调",
+                onConfirm: () => void runRefreshDrawerCompany(false),
+              })
+            }
+
+            const notesDisabledReason =
+              currentCompanyData && !currentCompanyData.notesLoaded && currentCompanyData.error
+                ? "读取原有备注失败，请先点击右上角「重试」加载后再编辑，以免覆盖已有记录"
+                : null
+
+            const canRefreshCompany = Boolean(
+              currentCompanyData && (currentCompanyData.searchConfigured || currentCompanyData.zhilianCardSupported)
+            )
+            const refreshButtonLabel = currentCompanyData?.searchConfigured
+              ? currentCompanyData.hasCachedResearch
+                ? "刷新公司背调"
+                : "仅背调该公司"
+              : currentCompanyData?.snapshot?.platformCard
+              ? "刷新智联名片"
+              : "拉取智联名片与面经"
+
+            const showCompanyLoading =
+              !currentCompanyData ||
+              (currentCompanyData.loading && !currentCompanyData.hasCachedResearch && !currentCompanyData.userNotes)
+
+            return (
             <div className="space-y-4">
+              {/* 0-Key 前置公司背调、快捷核查与人工备注 */}
+              {job.companyName?.trim() && (
+                showCompanyLoading ? (
+                  <div className="rounded-xl border border-slate-200/85 dark:border-white/10 p-3.5 flex items-center gap-2 text-xs text-muted-foreground">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-500 shrink-0" />
+                    <span>读取公司背调缓存与人工备注中...</span>
+                  </div>
+                ) : (
+                  <CompanyResearchSection
+                    compact
+                    title="公司背调与快捷核查"
+                    platform={platform}
+                    companyName={job.companyName}
+                    industry={job.industry}
+                    location={job.location}
+                    snapshot={currentCompanyData?.snapshot ?? null}
+                    evidences={currentCompanyData?.evidences ?? []}
+                    redFlags={currentCompanyData?.redFlags ?? []}
+                    cacheExpired={Boolean(currentCompanyData?.cacheExpired)}
+                    userNotes={currentCompanyData?.userNotes ?? null}
+                    userNotesUpdatedAt={currentCompanyData?.userNotesUpdatedAt ?? null}
+                    notesDisabledReason={notesDisabledReason}
+                    headerAction={
+                      currentCompanyData?.error ? (
+                        <button
+                          type="button"
+                          onClick={() => setCompanyReloadTick((t) => t + 1)}
+                          className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 py-0.5 text-[11px] font-medium text-muted-foreground hover:text-foreground cursor-pointer"
+                        >
+                          <RefreshCw className="h-3 w-3" /> 重试
+                        </button>
+                      ) : canRefreshCompany ? (
+                        <Tooltip
+                          content={
+                            currentCompanyData?.searchConfigured
+                              ? "仅更新该公司 14 天背调缓存，不跑全量 AI 评分，也不级联重跑同社其他岗位"
+                              : "免 Key 直采智联公开公司主页与职Q职场名片（靠谱分、作息、员工点评与面经）"
+                          }
+                        >
+                          <button
+                            type="button"
+                            disabled={isRefreshingThisCompany || Boolean(currentCompanyData?.loading)}
+                            onClick={requestRefreshDrawerCompany}
+                            className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection px-2 py-0.5 text-[11px] font-medium text-foreground/85 hover:border-indigo-400/60 hover:text-indigo-700 dark:hover:text-indigo-300 transition-colors disabled:opacity-50 cursor-pointer"
+                          >
+                            <RefreshCw className={`h-3 w-3 ${isRefreshingThisCompany ? "animate-spin" : ""}`} />
+                            {isRefreshingThisCompany ? "背调中..." : refreshButtonLabel}
+                          </button>
+                        </Tooltip>
+                      ) : undefined
+                    }
+                    emptyNotice={
+                      currentCompanyData?.error ? (
+                        <span className="text-amber-700 dark:text-amber-300">
+                          读取背调缓存失败（{currentCompanyData.error}），仍可直接使用下方快捷核查；人工备注请先点击「重试」加载后再编辑，以免覆盖已有记录。
+                        </span>
+                      ) : currentCompanyData?.searchConfigured ? (
+                        "暂未缓存该公司公开背调。可点右上角「仅背调该公司」单独拉取（不消耗全量 AI 评分额度），或先用下方快捷核查并记录人工备注。"
+                      ) : currentCompanyData?.zhilianCardSupported ? (
+                        "0-Key 模式下可直接点右上角「拉取智联名片与面经」（免 Key 公开直采），也可使用下方快捷核查并记录人工背调备注。"
+                      ) : (
+                        <>
+                          0-Key 模式下可直接用下方一键核查自查公司口碑，并记录「人工背调备注」（同城同行业岗位自动复用）。如需自动联网背调，可在{" "}
+                          <Link href="/env-config?tab=ai" className="text-blue-600 dark:text-blue-400 hover:underline font-medium">
+                            设置 → 模型与服务
+                          </Link>{" "}
+                          开启模型原生联网。
+                        </>
+                      )
+                    }
+                    onNotesSaved={(notes) => {
+                      if (activeCompanyScopeRef.current === companyScopeKey) {
+                        companyReqSeqRef.current += 1
+                      }
+                      setCompanyResearch((prev) => {
+                        if (!prev || prev.scopeKey !== companyScopeKey) return prev
+                        const nextNotes = notes.userNotes.trim() ? notes.userNotes.trim() : null
+                        return {
+                          ...prev,
+                          loading: false,
+                          notesLoaded: true,
+                          userNotes: nextNotes,
+                          userNotesUpdatedAt: notes.updatedAt,
+                          snapshot: prev.snapshot
+                            ? { ...prev.snapshot, userNotes: nextNotes, userNotesUpdatedAt: notes.updatedAt }
+                            : null,
+                        }
+                      })
+                      onCompanyNotesChanged?.(job.id, notes)
+                      onReportNotice?.({ success: true, text: notes.message })
+                    }}
+                  />
+                )
+              )}
+
               {/* 观测时效档案 */}
               <div className="rounded-xl border border-slate-200/85 dark:border-white/10 p-4 space-y-2.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1675,7 +2022,8 @@ export default function BossJobDetailDrawer({
                 </div>
               </div>
             </div>
-          )}
+            )
+          })()}
 
           {activeTab === "ai" && (
             <AiDeepReportPanel
@@ -2083,6 +2431,7 @@ export default function BossJobDetailDrawer({
             </div>
           )
         })()}
+        {aiConfirmDialog}
       </div>
     </div>,
     document.body

@@ -2,10 +2,13 @@ package com.zeqi.application.scoring;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.zeqi.application.entity.BossJobDataEntity;
 import com.zeqi.application.entity.ZhilianJobDataEntity;
+import com.zeqi.application.scoring.controller.ScoringController;
 import com.zeqi.application.scoring.dto.Phase3Models.*;
 import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.CompanyResearchCacheEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.CompanyResearchCacheMapper;
 import com.zeqi.application.scoring.mapper.JobEvaluationMapper;
@@ -21,9 +24,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.mybatis.spring.transaction.SpringManagedTransactionFactory;
+import org.springframework.http.HttpStatus;
 import org.sqlite.SQLiteDataSource;
 
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -345,6 +350,265 @@ class ZhilianCompanyCardResearchTest {
         assertEquals(2, capturedUserPrompts.size());
         assertTrue(capturedUserPrompts.get(1).contains("重点问了业务漏斗拆解和数据库索引优化"));
         assertTrue(capturedUserPrompts.get(1).contains("难度 2.8"));
+    }
+
+    @Test
+    void readOnlyCachedCompanyResearchCoversZeroKeyNotesCrossPlatformShareAndExpiredFallback(@TempDir Path tempDir) throws Exception {
+        SqlSessionTemplate sql = initDb(tempDir);
+        CompanyResearchCacheMapper cacheMapper = sql.getMapper(CompanyResearchCacheMapper.class);
+        JobEvaluationMapper evalMapper = sql.getMapper(JobEvaluationMapper.class);
+
+        WebSearchService webSearch = mock(WebSearchService.class);
+        when(webSearch.isConfigured()).thenReturn(false);
+        when(webSearch.getConfiguredProvider()).thenReturn(WebSearchService.PROVIDER_NONE);
+
+        AtomicInteger httpCalls = new AtomicInteger();
+        ZhilianCompanyCardFetcher fetcher = new ZhilianCompanyCardFetcher();
+        fetcher.setTransportForTesting(url -> {
+            httpCalls.incrementAndGet();
+            if (url.contains("zq.zhaopin.com/companyDetail/CZ120160390")) return SAMPLE_ZHIQ_HTML;
+            if (url.contains("www.zhaopin.com/companydetail/CZ120160390.htm")) return SAMPLE_COMPANY_DETAIL_HTML;
+            return null;
+        });
+
+        CompanyResearchService researchService = new CompanyResearchService(cacheMapper, evalMapper, webSearch);
+        researchService.setZhilianCompanyCardFetcherForTesting(fetcher);
+
+        // 1. 空白公司名拒绝
+        assertThrows(IllegalArgumentException.class, () -> researchService.getCachedCompanyResearch("   ", "", ""));
+
+        // 2. 0-Key 未命中缓存：零网络、零写库，返回空快照与能力标记
+        var missBoss = researchService.getCachedCompanyResearch(
+                "星河数科科技有限公司", "软件/IT服务", "北京·朝阳区",
+                new CompanyResearchService.PlatformCardHint(ScoringModels.PLATFORM_BOSS, null, null, null));
+        assertFalse(missBoss.hasCachedResearch());
+        assertFalse(missBoss.cacheExpired());
+        assertEquals(0, missBoss.cacheVersion());
+        assertNull(missBoss.snapshot());
+        assertTrue(missBoss.evidences().isEmpty());
+        assertNull(missBoss.userNotes());
+        assertFalse(missBoss.searchConfigured());
+        assertFalse(missBoss.zhilianCardSupported());
+        assertEquals(0, httpCalls.get());
+        assertEquals(0L, cacheMapper.selectCount(null));
+
+        // 3. 0-Key 仅保存人工背调备注（无联网缓存）：只读接口返回备注且保持 hasCachedResearch=false
+        researchService.saveUserNotes("星河数科科技有限公司", "软件/IT服务", "北京", "内推确认：周末双休，核心研发团队");
+        var notesOnly = researchService.getCachedCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京·海淀区");
+        assertFalse(notesOnly.hasCachedResearch());
+        assertNull(notesOnly.snapshot());
+        assertEquals("内推确认：周末双休，核心研发团队", notesOnly.userNotes());
+        assertNotNull(notesOnly.userNotesUpdatedAt());
+        assertEquals(0, httpCalls.get());
+
+        // 4. 写入公开缓存后：精确键命中完整快照与备注；跨平台缺行业键共享公开证据但严格隔离他行人工备注
+        CompanyResearchService.PlatformCardHint zhilianHint = new CompanyResearchService.PlatformCardHint(
+                ScoringModels.PLATFORM_ZHILIAN, "CZ120160390", "CC120160390J40253045216",
+                "https://www.zhaopin.com/jobdetail/CC120160390J40253045216.htm");
+        researchService.getOrResearchCompany("星河数科科技有限公司", "软件/IT服务", "北京", false, zhilianHint);
+        assertEquals(2, httpCalls.get());
+
+        var exactHit = researchService.getCachedCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京", zhilianHint);
+        assertTrue(exactHit.hasCachedResearch());
+        assertFalse(exactHit.cacheExpired());
+        assertEquals(1, exactHit.cacheVersion());
+        assertNotNull(exactHit.snapshot());
+        assertNotNull(exactHit.snapshot().getPlatformCard());
+        assertEquals("内推确认：周末双休，核心研发团队", exactHit.userNotes());
+        assertEquals("内推确认：周末双休，核心研发团队", exactHit.snapshot().getUserNotes());
+        assertTrue(exactHit.zhilianCardSupported());
+        assertEquals(2, httpCalls.get(), "只读接口绝不可触发额外外网抓取");
+
+        var sharedHit = researchService.getCachedCompanyResearch("星河数科科技", "", "北京·朝阳区");
+        assertTrue(sharedHit.hasCachedResearch(), "缺行业/去公司后缀时应无歧义复用未过期公开背调缓存");
+        assertFalse(sharedHit.cacheExpired());
+        assertNotEquals(sharedHit.researchKey(), sharedHit.sourceResearchKey());
+        assertNotNull(sharedHit.snapshot());
+        assertNull(sharedHit.userNotes(), "跨平台共享缓存绝不可泄漏原精确行的人工背调备注");
+        assertNull(sharedHit.snapshot().getUserNotes(), "快照内 userNotes 也必须按当前精确行覆盖清空");
+
+        // 跨平台精确行单独写入备注后，仍可同时看到共享公开背调 + 当前行自己的备注
+        researchService.saveUserNotes("星河数科科技", "", "北京", "另一方向自查备注");
+        var sharedWithOwnNotes = researchService.getCachedCompanyResearch("星河数科科技", "", "北京");
+        assertTrue(sharedWithOwnNotes.hasCachedResearch());
+        assertEquals("另一方向自查备注", sharedWithOwnNotes.userNotes());
+        assertEquals("另一方向自查备注", sharedWithOwnNotes.snapshot().getUserNotes());
+
+        // 5. 精确行缓存过期且无未过期共享源时，保留历史快照预览并标明 cacheExpired=true
+        cacheMapper.update(null, new UpdateWrapper<CompanyResearchCacheEntity>()
+                .eq("research_key", exactHit.researchKey())
+                .set("expires_at", LocalDateTime.now().minusDays(2)));
+        var expiredFallback = researchService.getCachedCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京");
+        assertTrue(expiredFallback.hasCachedResearch());
+        assertTrue(expiredFallback.cacheExpired());
+        assertEquals("内推确认：周末双休，核心研发团队", expiredFallback.userNotes());
+        assertEquals(2, httpCalls.get());
+
+        // 6. Controller 层只读端点：按 platform + jobId 自动补齐公司名与智联企业编号，空参数返回 400
+        ZhilianJobDataEntity zEntity = new ZhilianJobDataEntity();
+        zEntity.setId(501L);
+        zEntity.setJobId("CC120160390J40253045216");
+        zEntity.setJobTitle("Java 后端工程师");
+        zEntity.setCompanyName("星河数科科技有限公司");
+        zEntity.setCompanyNumber("CZ120160390");
+        zEntity.setLocation("北京·朝阳区");
+        zEntity.setIndustry("软件/IT服务");
+        zEntity.setJobLink("https://www.zhaopin.com/jobdetail/CC120160390J40253045216.htm");
+
+        PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
+        when(zhilianAdapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
+        when(zhilianAdapter.getJobById(501L)).thenReturn(ZhilianPlatformJobAdapter.toCanonical(zEntity));
+        PlatformJobAdapterRegistry registry = new PlatformJobAdapterRegistry(List.of(zhilianAdapter));
+
+        ScoringController controller = new ScoringController(
+                null, null, null, null, null, null, null, null,
+                webSearch, researchService, null, null, null, null, registry);
+
+        var okResp = controller.getCompanyResearch(null, null, null, ScoringModels.PLATFORM_ZHILIAN, 501L, null, null, null);
+        assertEquals(HttpStatus.OK, okResp.getStatusCode());
+        assertNotNull(okResp.getBody());
+        assertEquals(Boolean.TRUE, okResp.getBody().get("success"));
+        assertEquals("星河数科科技有限公司", okResp.getBody().get("companyName"));
+        assertEquals(Boolean.TRUE, okResp.getBody().get("hasCachedResearch"));
+        assertEquals(Boolean.TRUE, okResp.getBody().get("cacheExpired"));
+        assertEquals(Boolean.TRUE, okResp.getBody().get("zhilianCardSupported"));
+        assertEquals("内推确认：周末双休，核心研发团队", okResp.getBody().get("userNotes"));
+
+        var badResp = controller.getCompanyResearch("  ", null, null, null, null, null, null, null);
+        assertEquals(HttpStatus.BAD_REQUEST, badResp.getStatusCode());
+        assertNotNull(badResp.getBody());
+        assertEquals(Boolean.FALSE, badResp.getBody().get("success"));
+
+        // 7. 智联能力边界：非智联 URL 偶含 cz... 不得误判；缺候选 ID 的智联行不得误判；别名 zhaopin 正常归一化
+        var bossWithCzUrl = researchService.getCachedCompanyResearch(
+                "星河数科科技有限公司", "软件/IT服务", "北京",
+                new CompanyResearchService.PlatformCardHint(
+                        ScoringModels.PLATFORM_BOSS, null, "boss:abc",
+                        "https://www.zhipin.com/job_detail/a3cz8f9e2b1d4c5a.html"));
+        assertFalse(bossWithCzUrl.zhilianCardSupported(), "明确为 Boss 平台时不得因 URL 偶含 cz... 误判为支持智联名片");
+
+        var idlessZhilian = researchService.getCachedCompanyResearch(
+                "星河数科科技有限公司", "软件/IT服务", "北京",
+                new CompanyResearchService.PlatformCardHint(
+                        ScoringModels.PLATFORM_ZHILIAN, null, "row:999", ""));
+        assertFalse(idlessZhilian.zhilianCardSupported(), "缺少可提取智联企业/岗位编号时不得误报 zhilianCardSupported=true");
+
+        var aliasResp = controller.getCompanyResearch(null, null, null, "zhaopin", 501L, null, null, null);
+        assertEquals(HttpStatus.OK, aliasResp.getStatusCode());
+        assertEquals(Boolean.TRUE, aliasResp.getBody().get("zhilianCardSupported"));
+
+        // 8. 即使已开启联网搜索，zhilianCardOnly=true 也绝不触发外部搜索引擎或大模型联网调用
+        when(webSearch.isConfigured()).thenReturn(true);
+        when(webSearch.getConfiguredProvider()).thenReturn(WebSearchService.PROVIDER_BOCHA);
+        int beforeCalls = httpCalls.get();
+        var zhilianOnlyResp = controller.refreshCompanyResearch(Map.of(
+                "platform", "zhaopin",
+                "jobId", "501",
+                "zhilianCardOnly", true
+        ));
+        assertEquals(HttpStatus.OK, zhilianOnlyResp.getStatusCode());
+        assertEquals(Boolean.TRUE, zhilianOnlyResp.getBody().get("success"));
+        assertEquals(beforeCalls + 2, httpCalls.get(), "zhilianCardOnly=true 应正常执行免 Key 智联名片抓取");
+        verify(webSearch, never()).search(anyString(), anyInt());
+    }
+
+    @Test
+    void zhilianOnlyRefreshPreservesUnexpiredWebTtlRefreshesCardEvidenceAndNeverRevivesExpiredWebCache(@TempDir Path tempDir) throws Exception {
+        SqlSessionTemplate sql = initDb(tempDir);
+        CompanyResearchCacheMapper cacheMapper = sql.getMapper(CompanyResearchCacheMapper.class);
+        JobEvaluationMapper evalMapper = sql.getMapper(JobEvaluationMapper.class);
+
+        WebSearchService webSearch = mock(WebSearchService.class);
+        when(webSearch.isConfigured()).thenReturn(false);
+        when(webSearch.getConfiguredProvider()).thenReturn(WebSearchService.PROVIDER_NONE);
+
+        ZhilianCompanyCardFetcher fetcher = new ZhilianCompanyCardFetcher();
+        fetcher.setTransportForTesting(url -> {
+            if (url.contains("zq.zhaopin.com/companyDetail/CZ120160390")) return SAMPLE_ZHIQ_HTML;
+            if (url.contains("www.zhaopin.com/companydetail/CZ120160390.htm")) return SAMPLE_COMPANY_DETAIL_HTML;
+            return null;
+        });
+
+        CompanyResearchService researchService = new CompanyResearchService(cacheMapper, evalMapper, webSearch);
+        researchService.setZhilianCompanyCardFetcherForTesting(fetcher);
+
+        CompanyResearchService.PlatformCardHint zhilianHint = new CompanyResearchService.PlatformCardHint(
+                ScoringModels.PLATFORM_ZHILIAN, "CZ120160390", "CC120160390J40253045216",
+                "https://www.zhaopin.com/jobdetail/CC120160390J40253045216.htm");
+
+        // 1. 预置一条「仍有效（剩 5 天过期）」的联网背调缓存 + 旧同 URL 名片证据 + 人工备注
+        String key = researchService.getCachedCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京").researchKey();
+        LocalDateTime originalExpiresAt = LocalDateTime.now().plusDays(5).withNano(0);
+        CompanySnapshotDto webSnap = CompanySnapshotDto.builder()
+                .companyName("星河数科科技有限公司")
+                .industry("软件/IT服务")
+                .cityHint("北京")
+                .businessSummary("旧联网主营摘要")
+                .fundingAndScale("旧联网融资摘要")
+                .reputationSummary("旧联网舆情摘要")
+                .webSearchEnabled(true)
+                .searchProvider(WebSearchService.PROVIDER_BOCHA)
+                .build();
+        List<EvidenceItemDto> oldEvidences = List.of(
+                EvidenceItemDto.builder()
+                        .title("联网新闻")
+                        .url("https://news.example.com/xinghe")
+                        .snippet("历史公开新闻摘要")
+                        .verified(true)
+                        .build(),
+                EvidenceItemDto.builder()
+                        .title("旧智联名片")
+                        .url("https://zq.zhaopin.com/companyDetail/CZ120160390")
+                        .snippet("旧名片摘要-应被覆盖")
+                        .verified(true)
+                        .build()
+        );
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        CompanyResearchCacheEntity seed = new CompanyResearchCacheEntity();
+        seed.setResearchKey(key);
+        seed.setCompanyName("星河数科科技有限公司");
+        seed.setIndustry("软件/IT服务");
+        seed.setCityHint("北京");
+        seed.setCacheVersion(1);
+        seed.setSnapshotJson(mapper.writeValueAsString(webSnap));
+        seed.setEvidencesJson(mapper.writeValueAsString(oldEvidences));
+        seed.setRedFlagsJson("[]");
+        seed.setUserNotes("人工备注：团队氛围不错");
+        seed.setUserNotesUpdatedAt(LocalDateTime.now().minusDays(1));
+        seed.setUpdatedAt(LocalDateTime.now().minusDays(9));
+        seed.setExpiresAt(originalExpiresAt);
+        cacheMapper.insert(seed);
+
+        // 2. 联网缓存未过期时仅刷智联名片：保留联网摘要、保留原 expiresAt（绝不续期）、同 URL 证据更新为新名片、保留人工备注
+        var mergedRes = researchService.refreshCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京", zhilianHint, true);
+        assertTrue(mergedRes.refreshed());
+        assertTrue(mergedRes.context().webSearchEnabled());
+        assertEquals(originalExpiresAt, mergedRes.context().expiresAt(), "未过期联网缓存合并名片时必须保留原过期时间，不得续期");
+        assertEquals("旧联网主营摘要", mergedRes.context().snapshot().getBusinessSummary());
+        assertEquals("人工备注：团队氛围不错", mergedRes.context().userNotes());
+        assertTrue(mergedRes.context().evidences().stream()
+                .anyMatch(ev -> "https://news.example.com/xinghe".equals(ev.getUrl())));
+        EvidenceItemDto refreshedCardEv = mergedRes.context().evidences().stream()
+                .filter(ev -> "https://zq.zhaopin.com/companyDetail/CZ120160390".equals(ev.getUrl()))
+                .findFirst()
+                .orElseThrow();
+        assertFalse("旧名片摘要-应被覆盖".equals(refreshedCardEv.getSnippet()),
+                "同 URL 名片证据必须更新为本次新抓取摘要: " + refreshedCardEv.getSnippet());
+
+        // 3. 将联网缓存标为已过期后再仅刷智联名片：绝不复活过期联网背调，降级为纯智联名片快照且保留人工备注
+        cacheMapper.update(null, new UpdateWrapper<CompanyResearchCacheEntity>()
+                .eq("research_key", key)
+                .set("expires_at", LocalDateTime.now().minusDays(2)));
+        var expiredRes = researchService.refreshCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京", zhilianHint, true);
+        assertTrue(expiredRes.refreshed());
+        assertFalse(expiredRes.context().webSearchEnabled(), "过期联网缓存绝不可因仅刷新智联名片而重新生效");
+        assertEquals(WebSearchService.PROVIDER_NONE, expiredRes.context().searchProvider());
+        assertNotNull(expiredRes.context().snapshot().getPlatformCard());
+        assertFalse(expiredRes.context().evidences().stream()
+                .anyMatch(ev -> "https://news.example.com/xinghe".equals(ev.getUrl())),
+                "过期联网证据不得带入纯名片刷新结果");
+        assertEquals("人工备注：团队氛围不错", expiredRes.context().userNotes(), "降级刷新纯名片时必须完整保留人工备注");
+        verify(webSearch, never()).search(anyString(), anyInt());
     }
 
     private static SqlSessionTemplate initDb(Path tempDir) {

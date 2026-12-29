@@ -3572,7 +3572,7 @@ public class PlaywrightManager {
     /**
      * 严格校验「公司背调 · 一键核查」只读外链：
      * - 仅放行 https 协议、禁止 userinfo、禁止非 443 端口、禁止 fragment 与路径穿越、限制最大长度；
-     * - 严格锁定 4 个精确主机 + 精确搜索路径（严禁子域通配，杜绝开放重定向如 link.zhihu.com 被滥用）；
+     * - 严格锁定 6 个精确主机 + 精确搜索路径（严禁子域通配，杜绝开放重定向如 link.zhihu.com 被滥用）；
      * - 必须包含对应站点的非空搜索查询参数。
      */
     public static ValidatedPlatformUrl validateResearchCheckUrl(String rawUrl) {
@@ -3652,10 +3652,14 @@ public class PlaywrightManager {
         } else if ("maimai.cn".equals(exactLowerHost) && "/web/search_center".equals(exactRawPath)) {
             requiredParam = "query";
             optionalTypeValue = "feed";
+        } else if ("www.nowcoder.com".equals(exactLowerHost) && "/search/all".equals(exactRawPath)) {
+            requiredParam = "query";
+        } else if ("aiqicha.baidu.com".equals(exactLowerHost) && "/s".equals(exactRawPath)) {
+            requiredParam = "q";
         } else if ("www.qcc.com".equals(exactLowerHost) && "/web/search".equals(exactRawPath)) {
             requiredParam = "key";
         } else {
-            throw new IllegalArgumentException("仅支持在受控浏览器中打开知乎、小红书、脉脉或企查查的官方搜索核查页");
+            throw new IllegalArgumentException("仅支持在受控浏览器中打开知乎、小红书、脉脉、牛客、爱企查或企查查的官方搜索核查页");
         }
 
         boolean foundRequired = false;
