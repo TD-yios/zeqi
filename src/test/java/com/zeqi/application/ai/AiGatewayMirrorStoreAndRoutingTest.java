@@ -549,6 +549,117 @@ class AiGatewayMirrorStoreAndRoutingTest {
         assertEquals("", configService.getConfigValue("API_KEY"), "接任主力处于停用态时不应镜像写入旧 config");
     }
 
+    @Test
+    void customHeadersPersistInExtraParamsValidateSecurityAndClearOnOriginChange() {
+        Map<String, String> validHeaders = new LinkedHashMap<>();
+        validHeaders.put("HTTP-Referer", "https://github.com/banbanzhige/zeqi");
+        validHeaders.put("X-Title", "ZeQi");
+        validHeaders.put("User-Agent", "OpenCode-Go/1.0");
+        validHeaders.put("x-opencode-session", "sess-topsecret-9988");
+
+        ProviderSummaryDto saved = routeResolver.saveProvider(SaveProviderRequest.builder()
+                .name("OpenRouter 自定义头渠道")
+                .protocol("OPENAI_COMPAT")
+                .baseUrl("https://openrouter.ai/api/v1")
+                .apiKeyAction("REPLACE")
+                .apiKey("sk-or-secret-12345")
+                .defaultModel("openai/gpt-4o-mini")
+                .proxyMode("DIRECT")
+                .modelMetaOverrides(Map.of("openai/gpt-4o-mini", ModelMetaOverride.builder()
+                        .inputPricePer1m(0.15).outputPricePer1m(0.60).currency("USD").build()))
+                .customHeaders(validHeaders)
+                .primary(true)
+                .build());
+
+        assertEquals(validHeaders, saved.getCustomHeaders());
+        assertEquals(0.15, saved.getModelMetaOverrides().get("openai/gpt-4o-mini").getInputPricePer1m());
+
+        // 解析路由透传 customHeaders，但 toString 严禁打印头值
+        ResolvedAiTarget resolved = routeResolver.resolve(AiScene.QUICK_ASSIST).orElseThrow().primary();
+        assertEquals(validHeaders, resolved.customHeaders());
+        assertFalse(resolved.toString().contains("sess-topsecret-9988"), "ResolvedAiTarget.toString() 严禁泄露自定义请求头值");
+        assertFalse(resolved.toString().contains("sk-or-secret-12345"), "ResolvedAiTarget.toString() 严禁泄露 API Key");
+
+        // 同 Origin 未传 customHeaders 的局部更新应保留已存自定义头
+        ProviderSummaryDto partialSameOrigin = routeResolver.saveProvider(SaveProviderRequest.builder()
+                .id(saved.getId())
+                .version(saved.getVersion())
+                .protocol("OPENAI_COMPAT")
+                .baseUrl("https://openrouter.ai/api/v1")
+                .apiKeyAction("KEEP")
+                .defaultModel("openai/gpt-4o")
+                .primary(true)
+                .build());
+        assertEquals(validHeaders, partialSameOrigin.getCustomHeaders());
+
+        // 同 Origin 探活与变更 customHeaders 的探活匹配判断
+        assertTrue(routeResolver.isProbeMatchingSavedProvider(ProviderProbeRequest.builder()
+                .id(partialSameOrigin.getId())
+                .baseUrl("https://openrouter.ai/api/v1")
+                .model("openai/gpt-4o")
+                .customHeaders(validHeaders)
+                .build(), true));
+        assertFalse(routeResolver.isProbeMatchingSavedProvider(ProviderProbeRequest.builder()
+                .id(partialSameOrigin.getId())
+                .baseUrl("https://openrouter.ai/api/v1")
+                .model("openai/gpt-4o")
+                .customHeaders(Map.of("X-Title", "DraftChanged"))
+                .build(), true), "草稿修改了自定义头时不得写脏已保存渠道状态");
+
+        // 换 Origin 探活时若未显式提供新 customHeaders，绝不能把旧网关自定义头带给新域名
+        ResolvedAiTarget crossOriginProbe = routeResolver.resolveProbeTarget(ProviderProbeRequest.builder()
+                .id(partialSameOrigin.getId())
+                .protocol("OPENAI_COMPAT")
+                .baseUrl("https://api.deepseek.com/v1")
+                .apiKeyAction("REPLACE")
+                .apiKey("sk-new-origin-key")
+                .model("deepseek-chat")
+                .build(), true);
+        assertTrue(crossOriginProbe.customHeaders().isEmpty(), "换 Origin 探活绝不能复用原网关自定义请求头");
+
+        // 换 Origin 保存且未传 customHeaders 时自动清空旧自定义头
+        ProviderSummaryDto switchedOrigin = routeResolver.saveProvider(SaveProviderRequest.builder()
+                .id(partialSameOrigin.getId())
+                .version(partialSameOrigin.getVersion())
+                .protocol("OPENAI_COMPAT")
+                .baseUrl("https://api.deepseek.com/v1")
+                .apiKeyAction("REPLACE")
+                .apiKey("sk-new-origin-key")
+                .defaultModel("deepseek-chat")
+                .primary(true)
+                .build());
+        assertTrue(switchedOrigin.getCustomHeaders().isEmpty(), "换 Origin 保存未传新头时必须清空旧自定义头防串漏");
+
+        // 安全红线校验：保留头、CRLF、中文/非法字符、大小写重复与超限均必须拒绝
+        for (String forbidden : List.of("Host", "Authorization", "api-key", "Content-Length", "Transfer-Encoding", "Connection", "Cookie")) {
+            assertThrows(IllegalArgumentException.class,
+                    () -> AiRouteResolverService.sanitizeAndValidateCustomHeaders(Map.of(forbidden, "evil")),
+                    "保留头必须被拒绝: " + forbidden);
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> AiRouteResolverService.sanitizeAndValidateCustomHeaders(Map.of("Bad Header", "v")),
+                "含空格的 Header 名必须被拒绝");
+        assertThrows(IllegalArgumentException.class,
+                () -> AiRouteResolverService.sanitizeAndValidateCustomHeaders(Map.of("X-Test", "abc\r\nInjected: 1")),
+                "含 CRLF 注入的 Header 值必须被拒绝");
+        assertThrows(IllegalArgumentException.class,
+                () -> AiRouteResolverService.sanitizeAndValidateCustomHeaders(Map.of("X-Title", "择栖")),
+                "含非 ASCII 中文字符的 Header 值必须被拒绝");
+        Map<String, String> dupCase = new LinkedHashMap<>();
+        dupCase.put("X-Title", "A");
+        dupCase.put("x-title", "B");
+        assertThrows(IllegalArgumentException.class,
+                () -> AiRouteResolverService.sanitizeAndValidateCustomHeaders(dupCase),
+                "大小写重复的自定义请求头必须被拒绝");
+        Map<String, String> tooMany = new LinkedHashMap<>();
+        for (int i = 0; i < 21; i++) {
+            tooMany.put("X-Custom-" + i, "val-" + i);
+        }
+        assertThrows(IllegalArgumentException.class,
+                () -> AiRouteResolverService.sanitizeAndValidateCustomHeaders(tooMany),
+                "超过 20 项自定义请求头必须被拒绝");
+    }
+
     private void insertLegacyConfig(String key, String value) {
         ConfigEntity e = new ConfigEntity();
         e.setConfigKey(key);

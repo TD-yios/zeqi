@@ -6,6 +6,8 @@ import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -228,7 +230,7 @@ public final class AiRoutingModels {
     }
 
     /**
-     * 单个解析后的可执行 AI 端点，强制屏蔽 apiKey 防止日志或异常泄露。
+     * 单个解析后的可执行 AI 端点，强制屏蔽 apiKey 与自定义请求头值防止日志或异常泄露。
      */
     public record ResolvedAiTarget(
             String providerId,
@@ -242,8 +244,33 @@ public final class AiRoutingModels {
             ProviderCapabilities capabilities,
             Double inputPricePer1m,
             Double outputPricePer1m,
-            String currency
+            String currency,
+            Map<String, String> customHeaders
     ) {
+        public ResolvedAiTarget {
+            customHeaders = (customHeaders == null || customHeaders.isEmpty())
+                    ? Map.of()
+                    : Collections.unmodifiableMap(new LinkedHashMap<>(customHeaders));
+        }
+
+        public ResolvedAiTarget(
+                String providerId,
+                String providerName,
+                AiProtocol protocol,
+                String baseUrl,
+                String apiKey,
+                String model,
+                ProxyDirective proxyDirective,
+                String reasoningEffort,
+                ProviderCapabilities capabilities,
+                Double inputPricePer1m,
+                Double outputPricePer1m,
+                String currency
+        ) {
+            this(providerId, providerName, protocol, baseUrl, apiKey, model,
+                    proxyDirective, reasoningEffort, capabilities, inputPricePer1m, outputPricePer1m, currency, Map.of());
+        }
+
         public boolean isFreeOrLocal() {
             return (capabilities != null && Boolean.TRUE.equals(capabilities.getIsFreeOrLocal()))
                     || protocol == AiProtocol.OLLAMA;
@@ -262,6 +289,7 @@ public final class AiRoutingModels {
                     + ", model=" + model
                     + ", proxyMode=" + (proxyDirective != null ? proxyDirective.mode() : null)
                     + ", effort=" + reasoningEffort
+                    + (customHeaders != null && !customHeaders.isEmpty() ? ", customHeaderCount=" + customHeaders.size() : "")
                     + "]";
         }
     }
@@ -292,6 +320,7 @@ public final class AiRoutingModels {
         private String reasoningEffort;
         private ProviderCapabilities capabilities;
         private Map<String, ModelMetaOverride> modelMetaOverrides;
+        private Map<String, String> customHeaders;
         private Double inputPricePer1m;
         private Double outputPricePer1m;
         private String currency;
@@ -366,6 +395,7 @@ public final class AiRoutingModels {
         private String reasoningEffort;
         private ProviderCapabilities capabilities;
         private Map<String, ModelMetaOverride> modelMetaOverrides;
+        private Map<String, String> customHeaders;
         private Double inputPricePer1m;
         private Double outputPricePer1m;
         private String currency;
@@ -391,6 +421,7 @@ public final class AiRoutingModels {
         private String proxyMode;
         private String proxyUrl;
         private String reasoningEffort;
+        private Map<String, String> customHeaders;
     }
 
     @Data

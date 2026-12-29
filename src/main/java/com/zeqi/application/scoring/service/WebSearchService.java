@@ -259,7 +259,8 @@ public class WebSearchService {
             AiService.AiChatResult res = aiService.sendWebSearchCompletionWithDirective(
                     target.baseUrl(), target.apiKey(), target.model(),
                     target.proxyDirective(), target.reasoningEffort(),
-                    systemPrompt, userPrompt, 45, null, target.allowsBlankKey()
+                    systemPrompt, userPrompt, 45, null, target.allowsBlankKey(),
+                    target.customHeaders()
             );
             return formatNativeWebSearchProbeResult(PROVIDER_LLM_NATIVE, res, target.baseUrl(), startMs);
         } catch (Exception e) {

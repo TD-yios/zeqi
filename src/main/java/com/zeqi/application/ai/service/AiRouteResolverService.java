@@ -13,6 +13,7 @@ import org.springframework.stereotype.Service;
 
 import java.net.URI;
 import java.util.*;
+import java.util.regex.Pattern;
 
 /**
  * T-31 AI 模型池路由解析、三态密钥安全校验与全站判空统一入口。
@@ -27,6 +28,31 @@ public class AiRouteResolverService {
     private static final ObjectMapper MAPPER = new ObjectMapper();
     private static final TypeReference<List<String>> STRING_LIST_TYPE = new TypeReference<>() {};
     private static final TypeReference<Map<String, Object>> MAP_TYPE = new TypeReference<>() {};
+    private static final int MAX_CUSTOM_HEADERS = 20;
+    private static final int MAX_CUSTOM_HEADER_NAME_LEN = 128;
+    private static final int MAX_CUSTOM_HEADER_VALUE_LEN = 2048;
+    /** RFC 7230 field-name (tchar+)，彻底禁止空格、冒号、中文与任何控制/CRLF 字符 */
+    private static final Pattern HTTP_HEADER_NAME_PATTERN = Pattern.compile("^[!#$%&'*+\\-.^_`|~0-9A-Za-z]+$");
+    /** 协议保留头与鉴权头黑名单：禁止经自定义头覆盖，避免破坏 HTTP 协议帧或绕过三态密钥管理 */
+    private static final Set<String> FORBIDDEN_CUSTOM_HEADERS = Set.of(
+            "host",
+            "content-length",
+            "transfer-encoding",
+            "connection",
+            "upgrade",
+            "expect",
+            "te",
+            "trailer",
+            "keep-alive",
+            "proxy-authorization",
+            "proxy-connection",
+            "content-type",
+            "accept",
+            "accept-encoding",
+            "cookie",
+            "authorization",
+            "api-key"
+    );
 
     private final AiGatewayMirrorStore mirrorStore;
     private final AiProviderHealthTracker healthTracker;
@@ -310,6 +336,14 @@ public class AiRouteResolverService {
         if (req.getModelMetaOverrides() != null) {
             extra.put("modelMetaOverrides", req.getModelMetaOverrides());
         }
+        if (req.getCustomHeaders() != null) {
+            Map<String, String> validatedHeaders = sanitizeAndValidateCustomHeaders(req.getCustomHeaders());
+            if (validatedHeaders.isEmpty()) {
+                extra.remove("customHeaders");
+            } else {
+                extra.put("customHeaders", validatedHeaders);
+            }
+        }
         entity.setExtraParamsJson(writeJson(extra, "{}"));
 
         entity.setInputPricePer1m(req.getInputPricePer1m());
@@ -493,6 +527,15 @@ public class AiRouteResolverService {
                 firstNonBlank(req.getReasoningEffort(), existing != null ? existing.getReasoningEffort() : null)
         );
         ProviderCapabilities caps = existing != null ? parseCapabilities(existing.getCapabilitiesJson()) : ProviderCapabilities.empty();
+        // 换 Origin 时绝不静默复用已存旧自定义头，防止原网关凭据头泄漏给新域名
+        Map<String, String> customHeaders;
+        if (req.getCustomHeaders() != null) {
+            customHeaders = sanitizeAndValidateCustomHeaders(req.getCustomHeaders());
+        } else if (existing != null && AiService.sameGatewayOrigin(baseUrl, existing.getBaseUrl())) {
+            customHeaders = parseCustomHeaders(existing.getExtraParamsJson());
+        } else {
+            customHeaders = Map.of();
+        }
 
         return new ResolvedAiTarget(
                 existing != null ? existing.getId() : "draft",
@@ -506,7 +549,8 @@ public class AiRouteResolverService {
                 caps,
                 existing != null ? existing.getInputPricePer1m() : null,
                 existing != null ? existing.getOutputPricePer1m() : null,
-                existing != null ? existing.getCurrency() : "CNY"
+                existing != null ? existing.getCurrency() : "CNY",
+                customHeaders
         );
     }
 
@@ -546,6 +590,17 @@ public class AiRouteResolverService {
             if (curMode != reqMode) return false;
             if (reqMode == ProxyMode.CUSTOM && req.getProxyUrl() != null
                     && !safeTrim(req.getProxyUrl()).equals(safeTrim(existing.getProxyUrl()))) {
+                return false;
+            }
+        }
+        if (req.getCustomHeaders() != null) {
+            try {
+                Map<String, String> incomingHeaders = sanitizeAndValidateCustomHeaders(req.getCustomHeaders());
+                Map<String, String> savedHeaders = parseCustomHeaders(existing.getExtraParamsJson());
+                if (!incomingHeaders.equals(savedHeaders)) {
+                    return false;
+                }
+            } catch (IllegalArgumentException ignored) {
                 return false;
             }
         }
@@ -910,7 +965,8 @@ public class AiRouteResolverService {
                 effectiveCaps,
                 inputPrice,
                 outputPrice,
-                currency
+                currency,
+                parseCustomHeaders(entity.getExtraParamsJson())
         ));
     }
 
@@ -934,6 +990,7 @@ public class AiRouteResolverService {
                 .reasoningEffort(normalizeEffortField(e.getReasoningEffort()))
                 .capabilities(parseCapabilities(e.getCapabilitiesJson()))
                 .modelMetaOverrides(parseModelMetaOverrides(e.getExtraParamsJson()))
+                .customHeaders(parseCustomHeaders(e.getExtraParamsJson()))
                 .inputPricePer1m(e.getInputPricePer1m())
                 .outputPricePer1m(e.getOutputPricePer1m())
                 .currency(e.getCurrency() != null ? e.getCurrency() : "CNY")
@@ -1004,6 +1061,81 @@ public class AiRouteResolverService {
         } catch (Exception ignored) {
             return new LinkedHashMap<>();
         }
+    }
+
+    /**
+     * T-59 供应商自定义请求头安全校验与规范化（权威单源）：
+     * 1. 限制最多 20 条，检查 RFC 7230 Header 名合法性与长度上限，防空格/冒号/中文及 CRLF 注入；
+     * 2. 封禁 Host / Content-Length / Transfer-Encoding / Connection / Authorization / api-key 等协议及鉴权保留头；
+     * 3. 检查大小写不敏感重复键；Header 值严禁包含 \r、\n、\0 或其他控制字符。
+     */
+    public static Map<String, String> sanitizeAndValidateCustomHeaders(Map<String, String> raw) {
+        if (raw == null || raw.isEmpty()) {
+            return Map.of();
+        }
+        Map<String, String> cleaned = new LinkedHashMap<>();
+        Set<String> seenLower = new HashSet<>();
+        for (Map.Entry<String, String> entry : raw.entrySet()) {
+            String rawKey = entry.getKey() == null ? "" : entry.getKey().trim();
+            String rawVal = entry.getValue() == null ? "" : entry.getValue().trim();
+            if (rawKey.isEmpty() && rawVal.isEmpty()) {
+                continue;
+            }
+            if (rawKey.isEmpty()) {
+                throw new IllegalArgumentException("自定义请求头名称不能为空");
+            }
+            if (rawKey.length() > MAX_CUSTOM_HEADER_NAME_LEN || !HTTP_HEADER_NAME_PATTERN.matcher(rawKey).matches()) {
+                throw new IllegalArgumentException("自定义请求头名称不合法（仅支持英文字母、数字及标准 Header 符号，不含空格或换行）: " + rawKey);
+            }
+            String lower = rawKey.toLowerCase(Locale.ROOT);
+            if (FORBIDDEN_CUSTOM_HEADERS.contains(lower)) {
+                throw new IllegalArgumentException("为保障协议与密钥安全，不允许通过自定义请求头覆盖保留头: " + rawKey);
+            }
+            if (!seenLower.add(lower)) {
+                throw new IllegalArgumentException("存在重复的自定义请求头（忽略大小写）: " + rawKey);
+            }
+            if (rawVal.isEmpty()) {
+                throw new IllegalArgumentException("自定义请求头「" + rawKey + "」的值不能为空");
+            }
+            if (rawVal.length() > MAX_CUSTOM_HEADER_VALUE_LEN) {
+                throw new IllegalArgumentException("自定义请求头「" + rawKey + "」的值过长（最多 2048 字符）");
+            }
+            for (int i = 0; i < rawVal.length(); i++) {
+                char c = rawVal.charAt(i);
+                if (c != '\t' && (c < 0x20 || c > 0x7E)) {
+                    throw new IllegalArgumentException("自定义请求头「" + rawKey + "」的值仅支持可见 ASCII 字符（不支持中文、换行或控制字符）");
+                }
+            }
+            if (cleaned.size() >= MAX_CUSTOM_HEADERS) {
+                throw new IllegalArgumentException("自定义请求头最多支持配置 " + MAX_CUSTOM_HEADERS + " 项");
+            }
+            cleaned.put(rawKey, rawVal);
+        }
+        return cleaned.isEmpty() ? Map.of() : Collections.unmodifiableMap(cleaned);
+    }
+
+    public static Map<String, String> parseCustomHeaders(String extraJson) {
+        Map<String, Object> extra = parseExtraMap(extraJson);
+        Object raw = extra.get("customHeaders");
+        if (!(raw instanceof Map<?, ?> m) || m.isEmpty()) return Map.of();
+        Map<String, String> valid = new LinkedHashMap<>();
+        Set<String> seenLower = new HashSet<>();
+        for (Map.Entry<?, ?> entry : m.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null) continue;
+            String k = String.valueOf(entry.getKey()).trim();
+            String v = String.valueOf(entry.getValue()).trim();
+            if (k.isEmpty() || v.isEmpty()) continue;
+            String lower = k.toLowerCase(Locale.ROOT);
+            if (FORBIDDEN_CUSTOM_HEADERS.contains(lower) || !seenLower.add(lower)) continue;
+            try {
+                Map<String, String> single = sanitizeAndValidateCustomHeaders(Map.of(k, v));
+                valid.putAll(single);
+            } catch (IllegalArgumentException ignored) {
+                // 历史脏数据单条跳过，避免阻塞整个配置页加载
+            }
+            if (valid.size() >= MAX_CUSTOM_HEADERS) break;
+        }
+        return valid.isEmpty() ? Map.of() : Collections.unmodifiableMap(valid);
     }
 
     private static Map<String, ModelMetaOverride> parseModelMetaOverrides(String extraJson) {

@@ -21,6 +21,7 @@ import {
   Search,
   Server,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Star,
   Trash2,
@@ -60,6 +61,12 @@ interface AiModelPoolPanelProps {
   onPoolConfiguredChange?: (configured: boolean) => void
 }
 
+type CustomHeaderRow = {
+  id: string
+  key: string
+  value: string
+}
+
 type EditorDraft = {
   id: string | null
   version: number | null
@@ -79,12 +86,58 @@ type EditorDraft = {
   proxyUrl: string
   reasoningEffort: string
   capabilities: ProviderCapabilities
+  customHeaders: CustomHeaderRow[]
+  customHeadersSourceOrigin: string | null
+  confirmedCustomHeadersOrigin: string | null
   currency: 'CNY' | 'USD'
   inputPricePer1m: string
   outputPricePer1m: string
   primary: boolean
   allowAsFallback: boolean
   enabled: boolean
+}
+
+let customHeaderRowSeq = 0
+function nextCustomHeaderRowId(): string {
+  customHeaderRowSeq += 1
+  return `hdr_${customHeaderRowSeq}`
+}
+
+function customHeadersRecordToRows(record?: Record<string, string> | null): CustomHeaderRow[] {
+  if (!record) return []
+  return Object.entries(record)
+    .filter(([k, v]) => Boolean(k.trim()) || Boolean(v.trim()))
+    .map(([key, value]) => ({ id: nextCustomHeaderRowId(), key, value }))
+}
+
+function hasAnyCustomHeader(rows: CustomHeaderRow[]): boolean {
+  return rows.some((r) => Boolean(r.key.trim()) || Boolean(r.value.trim()))
+}
+
+function buildCustomHeadersPayload(
+  rows: CustomHeaderRow[]
+): { ok: true; headers: Record<string, string> } | { ok: false; error: string } {
+  const out: Record<string, string> = {}
+  const seenLower = new Set<string>()
+  let count = 0
+  for (const row of rows) {
+    const key = row.key.trim()
+    const value = row.value.trim()
+    if (!key && !value) continue
+    if (!key) return { ok: false, error: '自定义请求头名称不能为空（可填完整或删除该行）' }
+    if (!value) return { ok: false, error: `自定义请求头「${key}」的值不能为空` }
+    const lower = key.toLowerCase()
+    if (seenLower.has(lower)) {
+      return { ok: false, error: `存在重复的自定义请求头（忽略大小写）：${key}` }
+    }
+    seenLower.add(lower)
+    count += 1
+    if (count > 20) {
+      return { ok: false, error: '自定义请求头最多支持配置 20 项' }
+    }
+    out[key] = value
+  }
+  return { ok: true, headers: out }
 }
 
 const EMPTY_DRAFT: EditorDraft = {
@@ -106,6 +159,9 @@ const EMPTY_DRAFT: EditorDraft = {
   proxyUrl: '',
   reasoningEffort: 'auto',
   capabilities: {},
+  customHeaders: [],
+  customHeadersSourceOrigin: null,
+  confirmedCustomHeadersOrigin: null,
   currency: 'CNY',
   inputPricePer1m: '',
   outputPricePer1m: '',
@@ -139,10 +195,12 @@ function formatCooldown(seconds: number): string {
 }
 
 function draftFromProvider(p: ProviderSummary): EditorDraft {
+  const origin = gatewayOrigin(p.baseUrl)
+  const headerRows = customHeadersRecordToRows(p.customHeaders)
   return {
     id: p.id,
     version: p.version,
-    originalOrigin: gatewayOrigin(p.baseUrl),
+    originalOrigin: origin,
     apiKeyMasked: p.apiKeyMasked || '',
     hasApiKey: p.hasApiKey,
     name: p.name,
@@ -158,6 +216,9 @@ function draftFromProvider(p: ProviderSummary): EditorDraft {
     proxyUrl: p.proxyUrl || '',
     reasoningEffort: p.reasoningEffort || 'auto',
     capabilities: { ...(p.capabilities || {}) },
+    customHeaders: headerRows,
+    customHeadersSourceOrigin: headerRows.length > 0 ? origin : null,
+    confirmedCustomHeadersOrigin: null,
     currency: p.currency === 'USD' ? 'USD' : 'CNY',
     inputPricePer1m: p.inputPricePer1m != null ? String(p.inputPricePer1m) : '',
     outputPricePer1m: p.outputPricePer1m != null ? String(p.outputPricePer1m) : '',
@@ -217,6 +278,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [draft, setDraft] = useState<EditorDraft>(EMPTY_DRAFT)
   const [drawerShowKey, setDrawerShowKey] = useState(false)
+  const [drawerHeadersOpen, setDrawerHeadersOpen] = useState(false)
   const [drawerSaving, setDrawerSaving] = useState(false)
   const [drawerTesting, setDrawerTesting] = useState(false)
   const [drawerFetchingModels, setDrawerFetchingModels] = useState(false)
@@ -329,6 +391,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
   const closeDrawer = useCallback(() => {
     setDrawerOpen(false)
     setDrawerShowKey(false)
+    setDrawerHeadersOpen(false)
     setDrawerNotice(null)
     setDraft(EMPTY_DRAFT)
   }, [])
@@ -349,6 +412,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
       proxyMode: 'DIRECT',
     })
     setDrawerShowKey(false)
+    setDrawerHeadersOpen(false)
     setDrawerNotice(null)
     setDrawerOpen(true)
   }
@@ -356,6 +420,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
   const openEditDrawer = (p: ProviderSummary) => {
     setDraft(draftFromProvider(p))
     setDrawerShowKey(false)
+    setDrawerHeadersOpen(false)
     setDrawerNotice(null)
     setDrawerOpen(true)
   }
@@ -395,6 +460,9 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
         inputPricePer1m: preset.inputPricePer1m != null ? String(preset.inputPricePer1m) : '',
         outputPricePer1m: preset.outputPricePer1m != null ? String(preset.outputPricePer1m) : '',
         capabilities: { ...(preset.capabilities || {}) },
+        customHeaders: originChanged ? [] : prev.customHeaders,
+        customHeadersSourceOrigin: originChanged ? null : prev.customHeadersSourceOrigin,
+        confirmedCustomHeadersOrigin: null,
         apiKeyAction: nextKeyAction,
         apiKey: nextApiKey,
         keySourceOrigin: nextKeySourceOrigin,
@@ -449,7 +517,13 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
     })
   }, [draft.protocol, draft.apiKeyAction, draft.baseUrl, draft.apiKey, draft.keySourceOrigin, draft.confirmedKeyOrigin])
 
-  const drawerBlockedByOrigin = drawerOriginChanged || drawerUnsavedKeyNeedsConfirm
+  const drawerHeadersNeedsConfirm = useMemo(() => {
+    if (!hasAnyCustomHeader(draft.customHeaders) || !drawerDraftOrigin) return false
+    if (!draft.customHeadersSourceOrigin || draft.customHeadersSourceOrigin === drawerDraftOrigin) return false
+    return draft.confirmedCustomHeadersOrigin !== drawerDraftOrigin
+  }, [draft.customHeaders, draft.customHeadersSourceOrigin, draft.confirmedCustomHeadersOrigin, drawerDraftOrigin])
+
+  const drawerBlockedByOrigin = drawerOriginChanged || drawerUnsavedKeyNeedsConfirm || drawerHeadersNeedsConfirm
 
   const submitProvider = async (
     targetDraft: EditorDraft,
@@ -459,6 +533,11 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
   ) => {
     if (targetDraft.apiKeyAction === 'REPLACE' && targetDraft.apiKey.includes('****')) {
       setNotice({ ok: false, text: '检测到掩码占位值，请填写新的真实 API Key，或选择「保留现存」' })
+      return
+    }
+    const headersCheck = buildCustomHeadersPayload(targetDraft.customHeaders)
+    if (!headersCheck.ok) {
+      setNotice({ ok: false, text: headersCheck.error })
       return
     }
     setBusy(true)
@@ -481,6 +560,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
           proxyUrl: targetDraft.proxyMode === 'CUSTOM' ? targetDraft.proxyUrl.trim() : '',
           reasoningEffort: targetDraft.reasoningEffort || 'auto',
           capabilities: targetDraft.capabilities,
+          customHeaders: headersCheck.headers,
           currency: targetDraft.currency,
           inputPricePer1m: parseOptionalPrice(targetDraft.inputPricePer1m),
           outputPricePer1m: parseOptionalPrice(targetDraft.outputPricePer1m),
@@ -521,6 +601,11 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
     setNotice: (n: { ok: boolean; text: string } | null) => void,
     applyModels: (models: string[]) => void
   ) => {
+    const headersCheck = buildCustomHeadersPayload(targetDraft.customHeaders)
+    if (!headersCheck.ok) {
+      setNotice({ ok: false, text: headersCheck.error })
+      return
+    }
     setBusy(true)
     setNotice(null)
     try {
@@ -539,6 +624,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
           proxyMode: targetDraft.protocol === 'OLLAMA' ? 'DIRECT' : targetDraft.proxyMode,
           proxyUrl: targetDraft.proxyMode === 'CUSTOM' ? targetDraft.proxyUrl.trim() : '',
           reasoningEffort: targetDraft.reasoningEffort || 'auto',
+          customHeaders: headersCheck.headers,
         }),
       })
       const data = await res.json().catch(() => ({}))
@@ -874,6 +960,12 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                 本地免费
               </span>
             )}
+            {p.customHeaders && Object.keys(p.customHeaders).length > 0 && (
+              <span className="inline-flex items-center gap-1 rounded-md border border-slate-200 dark:border-white/15 bg-white dark:bg-white/5 px-1.5 py-0.5 text-muted-foreground">
+                <SlidersHorizontal className="h-3 w-3" />
+                自定义头 ×{Object.keys(p.customHeaders).length}
+              </span>
+            )}
             <span className="text-muted-foreground">
               已缓存 {p.cachedModels?.length ?? 0} 个候选模型
             </span>
@@ -1046,6 +1138,8 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                           apiKeyAction: leavingOllama ? 'REPLACE' : prev.apiKeyAction,
                           capabilities: leavingOllama ? { ...prev.capabilities, isFreeOrLocal: false } : prev.capabilities,
                           keySourceOrigin: resolveDraftKeySourceOrigin(nextUrl, prev.apiKey, prev.apiKey, prev.keySourceOrigin),
+                          customHeadersSourceOrigin:
+                            prev.customHeadersSourceOrigin ?? (hasAnyCustomHeader(prev.customHeaders) ? gatewayOrigin(nextUrl) : null),
                         }
                       })
                     }}
@@ -1518,6 +1612,8 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                             : prev.apiKeyAction,
                           capabilities: leavingOllama ? { ...prev.capabilities, isFreeOrLocal: false } : prev.capabilities,
                           keySourceOrigin: resolveDraftKeySourceOrigin(nextUrl, prev.apiKey, prev.apiKey, prev.keySourceOrigin),
+                          customHeadersSourceOrigin:
+                            prev.customHeadersSourceOrigin ?? (hasAnyCustomHeader(prev.customHeaders) ? gatewayOrigin(nextUrl) : null),
                         }
                       })
                     }}
@@ -1553,6 +1649,48 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                     >
                       使用当前 Key
                     </Button>
+                  </div>
+                )}
+
+                {drawerHeadersNeedsConfirm && drawerDraftOrigin && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">
+                    <span className="inline-flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      <span>
+                        网关地址已改为 {drawerDraftOrigin}，当前仍带有 {draft.customHeaders.filter((r) => r.key.trim() || r.value.trim()).length} 项原地址自定义请求头。为防旧网关凭据串漏，建议清空后再保存。
+                      </span>
+                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            customHeaders: [],
+                            customHeadersSourceOrigin: null,
+                            confirmedCustomHeadersOrigin: null,
+                          }))
+                          setDrawerNotice(null)
+                        }}
+                        className="h-7 rounded-full px-3 text-[11px]"
+                      >
+                        清空自定义头
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => {
+                          setDraft((prev) => ({ ...prev, confirmedCustomHeadersOrigin: drawerDraftOrigin }))
+                          setDrawerNotice(null)
+                        }}
+                        className="h-7 rounded-full px-2.5 text-[11px]"
+                      >
+                        仍用于新地址
+                      </Button>
+                    </div>
                   </div>
                 )}
 
@@ -1812,6 +1950,134 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                     aria-label="允许作为池内自动兜底备选"
                   />
                 </div>
+
+                {/* 折叠高级区：自定义 HTTP 请求头（默认收起，普通求职者零打扰） */}
+                <CollapsibleSection
+                  variant="card"
+                  open={drawerHeadersOpen}
+                  onOpenChange={setDrawerHeadersOpen}
+                  icon={<SlidersHorizontal className="h-3.5 w-3.5" />}
+                  title="自定义请求头（高级 · 可选）"
+                  badge={
+                    draft.customHeaders.filter((r) => r.key.trim() || r.value.trim()).length > 0 ? (
+                      <span className="rounded-full bg-primary/10 px-2 py-0.5 text-[10.5px] font-medium text-primary">
+                        已配 {draft.customHeaders.filter((r) => r.key.trim() || r.value.trim()).length} 项
+                      </span>
+                    ) : undefined
+                  }
+                  subtitle="适配 OpenRouter、Cloudflare AI Gateway、OpenCode Go 或企业自建网关等需要额外 Header 的场景。"
+                >
+                  <div className="space-y-2.5">
+                    {draft.customHeaders.length === 0 ? (
+                      <div className="text-[11px] text-muted-foreground">
+                        当前未配置自定义请求头（普通官方接口留空即可）。
+                      </div>
+                    ) : (
+                      <div className="space-y-2">
+                        {draft.customHeaders.map((row, idx) => (
+                          <div key={row.id} className="flex items-center gap-2">
+                            <Input
+                              type="text"
+                              autoComplete="off"
+                              spellCheck={false}
+                              value={row.key}
+                              onChange={(e) => {
+                                const nextKey = e.target.value
+                                setDraft((prev) => {
+                                  const nextRows = prev.customHeaders.map((item) =>
+                                    item.id === row.id ? { ...item, key: nextKey } : item
+                                  )
+                                  const nonEmpty = hasAnyCustomHeader(nextRows)
+                                  const curOrigin = gatewayOrigin(prev.baseUrl)
+                                  return {
+                                    ...prev,
+                                    customHeaders: nextRows,
+                                    customHeadersSourceOrigin: nonEmpty ? (prev.customHeadersSourceOrigin ?? curOrigin) : null,
+                                    confirmedCustomHeadersOrigin: nonEmpty ? prev.confirmedCustomHeadersOrigin : null,
+                                  }
+                                })
+                                setDrawerNotice(null)
+                              }}
+                              placeholder={idx === 0 ? '如 HTTP-Referer / User-Agent' : 'Header 名称'}
+                              aria-label={`自定义请求头名称 ${idx + 1}`}
+                              className="h-8 w-[42%] text-xs font-mono"
+                            />
+                            <Input
+                              type="text"
+                              autoComplete="off"
+                              spellCheck={false}
+                              value={row.value}
+                              onChange={(e) => {
+                                const nextVal = e.target.value
+                                setDraft((prev) => {
+                                  const nextRows = prev.customHeaders.map((item) =>
+                                    item.id === row.id ? { ...item, value: nextVal } : item
+                                  )
+                                  const nonEmpty = hasAnyCustomHeader(nextRows)
+                                  const curOrigin = gatewayOrigin(prev.baseUrl)
+                                  return {
+                                    ...prev,
+                                    customHeaders: nextRows,
+                                    customHeadersSourceOrigin: nonEmpty ? (prev.customHeadersSourceOrigin ?? curOrigin) : null,
+                                    confirmedCustomHeadersOrigin: nonEmpty ? prev.confirmedCustomHeadersOrigin : null,
+                                  }
+                                })
+                                setDrawerNotice(null)
+                              }}
+                              placeholder={idx === 0 ? '如 https://github.com/banbanzhige/zeqi' : 'Header 值（支持 Alt+P 遮蔽）'}
+                              aria-label={`自定义请求头值 ${idx + 1}`}
+                              className="h-8 flex-1 text-xs font-mono privacy-mask-strong"
+                            />
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={`删除请求头 ${row.key || idx + 1}`}
+                              onClick={() => {
+                                setDraft((prev) => {
+                                  const nextRows = prev.customHeaders.filter((item) => item.id !== row.id)
+                                  const nonEmpty = hasAnyCustomHeader(nextRows)
+                                  return {
+                                    ...prev,
+                                    customHeaders: nextRows,
+                                    customHeadersSourceOrigin: nonEmpty ? prev.customHeadersSourceOrigin : null,
+                                    confirmedCustomHeadersOrigin: nonEmpty ? prev.confirmedCustomHeadersOrigin : null,
+                                  }
+                                })
+                                setDrawerNotice(null)
+                              }}
+                              className="h-8 w-8 p-0 text-muted-foreground hover:text-rose-600 shrink-0"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        disabled={draft.customHeaders.length >= 20}
+                        onClick={() => {
+                          setDraft((prev) => ({
+                            ...prev,
+                            customHeaders: [...prev.customHeaders, { id: nextCustomHeaderRowId(), key: '', value: '' }],
+                          }))
+                          setDrawerNotice(null)
+                        }}
+                        className="h-7 px-2.5 text-[11px]"
+                      >
+                        <Plus className="mr-1 h-3 w-3" />
+                        添加请求头
+                      </Button>
+                      <span className="text-[10.5px] text-muted-foreground">
+                        仅限可见 ASCII 字符，禁止覆盖 Host / Authorization / api-key 等保留头（最多 20 项）
+                      </span>
+                    </div>
+                  </div>
+                </CollapsibleSection>
 
                 {drawerNotice && (
                   <div

@@ -43,6 +43,7 @@ export interface ProviderSummary {
   reasoningEffort: string
   capabilities: ProviderCapabilities
   modelMetaOverrides?: Record<string, ModelMetaOverride>
+  customHeaders?: Record<string, string>
   inputPricePer1m?: number | null
   outputPricePer1m?: number | null
   currency: 'CNY' | 'USD' | string

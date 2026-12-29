@@ -362,6 +362,25 @@ public class AiService {
             Long explicitDeadlineNanos,
             boolean allowBlankKey
     ) {
+        return sendWebSearchCompletionWithDirective(
+                baseUrl, apiKey, model, proxyDirective, reasoningEffort,
+                systemPrompt, userPrompt, timeoutSeconds, explicitDeadlineNanos, allowBlankKey, Map.of()
+        );
+    }
+
+    public AiChatResult sendWebSearchCompletionWithDirective(
+            String baseUrl,
+            String apiKey,
+            String model,
+            ProxyDirective proxyDirective,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            int timeoutSeconds,
+            Long explicitDeadlineNanos,
+            boolean allowBlankKey,
+            Map<String, String> customHeaders
+    ) {
         boolean allowBlank = allowBlankKey || AiRouteResolverService.isBlankKeyAllowedByUrl(baseUrl);
         if (baseUrl == null || baseUrl.isBlank() || model == null || model.isBlank()
                 || (!allowBlank && (apiKey == null || apiKey.isBlank()))) {
@@ -400,7 +419,7 @@ public class AiService {
             try {
                 DialectAttempt attempt = executeNativeWebSearchDialect(
                         dialect, baseUrl, trimmedKey, trimmedModel, overrideProxyCompat, proxyDirective, normalizedEffort,
-                        systemPrompt, userPrompt, effectiveTimeout, startMs, deadlineNanos
+                        systemPrompt, userPrompt, effectiveTimeout, startMs, deadlineNanos, customHeaders
                 );
                 if (attempt != null && attempt.endpoint() != null && !attempt.endpoint().isBlank()) {
                     lastEndpoint = attempt.endpoint();
@@ -520,6 +539,19 @@ public class AiService {
             long deadlineNanos,
             int maxSeconds
     ) throws Exception {
+        return sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxSeconds, Map.of());
+    }
+
+    private RawJsonResponse sendWithinDeadline(
+            String endpoint,
+            String apiKey,
+            String overrideProxy,
+            ProxyDirective proxyDirective,
+            JSONObject payload,
+            long deadlineNanos,
+            int maxSeconds,
+            Map<String, String> customHeaders
+    ) throws Exception {
         if (Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("模型请求已中断");
         }
@@ -539,7 +571,7 @@ public class AiService {
             }
             return overrideTransport.send(endpoint, apiKey, overrideProxy, payload, remainingSec);
         }
-        HttpResponse<String> resp = sendRawJsonWithDirectiveAndBudgetMs(endpoint, apiKey, proxyDirective, payload, boundedMs);
+        HttpResponse<String> resp = sendRawJsonWithDirectiveAndBudgetMs(endpoint, apiKey, proxyDirective, payload, boundedMs, customHeaders);
         return new RawJsonResponse(resp.statusCode(), resp.body());
     }
 
@@ -555,21 +587,22 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         return switch (dialect) {
             case OPENAI_RESPONSES -> executeOpenAiResponsesWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, proxyDirective, reasoningEffort, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, reasoningEffort, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos, customHeaders);
             case DASHSCOPE_NATIVE -> executeDashScopeNativeWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos, customHeaders);
             case ZHIPU_CHAT -> executeZhipuWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos, customHeaders);
             case HUNYUAN_CHAT -> executeHunyuanWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos, customHeaders);
             case QIANFAN_CHAT -> executeQianfanWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos, customHeaders);
             case OPENROUTER_CHAT -> executeOpenRouterWebSearch(
-                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos);
+                    baseUrl, apiKey, model, overrideProxy, proxyDirective, systemPrompt, userPrompt, maxTimeoutSeconds, startMs, deadlineNanos, customHeaders);
         };
     }
 
@@ -619,16 +652,17 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         String endpoint = buildResponsesEndpoint(baseUrl);
         JSONObject payload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, reasoningEffort);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds, customHeaders);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.OPENAI_RESPONSES, endpoint));
         String appliedEffort = reasoningEffort;
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(resp.body())) {
             JSONObject plainPayload = buildWebSearchResponsesPayload(model, systemPrompt, userPrompt, null);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, plainPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, plainPayload, deadlineNanos, maxTimeoutSeconds, customHeaders);
             if (retryResp != null) {
                 resp = retryResp;
                 appliedEffort = null;
@@ -648,7 +682,8 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         String endpoint = buildDashScopeNativeEndpoint(baseUrl);
         if (endpoint == null) {
@@ -657,12 +692,12 @@ public class AiService {
         }
         boolean disableThinking = isQwenThinkingSensitiveModel(model);
         JSONObject payload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, true, disableThinking);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds, customHeaders);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.DASHSCOPE_NATIVE, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isDashScopeRetryableParamError(resp.body())) {
             boolean needDisableThinking = disableThinking || mentionsEnableThinkingError(resp.body());
             JSONObject retryPayload = buildDashScopeNativeWebSearchPayload(model, systemPrompt, userPrompt, false, needDisableThinking);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds, customHeaders);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -681,15 +716,16 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, true);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds, customHeaders);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.ZHIPU_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isZhipuRetryableSearchParamError(resp.body())) {
             JSONObject retryPayload = buildZhipuWebSearchPayload(model, systemPrompt, userPrompt, false);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds, customHeaders);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -708,15 +744,16 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, true);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds, customHeaders);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.HUNYUAN_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
             JSONObject retryPayload = buildHunyuanWebSearchPayload(model, systemPrompt, userPrompt, false);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds, customHeaders);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -735,15 +772,16 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, true);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds, customHeaders);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.QIANFAN_CHAT, endpoint));
         if ((resp.statusCode() == 400 || resp.statusCode() == 422) && isParameterCompatibilityError(resp.body())) {
             JSONObject retryPayload = buildQianfanWebSearchPayload(model, systemPrompt, userPrompt, false);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, retryPayload, deadlineNanos, maxTimeoutSeconds, customHeaders);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -762,15 +800,16 @@ public class AiService {
             String userPrompt,
             int maxTimeoutSeconds,
             long startMs,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         String endpoint = buildChatCompletionsEndpoint(baseUrl);
         JSONObject payload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, false);
-        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds);
+        RawJsonResponse resp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, payload, deadlineNanos, maxTimeoutSeconds, customHeaders);
         if (resp == null) return DialectAttempt.failed(NativeWebSearchFailure.budgetExhausted(NativeWebSearchDialect.OPENROUTER_CHAT, endpoint));
         if (resp.statusCode() == 400 || resp.statusCode() == 422) {
             JSONObject legacyPayload = buildOpenRouterWebSearchPayload(model, systemPrompt, userPrompt, true);
-            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, legacyPayload, deadlineNanos, maxTimeoutSeconds);
+            RawJsonResponse retryResp = sendWithinDeadline(endpoint, apiKey, overrideProxy, proxyDirective, legacyPayload, deadlineNanos, maxTimeoutSeconds, customHeaders);
             if (retryResp != null) {
                 resp = retryResp;
             }
@@ -910,7 +949,14 @@ public class AiService {
         return null;
     }
 
+    private static final Pattern SENSITIVE_CUSTOM_HEADER_NAME = Pattern.compile(
+            "(?i)(token|key|secret|auth|session|cookie|pass|sig|cred)");
+
     private static String sanitizeDiagnosticText(String raw, String apiKey, int maxLen) {
+        return sanitizeDiagnosticText(raw, apiKey, Map.of(), maxLen);
+    }
+
+    static String sanitizeDiagnosticText(String raw, String apiKey, Map<String, String> customHeaders, int maxLen) {
         if (raw == null || raw.isBlank()) return "";
         String cleaned = raw.trim();
         if (cleaned.startsWith("<")) {
@@ -918,6 +964,18 @@ public class AiService {
         }
         if (apiKey != null && apiKey.trim().length() >= 6) {
             cleaned = cleaned.replace(apiKey.trim(), "[已隐藏密钥]");
+        }
+        if (customHeaders != null && !customHeaders.isEmpty()) {
+            for (Map.Entry<String, String> entry : customHeaders.entrySet()) {
+                String k = entry.getKey() == null ? "" : entry.getKey().trim();
+                String v = entry.getValue() == null ? "" : entry.getValue().trim();
+                if (v.isEmpty()) continue;
+                boolean sensitiveName = SENSITIVE_CUSTOM_HEADER_NAME.matcher(k).find();
+                boolean longOpaqueValue = v.length() >= 16 && !v.startsWith("http://") && !v.startsWith("https://");
+                if ((sensitiveName && v.length() >= 4) || longOpaqueValue) {
+                    cleaned = cleaned.replace(v, "[已隐藏自定义头]");
+                }
+            }
         }
         cleaned = SECRET_REDACT_PATTERN.matcher(cleaned).replaceAll("[已隐藏密钥]");
         cleaned = cleaned.replaceAll("\\s+", " ").trim();
@@ -1164,6 +1222,17 @@ public class AiService {
             JSONObject payload,
             long timeoutMillis
     ) throws Exception {
+        return sendRawJsonWithDirectiveAndBudgetMs(endpoint, apiKey, proxyDirective, payload, timeoutMillis, Map.of());
+    }
+
+    HttpResponse<String> sendRawJsonWithDirectiveAndBudgetMs(
+            String endpoint,
+            String apiKey,
+            ProxyDirective proxyDirective,
+            JSONObject payload,
+            long timeoutMillis,
+            Map<String, String> customHeaders
+    ) throws Exception {
         long effectiveMs = Math.max(1L, timeoutMillis);
         URI uri = URI.create(endpoint);
         int connectSec = (int) Math.max(1L, Math.min(30L, (effectiveMs + 999L) / 1_000L));
@@ -1174,6 +1243,7 @@ public class AiService {
                 .header("Content-Type", "application/json")
                 .header("Accept", "application/json");
         applyAuthHeaders(reqBuilder, apiKey);
+        applyCustomHeaders(reqBuilder, customHeaders);
         HttpRequest request = reqBuilder
                 .POST(HttpRequest.BodyPublishers.ofString(payload.toString()))
                 .build();
@@ -1276,7 +1346,7 @@ public class AiService {
 
         try {
             JSONObject primaryPayload = buildVisionPayload(model, systemPrompt, userPrompt, imageDataUrls, preferResponses);
-            RawJsonResponse resp = sendWithinDeadline(primaryEndpoint, apiKey, proxyCompat, target.proxyDirective(), primaryPayload, deadlineNanos, timeoutSeconds);
+            RawJsonResponse resp = sendWithinDeadline(primaryEndpoint, apiKey, proxyCompat, target.proxyDirective(), primaryPayload, deadlineNanos, timeoutSeconds, target.customHeaders());
             if (resp == null) {
                 throw new AiInvocationException(-1, "TIMEOUT", true, false, target.providerId(), model,
                         "AI 识图请求超时（预算耗尽）", null);
@@ -1294,7 +1364,7 @@ public class AiService {
             if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
                 boolean fbResponses = isResponsesEndpoint(fallbackEndpoint);
                 JSONObject fbPayload = buildVisionPayload(model, systemPrompt, userPrompt, imageDataUrls, fbResponses);
-                RawJsonResponse fbResp = sendWithinDeadline(fallbackEndpoint, apiKey, proxyCompat, target.proxyDirective(), fbPayload, deadlineNanos, timeoutSeconds);
+                RawJsonResponse fbResp = sendWithinDeadline(fallbackEndpoint, apiKey, proxyCompat, target.proxyDirective(), fbPayload, deadlineNanos, timeoutSeconds, target.customHeaders());
                 if (fbResp == null) {
                     throw new AiInvocationException(-1, "TIMEOUT", true, false, target.providerId(), model,
                             "AI 识图请求超时（预算耗尽）", null);
@@ -1406,6 +1476,7 @@ public class AiService {
                     .timeout(Duration.ofSeconds(20))
                     .header("Accept", "application/json");
             applyAuthHeaders(reqBuilder, target.apiKey());
+            applyCustomHeaders(reqBuilder, target.customHeaders());
             HttpResponse<String> httpResp = client.send(reqBuilder.GET().build(), HttpResponse.BodyHandlers.ofString());
 
             // Ollama 部分部署未启用 /v1/models 时自动回退 /api/tags
@@ -1418,6 +1489,7 @@ public class AiService {
                             .timeout(Duration.ofSeconds(20))
                             .header("Accept", "application/json");
                     applyAuthHeaders(tagsReq, target.apiKey());
+                    applyCustomHeaders(tagsReq, target.customHeaders());
                     HttpResponse<String> tagsResp = client.send(tagsReq.GET().build(), HttpResponse.BodyHandlers.ofString());
                     if (tagsResp.statusCode() == 200) {
                         endpoint = ollamaTags;
@@ -1431,7 +1503,7 @@ public class AiService {
                 resp.put("success", false);
                 resp.put("endpointUsed", endpoint);
                 resp.put("message", String.format("获取模型列表失败（HTTP %d）：%s",
-                        httpResp.statusCode(), sanitizeDiagnosticText(httpResp.body(), target.apiKey(), 200)));
+                        httpResp.statusCode(), sanitizeDiagnosticText(httpResp.body(), target.apiKey(), target.customHeaders(), 200)));
                 return resp;
             }
 
@@ -1446,10 +1518,10 @@ public class AiService {
                     : String.format("成功获取 %d 个可用模型（耗时 %dms）", models.size(), elapsedMs));
             return resp;
         } catch (Exception e) {
-            log.warn("拉取可用模型列表异常 (endpoint={}): {}", endpoint, sanitizeDiagnosticText(e.getMessage(), target.apiKey(), 200));
+            log.warn("拉取可用模型列表异常 (endpoint={}): {}", endpoint, sanitizeDiagnosticText(e.getMessage(), target.apiKey(), target.customHeaders(), 200));
             resp.put("success", false);
             resp.put("endpointUsed", endpoint);
-            resp.put("message", "获取模型列表失败：" + sanitizeDiagnosticText(e.getMessage(), target.apiKey(), 200));
+            resp.put("message", "获取模型列表失败：" + sanitizeDiagnosticText(e.getMessage(), target.apiKey(), target.customHeaders(), 200));
             return resp;
         }
     }
@@ -1520,7 +1592,8 @@ public class AiService {
                     30,
                     deadlineNanos,
                     target.allowsBlankKey() || AiRouteResolverService.isBlankKeyAllowedByUrl(target.baseUrl()),
-                    target.providerId()
+                    target.providerId(),
+                    target.customHeaders()
             );
             String resolvedModel = firstNonBlank(result.modelUsed(), target.model());
             String effortHint = "";
@@ -1545,7 +1618,7 @@ public class AiService {
             return resp;
         } catch (Exception e) {
             resp.put("success", false);
-            resp.put("message", "LLM 连接失败：" + sanitizeDiagnosticText(e.getMessage(), target.apiKey(), 220));
+            resp.put("message", "LLM 连接失败：" + sanitizeDiagnosticText(e.getMessage(), target.apiKey(), target.customHeaders(), 220));
             return resp;
         }
     }
@@ -1597,7 +1670,8 @@ public class AiService {
                 effectiveTimeout,
                 deadlineNanos,
                 AiRouteResolverService.isBlankKeyAllowedByUrl(baseUrl),
-                "direct"
+                "direct",
+                Map.of()
         );
     }
 
@@ -1613,7 +1687,8 @@ public class AiService {
             int timeoutSeconds,
             long deadlineNanos,
             boolean allowBlankKey,
-            String providerId
+            String providerId,
+            Map<String, String> customHeaders
     ) {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new IllegalStateException("缺少必要配置: BASE_URL");
@@ -1655,13 +1730,14 @@ public class AiService {
                     effectiveTimeout,
                     startMs,
                     deadlineNanos,
-                    providerId
+                    providerId,
+                    customHeaders
             );
         } catch (AiInvocationException e) {
             throw e;
         } catch (Exception e) {
             log.error("调用 AI 服务异常 (model={}, endpoint={}): {}", model, primaryEndpoint,
-                    sanitizeDiagnosticText(e.getMessage(), trimmedKey, 240));
+                    sanitizeDiagnosticText(e.getMessage(), trimmedKey, customHeaders, 240));
             throw classifyExceptionToInvocation(e, trimmedKey, providerId, model.trim(), "AI请求失败");
         }
     }
@@ -1680,12 +1756,13 @@ public class AiService {
             int timeoutSeconds,
             long startMs,
             long deadlineNanos,
-            String providerId
+            String providerId,
+            Map<String, String> customHeaders
     ) throws Exception {
         boolean isPrimaryResponses = isResponsesEndpoint(primaryEndpoint);
         RawJsonResponse response = invokeHttpWithDeadline(
                 primaryEndpoint, apiKey, model, proxyDirective, reasoningEffort, systemPrompt, userPrompt,
-                isPrimaryResponses, allowTemperature, allowResponseFormat, timeoutSeconds, deadlineNanos
+                isPrimaryResponses, allowTemperature, allowResponseFormat, timeoutSeconds, deadlineNanos, customHeaders
         );
         if (response == null) {
             throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
@@ -1699,11 +1776,11 @@ public class AiService {
         int status = response.statusCode();
         String errBody = response.body();
         log.warn("AI 主端点返回非 200: status={}, endpoint={}, body={}", status, primaryEndpoint,
-                sanitizeDiagnosticText(errBody, apiKey, 360));
+                sanitizeDiagnosticText(errBody, apiKey, customHeaders, 360));
 
         // 遇可兜底错误（429 / 402 / 502 / 503 / 504）立即早退给外层单跳兜底，严禁在内层切换端点放大请求
         if (isRetryableHttpStatus(status)) {
-            throw buildHttpInvocationException(status, errBody, apiKey, providerId, model, "AI请求失败");
+            throw buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
         }
 
         // 1) 参数不兼容（如 temperature / response_format / reasoning_effort / reasoning 限制，兼容 400 与 422）先在同端点剥离可选参数重试
@@ -1711,7 +1788,7 @@ public class AiService {
             log.warn("检测到参数兼容性错误，剥离 temperature/response_format/reasoning 重试同一端点: {}", primaryEndpoint);
             RawJsonResponse strippedResp = invokeHttpWithDeadline(
                     primaryEndpoint, apiKey, model, proxyDirective, null, systemPrompt, userPrompt,
-                    isPrimaryResponses, false, false, timeoutSeconds, deadlineNanos
+                    isPrimaryResponses, false, false, timeoutSeconds, deadlineNanos, customHeaders
             );
             if (strippedResp == null) {
                 throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
@@ -1723,7 +1800,7 @@ public class AiService {
             status = strippedResp.statusCode();
             errBody = strippedResp.body();
             if (isRetryableHttpStatus(status)) {
-                throw buildHttpInvocationException(status, errBody, apiKey, providerId, model, "AI请求失败");
+                throw buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
             }
         }
 
@@ -1733,7 +1810,7 @@ public class AiService {
             log.warn("自动切换兼容端点重试: {} -> {}", primaryEndpoint, fallbackEndpoint);
             RawJsonResponse fbResp = invokeHttpWithDeadline(
                     fallbackEndpoint, apiKey, model, proxyDirective, reasoningEffort, systemPrompt, userPrompt,
-                    isFallbackResponses, false, false, timeoutSeconds, deadlineNanos
+                    isFallbackResponses, false, false, timeoutSeconds, deadlineNanos, customHeaders
             );
             if (fbResp == null) {
                 throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
@@ -1743,12 +1820,12 @@ public class AiService {
                 return parseSuccessResponse(fbResp.body(), fallbackEndpoint, isFallbackResponses, model, startMs, reasoningEffort);
             }
             if (isRetryableHttpStatus(fbResp.statusCode())) {
-                throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, providerId, model, "AI请求失败");
+                throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, customHeaders, providerId, model, "AI请求失败");
             }
             if ((fbResp.statusCode() == 400 || fbResp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(fbResp.body())) {
                 RawJsonResponse fbPlain = invokeHttpWithDeadline(
                         fallbackEndpoint, apiKey, model, proxyDirective, null, systemPrompt, userPrompt,
-                        isFallbackResponses, false, false, timeoutSeconds, deadlineNanos
+                        isFallbackResponses, false, false, timeoutSeconds, deadlineNanos, customHeaders
                 );
                 if (fbPlain != null && fbPlain.statusCode() == 200) {
                     return parseSuccessResponse(fbPlain.body(), fallbackEndpoint, isFallbackResponses, model, startMs, null);
@@ -1758,11 +1835,11 @@ public class AiService {
                 }
             }
             log.error("AI 备用端点仍失败: status={}, endpoint={}, body={}", fbResp.statusCode(), fallbackEndpoint,
-                    sanitizeDiagnosticText(fbResp.body(), apiKey, 360));
-            throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, providerId, model, "AI请求失败");
+                    sanitizeDiagnosticText(fbResp.body(), apiKey, customHeaders, 360));
+            throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, customHeaders, providerId, model, "AI请求失败");
         }
 
-        throw buildHttpInvocationException(status, errBody, apiKey, providerId, model, "AI请求失败");
+        throw buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
     }
 
     private RawJsonResponse invokeHttpWithDeadline(
@@ -1777,14 +1854,15 @@ public class AiService {
             boolean includeTemperature,
             boolean includeJsonResponseFormat,
             int timeoutSeconds,
-            long deadlineNanos
+            long deadlineNanos,
+            Map<String, String> customHeaders
     ) throws Exception {
         JSONObject requestData = buildRequestPayload(
                 model, systemPrompt, userPrompt, useResponsesFormat,
                 includeTemperature, includeJsonResponseFormat, reasoningEffort
         );
         return sendWithinDeadline(endpoint, apiKey, toLegacyProxyCompat(proxyDirective),
-                proxyDirective, requestData, deadlineNanos, timeoutSeconds);
+                proxyDirective, requestData, deadlineNanos, timeoutSeconds, customHeaders);
     }
 
     /**
@@ -2511,6 +2589,16 @@ public class AiService {
         }
     }
 
+    private static void applyCustomHeaders(HttpRequest.Builder reqBuilder, Map<String, String> customHeaders) {
+        if (customHeaders == null || customHeaders.isEmpty()) {
+            return;
+        }
+        Map<String, String> validated = AiRouteResolverService.sanitizeAndValidateCustomHeaders(customHeaders);
+        for (Map.Entry<String, String> entry : validated.entrySet()) {
+            reqBuilder.setHeader(entry.getKey(), entry.getValue());
+        }
+    }
+
     private static String toLegacyProxyCompat(ProxyDirective directive) {
         if (directive == null) return null;
         return directive.mode() == ProxyMode.CUSTOM ? directive.customProxyUrl() : null;
@@ -2624,7 +2712,8 @@ public class AiService {
                     target.reasoningEffort(), systemPrompt, userPrompt, expectJson,
                     timeoutSec, deadlineNanos,
                     target.allowsBlankKey() || AiRouteResolverService.isBlankKeyAllowedByUrl(target.baseUrl()),
-                    target.providerId()
+                    target.providerId(),
+                    target.customHeaders()
             );
             recordHealthSuccess(target.providerId());
             recordUsageSuccess(scene, target, res, fallbackUsed);
@@ -2746,7 +2835,8 @@ public class AiService {
     ) {
         AiChatResult res = sendWebSearchCompletionWithDirective(
                 target.baseUrl(), target.apiKey(), target.model(), target.proxyDirective(),
-                target.reasoningEffort(), systemPrompt, userPrompt, timeoutSec, deadlineNanos, target.allowsBlankKey()
+                target.reasoningEffort(), systemPrompt, userPrompt, timeoutSec, deadlineNanos,
+                target.allowsBlankKey(), target.customHeaders()
         );
         if (res.webSearchApplied()) {
             recordHealthSuccess(target.providerId());
@@ -2855,9 +2945,21 @@ public class AiService {
             String model,
             String prefix
     ) {
+        return buildHttpInvocationException(status, rawBody, apiKey, Map.of(), providerId, model, prefix);
+    }
+
+    private static AiInvocationException buildHttpInvocationException(
+            int status,
+            String rawBody,
+            String apiKey,
+            Map<String, String> customHeaders,
+            String providerId,
+            String model,
+            String prefix
+    ) {
         boolean retryable = isRetryableHttpStatus(status);
         boolean quota = (status == 402);
-        String sanitized = sanitizeDiagnosticText(rawBody, apiKey, 360);
+        String sanitized = sanitizeDiagnosticText(rawBody, apiKey, customHeaders, 360);
         return new AiInvocationException(
                 status,
                 "HTTP_" + status,

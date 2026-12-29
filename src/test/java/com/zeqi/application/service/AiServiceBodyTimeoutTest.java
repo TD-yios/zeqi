@@ -1,6 +1,7 @@
 package com.zeqi.application.service;
 
 import com.sun.net.httpserver.HttpServer;
+import com.zeqi.application.ai.AiRoutingModels.*;
 import org.json.JSONObject;
 import org.junit.jupiter.api.Test;
 
@@ -9,6 +10,10 @@ import java.net.InetSocketAddress;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -76,6 +81,101 @@ class AiServiceBodyTimeoutTest {
             assertEquals("{\"ok\":true}", fast.body());
         } finally {
             releaseServer.countDown();
+            server.stop(0);
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void customHeadersAreSentAcrossModelsTestChatAndWebSearchAndRedactedInErrors() throws Exception {
+        Map<String, Map<String, List<String>>> capturedByPath = new ConcurrentHashMap<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        server.setExecutor(executor);
+        server.createContext("/v1/models", exchange -> {
+            capturedByPath.put("/v1/models", new LinkedHashMap<>(exchange.getRequestHeaders()));
+            byte[] body = "{\"data\":[{\"id\":\"demo-model\"}]}".getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.createContext("/v1/chat/completions", exchange -> {
+            capturedByPath.put("/v1/chat/completions", new LinkedHashMap<>(exchange.getRequestHeaders()));
+            byte[] body = "{\"model\":\"demo-model\",\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true,\\\"reply\\\":\\\"pong\\\"}\"}}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.createContext("/v1/responses", exchange -> {
+            capturedByPath.put("/v1/responses", new LinkedHashMap<>(exchange.getRequestHeaders()));
+            byte[] body = """
+                    {"model":"demo-model","output":[
+                      {"type":"web_search_call","status":"completed"},
+                      {"type":"message","content":[{"type":"output_text","text":"ok","annotations":[
+                        {"type":"url_citation","url":"https://example.com/news","title":"Example"}
+                      ]}]}
+                    ]}
+                    """.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.start();
+
+        try {
+            int port = server.getAddress().getPort();
+            String baseUrl = "http://127.0.0.1:" + port + "/v1";
+            Map<String, String> customHeaders = new LinkedHashMap<>();
+            customHeaders.put("HTTP-Referer", "https://github.com/banbanzhige/zeqi");
+            customHeaders.put("X-Title", "ZeQi");
+            customHeaders.put("User-Agent", "OpenCode-Go/1.2");
+            customHeaders.put("x-opencode-session", "sess-secret-9988");
+
+            ResolvedAiTarget target = new ResolvedAiTarget(
+                    "p_custom", "Custom Gateway", AiProtocol.OPENAI_COMPAT, baseUrl, "sk-demo-key",
+                    "demo-model", ProxyDirective.direct(), null, ProviderCapabilities.empty(),
+                    null, null, "CNY", customHeaders
+            );
+            AiService ai = new AiService(mock(ConfigService.class), null);
+
+            Map<String, Object> modelsRes = ai.fetchAvailableModels(target);
+            assertEquals(Boolean.TRUE, modelsRes.get("success"));
+
+            Map<String, Object> testRes = ai.testTargetConnection(target);
+            assertEquals(Boolean.TRUE, testRes.get("success"));
+
+            AiService.AiChatResult searchRes = ai.sendWebSearchCompletionWithDirective(
+                    target.baseUrl(), target.apiKey(), target.model(),
+                    target.proxyDirective(), target.reasoningEffort(),
+                    "sys", "user", 15, null, true, target.customHeaders()
+            );
+            assertTrue(searchRes.webSearchApplied());
+
+            for (String path : List.of("/v1/models", "/v1/chat/completions", "/v1/responses")) {
+                Map<String, List<String>> hdrs = capturedByPath.get(path);
+                assertNotNull(hdrs, "应真实收到请求: " + path);
+                assertEquals(List.of("https://github.com/banbanzhige/zeqi"), hdrs.get("Http-referer"));
+                assertEquals(List.of("ZeQi"), hdrs.get("X-title"));
+                assertEquals(List.of("OpenCode-Go/1.2"), hdrs.get("User-agent"),
+                        "自定义 User-Agent 应精确覆写默认 UA 且不重复: " + path);
+                assertEquals(List.of("sess-secret-9988"), hdrs.get("X-opencode-session"));
+            }
+
+            // 报错回显含敏感自定义头值时必须脱敏
+            String redacted = AiService.sanitizeDiagnosticText(
+                    "upstream rejected session sess-secret-9988 for key sk-demo-key",
+                    "sk-demo-key", customHeaders, 200);
+            assertFalse(redacted.contains("sess-secret-9988"), "诊断文本严禁泄露敏感自定义头值: " + redacted);
+            assertFalse(redacted.contains("sk-demo-key"), "诊断文本严禁泄露 API Key: " + redacted);
+            assertTrue(redacted.contains("[已隐藏自定义头]"));
+        } finally {
             server.stop(0);
             executor.shutdownNow();
         }
