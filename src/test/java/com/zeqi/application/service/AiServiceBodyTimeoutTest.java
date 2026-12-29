@@ -7,17 +7,21 @@ import org.junit.jupiter.api.Test;
 
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
+import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.mock;
@@ -242,6 +246,75 @@ class AiServiceBodyTimeoutTest {
             assertFalse(visionErr.contains("sess-secret-9988"), "识图报错严禁泄露会话自定义头: " + visionErr);
             assertFalse(visionErr.contains("sk-demo-key"), "识图报错严禁泄露 API Key: " + visionErr);
             assertTrue(visionErr.contains("[已隐藏自定义头]"));
+        } finally {
+            server.stop(0);
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void cleartextHttpUsesHttp11WithoutH2cUpgradeHeadersAndPreservesHttpsHttp2() throws Exception {
+        AtomicReference<Map<String, List<String>>> capturedHeaders = new AtomicReference<>();
+        AtomicReference<String> capturedBody = new AtomicReference<>();
+
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        server.setExecutor(executor);
+        server.createContext("/v1/chat/completions", exchange -> {
+            capturedHeaders.set(new LinkedHashMap<>(exchange.getRequestHeaders()));
+            capturedBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] body = "{\"model\":\"demo-model\",\"choices\":[{\"message\":{\"content\":\"{\\\"ok\\\":true,\\\"reply\\\":\\\"pong\\\"}\"}}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, body.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(body);
+            }
+        });
+        server.start();
+
+        try {
+            int port = server.getAddress().getPort();
+            AiService ai = new AiService(mock(ConfigService.class), null);
+
+            // 1. 真实明文 HTTP POST：严禁附带 h2c 升级头，服务端必须完整读取 JSON 正文
+            ResolvedAiTarget target = new ResolvedAiTarget(
+                    "p_lan", "LAN Local", AiProtocol.OPENAI_COMPAT, "http://127.0.0.1:" + port + "/v1",
+                    "sk-local-test", "demo-model", ProxyDirective.direct(), null,
+                    ProviderCapabilities.empty(), null, null, "CNY"
+            );
+            Map<String, Object> res = ai.testTargetConnection(target);
+            assertEquals(Boolean.TRUE, res.get("success"), "明文 HTTP 连通测试应成功: " + res);
+
+            Map<String, List<String>> hdrs = capturedHeaders.get();
+            assertNotNull(hdrs, "服务端应收到请求头");
+            for (Map.Entry<String, List<String>> entry : hdrs.entrySet()) {
+                String lowerName = entry.getKey() == null ? "" : entry.getKey().toLowerCase(Locale.ROOT);
+                assertNotEquals("upgrade", lowerName, "明文 HTTP 严禁发送 Upgrade: h2c 头: " + hdrs);
+                assertNotEquals("http2-settings", lowerName, "明文 HTTP 严禁发送 HTTP2-Settings 头: " + hdrs);
+                if ("connection".equals(lowerName) && entry.getValue() != null) {
+                    String joined = String.join(",", entry.getValue()).toLowerCase(Locale.ROOT);
+                    assertFalse(joined.contains("upgrade") || joined.contains("http2-settings"),
+                            "Connection 头不应包含 h2c 升级指令: " + joined);
+                }
+            }
+
+            String rawBody = capturedBody.get();
+            assertNotNull(rawBody);
+            assertFalse(rawBody.isBlank(), "服务端应完整读取到 POST JSON 正文");
+            JSONObject parsed = new JSONObject(rawBody);
+            assertEquals("demo-model", parsed.getString("model"));
+            assertTrue(parsed.has("messages") && !parsed.getJSONArray("messages").isEmpty());
+
+            // 2. 协议偏好选择：所有明文 http:// 走 HTTP/1.1（含局域网 IP / Tailscale / Docker 服务名），https:// 保持默认 HTTP/2
+            assertEquals(HttpClient.Version.HTTP_1_1,
+                    ai.buildHttpClientForTesting(URI.create("http://192.168.1.110:8888/v1/chat/completions"), ProxyDirective.direct(), 15).version());
+            assertEquals(HttpClient.Version.HTTP_1_1,
+                    ai.buildHttpClientForTesting(URI.create("http://100.64.0.10:8000/v1/chat/completions"), ProxyDirective.direct(), 15).version());
+            assertEquals(HttpClient.Version.HTTP_1_1,
+                    ai.buildHttpClientForTesting(URI.create("http://vllm:8000/v1/chat/completions"), ProxyDirective.followGlobal(), 15).version());
+            assertEquals(HttpClient.Version.HTTP_2,
+                    ai.buildHttpClientForTesting(URI.create("https://api.deepseek.com/v1/chat/completions"), ProxyDirective.direct(), 15).version());
         } finally {
             server.stop(0);
             executor.shutdownNow();

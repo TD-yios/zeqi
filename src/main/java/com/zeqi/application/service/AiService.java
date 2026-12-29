@@ -2543,6 +2543,10 @@ public class AiService {
         HttpClient.Builder builder = HttpClient.newBuilder()
                 .followRedirects(HttpClient.Redirect.NEVER)
                 .connectTimeout(Duration.ofSeconds(Math.min(30, Math.max(5, timeoutInSeconds))));
+        // 避免明文 HTTP 的 h2c 升级头导致部分 OpenAI 兼容推理服务（如 uvicorn/httptools）丢弃 POST 正文
+        if (targetUri != null && "http".equalsIgnoreCase(targetUri.getScheme())) {
+            builder.version(HttpClient.Version.HTTP_1_1);
+        }
 
         if (targetUri != null && isLocalOrPrivateHost(targetUri.getHost())) {
             log.debug("检测到本地/局域网 AI 端点 ({})，自动直连绕过 AI_PROXY", targetUri.getHost());
