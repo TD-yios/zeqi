@@ -367,6 +367,7 @@ public final class ScoringModels {
         private Long bestTrackId;
         private String bestTrackName;
         private String bestTrackColor;
+        private boolean orphanedTrack;
         @Builder.Default
         private List<JobTrackModels.TrackScoreSummaryDto> trackScores = new ArrayList<>();
         private LocalDateTime createdAt;

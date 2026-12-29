@@ -340,15 +340,11 @@ public class OverviewService {
         // 0. 一次性预加载全 6 平台岗位与共享元信息，避免在推荐池/行情/方向统计/投后漏斗间重复全表扫描
         Map<String, List<BossJobDataEntity>> rawRowsByPlatform = new LinkedHashMap<>();
         Map<String, List<BossJobDataEntity>> allCanonicalByPlatform = new LinkedHashMap<>();
-        int globalActiveTotal = 0;
         for (PlatformSpec spec : PLATFORM_SPECS) {
             List<BossJobDataEntity> raw = loadPlatformRows(spec.scoringPlatform());
             List<BossJobDataEntity> canonical = MarketInsightService.deduplicateByJobKey(raw);
             rawRowsByPlatform.put(spec.scoringPlatform(), raw);
             allCanonicalByPlatform.put(spec.scoringPlatform(), canonical);
-            globalActiveTotal += (int) canonical.stream()
-                    .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job))
-                    .count();
         }
 
         List<com.zeqi.application.scoring.dto.JobTrackModels.JobTrackDto> allTracks = Collections.emptyList();
@@ -362,6 +358,15 @@ public class OverviewService {
             allTracks = loadedTracks != null ? loadedTracks : Collections.emptyList();
             Map<Long, List<String>> loadedKws = jobTrackService.trackKeywordsById();
             trackKeywords = loadedKws != null ? loadedKws : Collections.emptyMap();
+        }
+        Set<Long> validTrackIds = trackKeywords.keySet();
+        int globalActiveTotal = 0;
+        for (PlatformSpec spec : PLATFORM_SPECS) {
+            List<BossJobDataEntity> canonical = allCanonicalByPlatform.getOrDefault(spec.scoringPlatform(), Collections.emptyList());
+            globalActiveTotal += (int) canonical.stream()
+                    .filter(job -> !JobTrackService.isOrphanedDeletedTrackJob(job, validTrackIds))
+                    .filter(job -> !BossService.isPlatformClosed(job) && !BossService.isUserIgnored(job))
+                    .count();
         }
         PreferenceProfileDto recProfile = (trackFilter != null && jobTrackService != null)
                 ? profile
@@ -427,10 +432,22 @@ public class OverviewService {
 
             // 1b. 原始岗位行 & 轻量在招/坐标口径（直接基于已加载集合统计，不再逐平台触发整套 MarketInsight 引擎）
             if (trackFilter != null) {
+                if (!validTrackIds.isEmpty() && !validTrackIds.contains(trackFilter)) {
+                    rawRows = Collections.emptyList();
+                    canonicalJobs = Collections.emptyList();
+                } else {
+                    rawRows = rawRows.stream()
+                            .filter(j -> JobTrackService.jobBelongsToTrack(j, trackFilter, defaultTrackId, trackKws))
+                            .toList();
+                    canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
+                }
+            } else if (!validTrackIds.isEmpty()) {
                 rawRows = rawRows.stream()
-                        .filter(j -> JobTrackService.jobBelongsToTrack(j, trackFilter, defaultTrackId, trackKws))
+                        .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, validTrackIds))
                         .toList();
-                canonicalJobs = MarketInsightService.deduplicateByJobKey(rawRows);
+                canonicalJobs = canonicalJobs.stream()
+                        .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, validTrackIds))
+                        .toList();
             }
 
             int platformTotalJobs;
@@ -463,7 +480,7 @@ public class OverviewService {
                         .filter(j -> !BossService.isPlatformClosed(j) && !BossService.isUserIgnored(j))
                         .count();
             } else {
-                platformTotalJobs = isBoss ? 0 : safeTableCount(spec.tableName());
+                platformTotalJobs = (isBoss || adapterReady) ? 0 : safeTableCount(spec.tableName());
                 platformActiveJobs = 0;
             }
 

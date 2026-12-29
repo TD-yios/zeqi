@@ -2391,6 +2391,33 @@ class GxrcPlatformTest {
         assertEquals(2, deepRound2.getNewJobCount(), "第 7、8 页历史新岗应成功入库");
     }
 
+    @Test
+    void gxrcExecutionPlansFilterPlatformUiNoiseAndPreserveRealRoleAndEmptyBrowse() {
+        var collector = new GxrcCollector();
+        var noiseOnlyCfg = GxrcConfigDto.builder()
+                .enableKeywordSearch(true)
+                .targetCities(List.of("2"))
+                .keywords(List.of("求职偏好", "求职意向"))
+                .build();
+        var standalonePlans = collector.buildExecutionPlans(noiseOnlyCfg, null, 40, 10);
+        assertEquals(1, standalonePlans.size());
+        assertEquals(List.of(""), standalonePlans.getFirst().keywords(),
+                "广西人才网平台词全为 UI 脏词时应保留空词综合浏览机制，严禁搜索「求职偏好」");
+
+        @SuppressWarnings("unchecked")
+        List<GxrcCollector.SearchQuerySpec> mixedQueries = ReflectionTestUtils.invokeMethod(
+                GxrcCollector.class,
+                "buildTrackSearchQueries",
+                List.of(),
+                List.of("求职偏好", "编辑"),
+                List.of("求职意向", "运维工程师")
+        );
+        assertNotNull(mixedQueries);
+        List<String> queryWords = mixedQueries.stream().map(GxrcCollector.SearchQuerySpec::keyword).toList();
+        assertEquals(List.of("编辑", "运维工程师"), queryWords,
+                "广西人才网组合查询应剔除「求职偏好/求职意向」，同时保留真实职业「编辑」与平台词「运维工程师」");
+    }
+
     private static JobTrackEntity makeTrack(Long id, String name, int quotaWeight) {
         JobTrackEntity t = new JobTrackEntity();
         t.setId(id);

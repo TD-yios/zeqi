@@ -186,15 +186,28 @@ public interface PlatformJobAdapter {
      * 统计当前平台待处理未投递去重岗位数（额外排除已进入活跃投后漏斗的 jobKey）。
      */
     default int countPendingUndeliveredJobs(Set<String> activeTrackedJobKeys) {
+        return countPendingUndeliveredJobs(activeTrackedJobKeys, Set.of());
+    }
+
+    /**
+     * 统计当前平台待处理未投递去重岗位数（排除已进入活跃投后漏斗的 jobKey 与已删除求职方向的历史孤儿岗）。
+     */
+    default int countPendingUndeliveredJobs(Set<String> activeTrackedJobKeys, Set<Long> validTrackIds) {
         List<CanonicalJob> jobs = listAllJobs();
         if (jobs == null || jobs.isEmpty()) return 0;
         BossService.BlacklistSnapshot blacklist = blacklistSnapshotOf(this);
         Set<String> tracked = activeTrackedJobKeys != null ? activeTrackedJobKeys : Set.of();
+        Set<Long> validIds = validTrackIds != null ? validTrackIds : Set.of();
         List<CanonicalJob> latest = CanonicalJob.deduplicateByJobKey(jobs, this::pendingJobKey,
                 job -> CanonicalJob.latestObservation(job.getLastSeenAt(), job.getFirstSeenAt(), job.getCreatedAt()),
                 CanonicalJob::getId);
         int count = 0;
         for (CanonicalJob job : latest) {
+            if (!validIds.isEmpty()
+                    && com.zeqi.application.scoring.service.JobTrackService.isOrphanedDeletedTrackJob(
+                            job.getTrackIdsJson(), validIds)) {
+                continue;
+            }
             if (Integer.valueOf(1).equals(job.getUserIgnored())
                     || (job.getUserArchived() != null && job.getUserArchived() > BossService.ARCHIVE_NONE)) {
                 continue;

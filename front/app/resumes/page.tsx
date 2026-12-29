@@ -93,6 +93,7 @@ import {
 } from '@/app/preferences/components/resume-types'
 import MasterResumeSwitcherBar from './components/MasterResumeSwitcherBar'
 import OnlineResumeToolsCard from './components/OnlineResumeToolsCard'
+import ResumeCandidateDirectionCard from './components/ResumeCandidateDirectionCard'
 import ResumeMarkdownPreview from './components/ResumeMarkdownPreview'
 import ResumeProfileEditor, { ProfileSavePayload } from './components/ResumeProfileEditor'
 import ResumeTrackBindingRow from './components/ResumeTrackBindingRow'
@@ -2926,6 +2927,18 @@ export default function ResumesCenterPage() {
                           })}
                       </div>
                     </Card>
+
+                    {!isPureImage && (
+                      <ResumeCandidateDirectionCard
+                        resume={selectedResume}
+                        draft={detail.draft}
+                        tracks={tracks}
+                        onTrackCreated={async () => {
+                          await loadList({ selectMasterId: selectedResume.id })
+                        }}
+                        onNotice={(n) => setNotice(n)}
+                      />
+                    )}
 
                     {effectiveMasterSubTab === 'profile' && (
                       <ResumeProfileEditor

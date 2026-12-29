@@ -1,5 +1,6 @@
 package com.zeqi.application.scoring.service;
 
+import com.zeqi.application.scoring.dto.PlatformExpectationModels;
 import com.zeqi.application.scoring.dto.ResumeModels;
 import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeDraftDto;
 import com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeProjectDto;
@@ -269,7 +270,12 @@ public class ResumeParserService {
             levels = mapYearsToLevels(years);
         }
 
-        List<String> roles = cleanTagList(readStringList(root.optJSONArray("suggestedTargetRoles")), 8, 30);
+        List<String> roles = filterCandidateRoles(
+                cleanTagList(readStringList(root.optJSONArray("suggestedTargetRoles")), 8, 30)
+        );
+        if (roles.isEmpty() && isNonBlank(fallbackSanitizedText)) {
+            roles = extractTargetRolesLocal(fallbackSanitizedText);
+        }
         List<String> coreSkills = cleanTagList(readStringList(root.optJSONArray("coreSkills")), 20, 32);
         List<String> rawBonus = cleanTagList(readStringList(root.optJSONArray("bonusSkills")), 20, 32);
         List<String> bonusSkills = excludeCaseInsensitive(rawBonus, coreSkills);
@@ -472,19 +478,104 @@ public class ResumeParserService {
         return CrossIndustrySkillCatalog.extractResumeTermsFromText(text, 24);
     }
 
+    private static final Set<String> NON_ROLE_GENERIC_TOKENS = Set.of(
+            "面议", "薪资面议", "全职", "兼职", "实习", "不限", "在职", "离职", "待业",
+            "随时到岗", "企业经历", "实践经历", "工作经历", "实习经历", "项目经历", "校园经历", "教育经历"
+    );
+
+    private static List<String> filterCandidateRoles(List<String> rawRoles) {
+        if (rawRoles == null || rawRoles.isEmpty()) return Collections.emptyList();
+        LinkedHashSet<String> cleaned = new LinkedHashSet<>();
+        for (String role : rawRoles) {
+            addCandidateRole(cleaned, role, 8);
+        }
+        return new ArrayList<>(cleaned);
+    }
+
+    private static void addCandidateRole(LinkedHashSet<String> roles, String raw, int maxSize) {
+        if (roles.size() >= maxSize || raw == null || raw.isBlank()) return;
+        String t = raw.trim()
+                .replaceAll("[（(][^）)]{0,40}[）)]$", "")
+                .replaceAll("^[\\-•*·|｜,，、/\\s]+|[\\-•*·|｜,，、/\\s]+$", "")
+                .trim();
+        if (t.length() < 2 || t.length() > 24) return;
+        if (t.startsWith("[已脱敏") || t.contains("已脱敏")) return;
+        if (PlatformExpectationModels.isPlatformUiNoiseTitle(t)) return;
+        if (KNOWN_CITIES.contains(t) || NON_ROLE_GENERIC_TOKENS.contains(t)) return;
+        if (t.matches("(?i)^\\d+(?:\\s*[-—–~至]\\s*\\d+)?\\s*(?:k|千|万|元(?:/月)?|薪)?$")) return;
+        if (t.matches("^[\\d.\\-/年月至今天]+$")) return;
+        roles.add(t);
+    }
+
     private static List<String> extractTargetRolesLocal(String text) {
         LinkedHashSet<String> roles = new LinkedHashSet<>();
         Matcher m = TARGET_ROLE_LINE_PATTERN.matcher(text);
         while (m.find() && roles.size() < 6) {
             String raw = m.group(1).trim();
             for (String part : raw.split("[/、,，\\s]+")) {
-                String t = part.trim();
-                if (t.length() >= 2 && t.length() <= 24 && !t.startsWith("[已脱敏")) {
-                    roles.add(t);
+                addCandidateRole(roles, part, 6);
+            }
+        }
+
+        // 同步自招聘平台的在线简历常以「## 求职意向\n- 运维工程师 · 成都 · 8-12K」分节输出
+        String[] lines = text.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        String currentSection = "";
+        List<String> workFallbackRoles = new ArrayList<>();
+        for (String rawLine : lines) {
+            String line = rawLine.trim();
+            if (line.isEmpty()) continue;
+            Matcher secM = MARKDOWN_SECTION_HEADING.matcher(line);
+            if (secM.matches()) {
+                currentSection = secM.group(1).trim();
+                continue;
+            }
+            if (isExpectationSectionHeading(currentSection)) {
+                if (line.startsWith("###")) continue;
+                String stripped = line.replaceFirst("^(?:[-*•·]+|\\d+[.、)])\\s*", "").trim();
+                if (stripped.isEmpty()) continue;
+                String head = stripped.split("[·•|｜]", 2)[0].trim();
+                head = head.replaceFirst("^(?:期望职位|期望岗位|求职意向|意向岗位|目标岗位)\\s*[:：]\\s*", "").trim();
+                for (String part : head.split("[/、,，]+")) {
+                    addCandidateRole(roles, part, 6);
+                }
+            } else if (isWorkExperienceSectionHeading(currentSection)) {
+                Matcher itemM = MARKDOWN_ITEM_HEADING.matcher(line);
+                if (itemM.matches()) {
+                    String heading = itemM.group(1).trim();
+                    String[] parts = heading.split("[·•|｜]");
+                    if (parts.length >= 2) {
+                        workFallbackRoles.add(parts[1].trim());
+                    }
+                }
+            }
+        }
+
+        // 仅当简历未显式写求职意向时，从最近工作/实习经历抬头提取候选岗位名
+        if (roles.isEmpty()) {
+            for (String fallback : workFallbackRoles) {
+                for (String part : fallback.split("[/、,，]+")) {
+                    addCandidateRole(roles, part, 3);
                 }
             }
         }
         return new ArrayList<>(roles);
+    }
+
+    private static boolean isExpectationSectionHeading(String heading) {
+        if (heading == null || heading.isBlank()) return false;
+        return heading.contains("求职意向")
+                || heading.contains("求职期望")
+                || heading.contains("期望职位")
+                || heading.contains("期望岗位")
+                || heading.contains("意向岗位");
+    }
+
+    private static boolean isWorkExperienceSectionHeading(String heading) {
+        if (heading == null || heading.isBlank()) return false;
+        return heading.contains("工作经历")
+                || heading.contains("工作经验")
+                || heading.contains("实习经历")
+                || heading.contains("实习经验");
     }
 
     private static String extractCityLocal(String text) {

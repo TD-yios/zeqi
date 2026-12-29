@@ -459,7 +459,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
         if ((salaryDesc == null || salaryDesc.isBlank()) && minK != null && maxK != null) {
             salaryDesc = minK + "-" + maxK + "K";
         }
-        if (positionName == null || positionName.isBlank()) {
+        if (positionName == null || positionName.isBlank() || isPlatformUiNoiseTitle(positionName)) {
             return null;
         }
         if (expectId == null || expectId.isBlank()) {
@@ -617,7 +617,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                     for (const el of document.querySelectorAll(sel)) {
                       const text = (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
                       if (!text || text.length < 2 || text.length > 60) continue;
-                      if (/^(添加|新增|管理|编辑|求职期望|全部|推荐|最新)$/.test(text)) continue;
+                      if (/^(添加|新增|管理|编辑|求职期望|求职偏好|求职意向|偏好设置|管理求职期望|添加求职期望|全部|推荐|最新)$/.test(text)) continue;
                       const href = el.getAttribute('href') || '';
                       const dataId = el.getAttribute('data-expect-id') || el.getAttribute('data-id') || '';
                       let expectId = dataId;
@@ -643,6 +643,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
                 if (text.isEmpty()) continue;
                 String[] parts = text.split("[·•・|（）()\\s]+");
                 String posName = parts.length > 0 ? parts[0].trim() : text;
+                if (isPlatformDomChromeTitle(posName)) continue;
                 String cityName = parts.length > 1 && !parts[1].matches(".*\\d.*") ? parts[1].trim() : null;
                 int[] salary = parseSalaryKRange(text);
                 String salaryDesc = salary != null ? salary[0] + "-" + salary[1] + "K" : null;

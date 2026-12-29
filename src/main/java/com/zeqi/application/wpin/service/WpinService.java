@@ -277,7 +277,8 @@ public class WpinService {
                         List<String> plats = JobTrackService.parseStringList(t.getPlatformsJson());
                         if (explicitTrackId == null && !plats.contains(ScoringModels.PLATFORM_WPIN)) continue;
                         boundTrackIds.add(t.getId());
-                        for (String kw : JobTrackService.parseStringList(t.getSearchKeywordsJson())) {
+                        for (String kw : JobTrackService.filterOutUiNoiseKeywords(
+                                JobTrackService.parseStringList(t.getSearchKeywordsJson()))) {
                             if (isNonBlank(kw)) {
                                 String keyword = kw.trim();
                                 dedup.computeIfAbsent(keyword.toLowerCase(Locale.ROOT),
@@ -291,7 +292,7 @@ public class WpinService {
             }
         }
         if (explicitTrackId == null) {
-            for (String kw : getConfig().getKeywords()) {
+            for (String kw : JobTrackService.filterOutUiNoiseKeywords(getConfig().getKeywords())) {
                 if (isNonBlank(kw)) {
                     dedup.putIfAbsent(kw.trim().toLowerCase(Locale.ROOT), new KeywordTask(kw.trim(), List.of()));
                 }

@@ -448,6 +448,8 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const trackSelectionEdited = useRef(false)
   const [quickTrackName, setQuickTrackName] = useState('')
   const [creatingQuickTrack, setCreatingQuickTrack] = useState(false)
+  const [resumeCandidateRoles, setResumeCandidateRoles] = useState<string[]>([])
+  const quickTrackInputRef = useRef<HTMLInputElement>(null)
   const [resumes, setResumes] = useState<ResumeSummary[]>([])
   const [selectedResumeId, setSelectedResumeId] = useState<number | null>(null)
   const selectedResumePinned = useRef(false)
@@ -488,6 +490,35 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const fileInputRef = useRef<HTMLInputElement>(null)
   const lastSeenResumeEventRef = useRef<string>('')
   const lastSeenSmartFillEventRef = useRef<string>('')
+
+  useEffect(() => {
+    if (step !== 3 || !selectedResumeId) {
+      setResumeCandidateRoles([])
+      return
+    }
+    let cancelled = false
+    fetch(`${API_BASE}/api/resumes/${selectedResumeId}`, { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return
+        const rawRoles: unknown = data?.draft?.suggestedTargetRoles
+        if (!Array.isArray(rawRoles)) {
+          setResumeCandidateRoles([])
+          return
+        }
+        const uiNoise = new Set(['求职偏好', '求职意向', '求职期望', '期望职位', '期望岗位', '偏好设置', '在线简历'])
+        const cleaned = rawRoles
+          .map((item) => (typeof item === 'string' ? item.trim() : ''))
+          .filter((item) => item.length >= 2 && item.length <= 24 && !uiNoise.has(item))
+        setResumeCandidateRoles([...new Set(cleaned)].slice(0, 6))
+      })
+      .catch(() => {
+        if (!cancelled) setResumeCandidateRoles([])
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [step, selectedResumeId, latestResumeSync?.stage, latestResumeSync?.updatedAt])
 
   // Step 5: 沟通进展自动只读拉取策略（只读回显，拨动即实时保存）
   const [autoSyncConfig, setAutoSyncConfig] = useState<CommAutoSyncConfig>({
@@ -2303,8 +2334,36 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                 </p>
               )}
 
+              {(() => {
+                const existingNames = new Set(localTracks.map((t) => t.name.trim().toLowerCase()))
+                const freshCandidates = resumeCandidateRoles.filter(
+                  (role) => !existingNames.has(role.toLowerCase())
+                )
+                if (freshCandidates.length === 0) return null
+                return (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1 text-[11px]">
+                    <span className="text-muted-foreground">简历识别候选方向（点选可微调后添加）：</span>
+                    {freshCandidates.map((role) => (
+                      <button
+                        key={role}
+                        type="button"
+                        onClick={() => {
+                          setQuickTrackName(role)
+                          quickTrackInputRef.current?.focus()
+                        }}
+                        className="inline-flex items-center gap-0.5 rounded-full border border-teal-500/35 bg-teal-500/[0.08] px-2 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-200 hover:bg-teal-500/15 transition-colors cursor-pointer"
+                      >
+                        <Plus className="h-2.5 w-2.5" />
+                        <span>{role}</span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              })()}
+
               <div className="flex items-center gap-2 pt-1">
                 <Input
+                  ref={quickTrackInputRef}
                   value={quickTrackName}
                   onChange={(e) => setQuickTrackName(e.target.value)}
                   onKeyDown={(e) => {

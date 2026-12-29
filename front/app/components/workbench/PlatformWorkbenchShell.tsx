@@ -43,6 +43,7 @@ import TrackFilterBar from '@/app/components/TrackFilterBar'
 import PlatformBoundTracksCard from '@/app/components/PlatformBoundTracksCard'
 import PlatformExpectationsCard from '@/app/components/PlatformExpectationsCard'
 import { usePlatformTracks } from '@/app/components/usePlatformTracks'
+import PreScanCheckModal, { shouldPromptPreScanCheck } from '@/app/components/PreScanCheckModal'
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import {
   FloatingTabBar,
@@ -175,6 +176,10 @@ export default function PlatformWorkbenchShell({
   const [isDelivering, setIsDelivering] = useState(false)
   const [stoppingTask, setStoppingTask] = useState(false)
   const [scanningNow, setScanningNow] = useState(false)
+  const [pendingPreScan, setPendingPreScan] = useState<{
+    mode: 'scan' | 'full'
+    trackId: number | null
+  } | null>(null)
   const [runMode, setRunMode] = useState<'monitor' | 'full' | 'single'>('monitor')
   const [monitorStatus, setMonitorStatus] = useState<MonitorStatus | null>(null)
   const [monitorRefreshSeq, setMonitorRefreshSeq] = useState(0)
@@ -656,11 +661,30 @@ export default function PlatformWorkbenchShell({
     ? '请先在「平台配置」选择广西目标城市/区县并配置关键词，或启用至少一个求职方向。'
     : `请先在「采集方向设置」为${desc.displayName}启用要采集的方向。`
 
-  const handleScanNow = async (explicitTrackId?: number | null) => {
+  const handleScanNow = async (explicitTrackId?: number | null, skipPreScanCheck = false) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
     if (!canStartScan(hasTrack ? explicitTrackId : null)) {
       setNotice({ success: false, text: scanSetupNotice })
+      return
+    }
+    const targetEnabledTracks = boundTracks.filter(
+      (track) => track.enabled && (!hasTrack || track.id === explicitTrackId)
+    )
+    const hasPriorRuns = Boolean(monitorStatus?.lastRun || monitorStatus?.lastScanAt || missionMeta.recentRunCount > 0)
+    if (
+      !skipPreScanCheck &&
+      shouldPromptPreScanCheck({
+        platform,
+        requiresLogin: desc.requiresLogin,
+        targetTracks: targetEnabledTracks,
+        hasPriorRuns,
+        enableExpectFeed,
+        enableKeywordSearch,
+        hasStandalonePlatformSetup: allowStandalonePlatformConfig && (enableExpectFeed || hasPlatformKeywords),
+      })
+    ) {
+      setPendingPreScan({ mode: 'scan', trackId: hasTrack ? explicitTrackId : null })
       return
     }
     try {
@@ -690,11 +714,30 @@ export default function PlatformWorkbenchShell({
     }
   }
 
-  const handleStartFull = async (explicitTrackId?: number | null) => {
+  const handleStartFull = async (explicitTrackId?: number | null, skipPreScanCheck = false) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
     if (!canStartScan(hasTrack ? explicitTrackId : null)) {
       setNotice({ success: false, text: scanSetupNotice })
+      return
+    }
+    const targetEnabledTracks = boundTracks.filter(
+      (track) => track.enabled && (!hasTrack || track.id === explicitTrackId)
+    )
+    const hasPriorRuns = Boolean(monitorStatus?.lastRun || monitorStatus?.lastScanAt || missionMeta.recentRunCount > 0)
+    if (
+      !skipPreScanCheck &&
+      shouldPromptPreScanCheck({
+        platform,
+        requiresLogin: desc.requiresLogin,
+        targetTracks: targetEnabledTracks,
+        hasPriorRuns,
+        enableExpectFeed,
+        enableKeywordSearch,
+        hasStandalonePlatformSetup: allowStandalonePlatformConfig && (enableExpectFeed || hasPlatformKeywords),
+      })
+    ) {
+      setPendingPreScan({ mode: 'full', trackId: hasTrack ? explicitTrackId : null })
       return
     }
     try {
@@ -1676,6 +1719,32 @@ export default function PlatformWorkbenchShell({
         loading={loggingOut}
         loadingLabel="退出中..."
       />
+
+      {desc.requiresLogin && (
+        <PreScanCheckModal
+          open={Boolean(pendingPreScan)}
+          platform={platform}
+          platformName={desc.displayName}
+          scanModeLabel={pendingPreScan?.mode === 'full' ? '深度全量采集' : '立即增量快扫'}
+          targetTracks={boundTracks.filter(
+            (t) => t.enabled && (pendingPreScan?.trackId == null || t.id === pendingPreScan.trackId)
+          )}
+          autoDeliver={effectiveAutoDeliver}
+          enableExpectFeed={enableExpectFeed}
+          enableKeywordSearch={enableKeywordSearch}
+          onClose={() => setPendingPreScan(null)}
+          onConfirmProceed={() => {
+            const pending = pendingPreScan
+            setPendingPreScan(null)
+            if (!pending) return
+            if (pending.mode === 'full') {
+              void handleStartFull(pending.trackId, true)
+            } else {
+              void handleScanNow(pending.trackId, true)
+            }
+          }}
+        />
+      )}
 
       {desc.requiresLogin && (
         <CommercialPlatformTour

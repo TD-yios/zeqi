@@ -1721,8 +1721,8 @@ public class GxrcCollector {
         if (rawTracks.isEmpty()) {
             if (explicitTrackId != null && explicitTrackId > 0) return List.of();
             if (!platformLoc.hasValidTarget()) return List.of();
-            List<String> kws = cfg.getKeywords() != null && !cfg.getKeywords().isEmpty()
-                    ? cfg.getKeywords() : List.of("");
+            List<String> cleanKws = JobTrackService.filterOutUiNoiseKeywords(cfg.getKeywords());
+            List<String> kws = !cleanKws.isEmpty() ? cleanKws : List.of("");
             List<SearchQuerySpec> queries = kws.stream()
                     .map(k -> new SearchQuerySpec(k, List.of(), k, null, null))
                     .toList();
@@ -1754,13 +1754,14 @@ public class GxrcCollector {
                 continue;
             }
             List<String> kws = JobTrackService.resolveTrackKeywords(track, trackProfile);
+            List<String> cleanPlatformKeywords = JobTrackService.filterOutUiNoiseKeywords(cfg.getKeywords());
             List<PlatformExpectationBindingEntity> trackBindings = bindingsByTrack.getOrDefault(track.getId(), List.of());
             // R3：平台自定义关键词纳入首轨（或无绑定无自有词的兜底轨），既保证平台词不被吞，也避免多轨重复搜索同一平台词
             List<String> extraPlatformKeywords = (trackIdx == 0 || (trackBindings.isEmpty() && kws.isEmpty()))
-                    ? cfg.getKeywords() : List.of();
+                    ? cleanPlatformKeywords : List.of();
             List<SearchQuerySpec> queries = buildTrackSearchQueries(trackBindings, kws, extraPlatformKeywords);
             if (kws.isEmpty()) {
-                kws = cfg.getKeywords() != null && !cfg.getKeywords().isEmpty() ? cfg.getKeywords() : List.of("");
+                kws = !cleanPlatformKeywords.isEmpty() ? cleanPlatformKeywords : List.of("");
             }
             int workProp = com.zeqi.application.scoring.service.JobNatureClassifier.resolveGxrcWorkProperty(
                     trackProfile, cfg.getWorkProperty());
@@ -1831,7 +1832,7 @@ public class GxrcCollector {
         }
         Set<String> seenKeywords = new LinkedHashSet<>();
         if (trackKeywords != null) {
-            for (String kw : trackKeywords) {
+            for (String kw : JobTrackService.filterOutUiNoiseKeywords(trackKeywords)) {
                 if (!isNonBlank(kw)) continue;
                 String clean = kw.trim();
                 String norm = clean.toLowerCase(Locale.ROOT);
@@ -1844,7 +1845,7 @@ public class GxrcCollector {
             }
         }
         if (platformKeywords != null) {
-            for (String kw : platformKeywords) {
+            for (String kw : JobTrackService.filterOutUiNoiseKeywords(platformKeywords)) {
                 if (!isNonBlank(kw)) continue;
                 String clean = kw.trim();
                 String norm = clean.toLowerCase(Locale.ROOT);

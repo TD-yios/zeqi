@@ -75,9 +75,10 @@ public class ZhilianService {
             return config;
         }
 
-        // 关键词解析：支持逗号或括号列表
-        config.setKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
-                .splitAndCleanTagList(parseListString(entity.getKeywords())));
+        // 关键词解析：支持逗号或括号列表，运行时剔除平台 UI 栏目泛词
+        config.setKeywords(new ArrayList<>(com.zeqi.application.scoring.service.JobTrackService
+                .filterOutUiNoiseKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
+                        .splitAndCleanTagList(parseListString(entity.getKeywords())))));
 
         // 城市：中文名映射到代码；缺省、“不限”或“全国”映射为 0
         String city = safeTrim(entity.getCityCode());

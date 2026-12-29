@@ -186,6 +186,7 @@ export type BossJob = {
   bestTrackId?: number | null
   bestTrackName?: string | null
   bestTrackColor?: string | null
+  orphanedTrack?: boolean
   trackScores?: TrackScoreSummary[]
   // 央国企招聘（soe）专属可选元数据
   deadlineAt?: string | null
@@ -978,7 +979,9 @@ export default function BossJobDetailDrawer({
                   return (
                     <Tooltip
                       content={
-                        hasAiHeaderScore
+                        activeJob.orphanedTrack
+                          ? "该岗位所属求职方向已删除，无当前方向评分（仅保留为历史记录）"
+                          : hasAiHeaderScore
                           ? `AI 深度复评：${headerGrade} 级 · ${headerScore!.toFixed(1)} 分${
                               pre?.totalScore != null ? `（对照规则初筛 ${grade} 级 · ${pre.totalScore.toFixed(1)} 分）` : ""
                             }`
@@ -1001,6 +1004,13 @@ export default function BossJobDetailDrawer({
                 <h2 className="text-lg font-bold text-foreground leading-snug break-words mr-0.5">
                   {job.jobName || "未命名岗位"}
                 </h2>
+                {job.orphanedTrack && (
+                  <Tooltip content="该岗位原属求职方向已删除，仅作为历史记录保留，不参与当前方向推荐与统计">
+                    <span className="inline-flex items-center rounded-full border border-slate-300/90 dark:border-white/15 bg-slate-100 dark:bg-white/10 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:text-slate-300 shrink-0">
+                      已失效方向
+                    </span>
+                  </Tooltip>
+                )}
                 {job.vacancyStageLabel && (
                   <Tooltip
                     content={
@@ -1561,7 +1571,11 @@ export default function BossJobDetailDrawer({
 
               <div className="space-y-2.5">
                 {dimensionList.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-muted-foreground">暂无评分明细</div>
+                  <div className="py-8 text-center text-xs text-muted-foreground">
+                    {activeJob.orphanedTrack
+                      ? "该岗位所属求职方向已删除，无当前方向评分明细（仅保留为历史记录）"
+                      : "暂无评分明细"}
+                  </div>
                 ) : (() => {
                   const scoredDims = dimensionList.filter((d) => d.status === "SCORED" && d.score != null)
                   const unscoredDims = dimensionList.filter((d) => !(d.status === "SCORED" && d.score != null))

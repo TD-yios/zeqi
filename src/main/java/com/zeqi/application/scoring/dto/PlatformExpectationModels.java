@@ -1,6 +1,7 @@
 package com.zeqi.application.scoring.dto;
 
 import java.util.List;
+import java.util.Set;
 
 /**
  * T-18（P2）：平台自选求职期望与收藏同步统一 DTO 定义。
@@ -8,6 +9,39 @@ import java.util.List;
 public final class PlatformExpectationModels {
 
     private PlatformExpectationModels() {}
+
+    /**
+     * 招聘平台明确无歧义的页面栏目/简历菜单噪声词（严格精确匹配，绝不放入「编辑」等真实职业词，
+     * 供方向创建、关键词运行时解析、简历候选方向提取与平台配置加载统一拦截；
+     * 真实岗位如「求职顾问」「编辑」「简历优化师」完全放行）。
+     */
+    private static final Set<String> PLATFORM_UI_NOISE_TITLES = Set.of(
+            "求职偏好", "求职意向", "求职期望", "偏好设置", "求职设置", "意向设置",
+            "管理求职期望", "管理求职意向", "添加求职期望", "添加求职意向", "编辑求职期望", "编辑求职意向",
+            "期望职位", "期望岗位", "期望行业", "期望城市", "期望地点", "期望薪资", "期望月薪",
+            "工作性质", "工作类型", "到岗时间", "求职状态", "求职类型",
+            "在线简历", "中文简历", "英文简历", "默认简历", "我的简历", "附件简历", "标准简历", "个人简历"
+    );
+
+    /**
+     * 仅在招聘网站 DOM 兜底抓取时过滤的页面操作按钮/导航标签短词（如「编辑」「管理」「添加」「推荐」），
+     * 绝不用于拦截用户手填关键词或简历识别出的真实职业名。
+     */
+    private static final Set<String> PLATFORM_DOM_CHROME_TITLES = Set.of(
+            "个人中心", "全部", "推荐", "最新", "添加", "新增", "编辑", "管理"
+    );
+
+    public static boolean isPlatformUiNoiseTitle(String raw) {
+        if (raw == null || raw.isBlank()) return true;
+        String normalized = raw.trim().replaceAll("\\s+", "");
+        return normalized.isEmpty() || PLATFORM_UI_NOISE_TITLES.contains(normalized);
+    }
+
+    public static boolean isPlatformDomChromeTitle(String raw) {
+        if (isPlatformUiNoiseTitle(raw)) return true;
+        String normalized = raw.trim().replaceAll("\\s+", "");
+        return PLATFORM_DOM_CHROME_TITLES.contains(normalized);
+    }
 
     public static final String STATUS_SUCCESS = "SUCCESS";
     public static final String STATUS_EMPTY = "EMPTY";

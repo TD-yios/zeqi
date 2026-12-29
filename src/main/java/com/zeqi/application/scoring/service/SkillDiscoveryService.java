@@ -741,6 +741,13 @@ public class SkillDiscoveryService {
             collected = collected.stream()
                     .filter(j -> JobTrackService.jobBelongsToTrack(j, trackId, defaultTrackId, trackKws))
                     .toList();
+        } else if (jobTrackService != null) {
+            Set<Long> validTrackIds = jobTrackService.trackKeywordsById().keySet();
+            if (!validTrackIds.isEmpty()) {
+                collected = collected.stream()
+                        .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, validTrackIds))
+                        .toList();
+            }
         }
         return collected;
     }

@@ -25,6 +25,7 @@ import AiAdvisorPanel from '@/app/boss/analysis/AiAdvisorPanel'
 import TrackFilterBar, { type SyncedDirectionMeta } from '@/app/components/TrackFilterBar'
 import PlatformExpectationsCard, { type ExpectationBindingItem } from '@/app/components/PlatformExpectationsCard'
 import { usePlatformTracks } from '@/app/components/usePlatformTracks'
+import PreScanCheckModal, { shouldPromptPreScanCheck } from '@/app/components/PreScanCheckModal'
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
 import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresetsBar'
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
@@ -253,6 +254,10 @@ export default function BossPage() {
   const runMenuRef = useRef<HTMLDivElement>(null)
   const runDropdownRef = useRef<HTMLDivElement>(null)
   const [scanningNow, setScanningNow] = useState(false)
+  const [pendingPreScan, setPendingPreScan] = useState<{
+    mode: 'scan' | 'full'
+    trackId: number | null
+  } | null>(null)
   const [runMode, setRunMode] = useState<'monitor' | 'full' | 'single'>('monitor')
   const [openingLogin, setOpeningLogin] = useState(false)
   // 融合顶栏中间 4 态紧凑分段：数据洞察 / 岗位列表 / AI 参谋（独立深度研判与备战工作台）/ 平台配置
@@ -1137,16 +1142,34 @@ export default function BossPage() {
     : effectiveResume?.source === 'ACTIVE_RESUME' ? '简历中心全局默认'
     : '历史版本'
 
-  const handleStartDelivery = async (explicitTrackId?: number | null) => {
+  const handleStartDelivery = async (explicitTrackId?: number | null, skipPreScanCheck = false) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
+    const targetEnabledTracks = boundTracks.filter(
+      (track) => track.enabled && (!hasTrack || track.id === explicitTrackId)
+    )
+    if (targetEnabledTracks.length === 0) {
       setSaveResult({
         success: false,
         title: '尚未选择采集方向',
         message: '请先在「采集方向设置」为 Boss直聘启用要采集的方向。',
       })
       setShowSaveDialog(true)
+      return
+    }
+    const hasPriorRuns = Boolean(monitorStatus?.lastRun || monitorStatus?.lastScanAt || missionMeta.recentRunCount > 0)
+    if (
+      !skipPreScanCheck &&
+      shouldPromptPreScanCheck({
+        platform: 'boss',
+        requiresLogin: true,
+        targetTracks: targetEnabledTracks,
+        hasPriorRuns,
+        enableExpectFeed: config.enableExpectFeed === 1,
+        enableKeywordSearch: config.enableKeywordSearch === 1,
+      })
+    ) {
+      setPendingPreScan({ mode: 'full', trackId: hasTrack ? explicitTrackId : null })
       return
     }
     try {
@@ -1234,16 +1257,34 @@ export default function BossPage() {
     }
   }
 
-  const handleScanNow = async (explicitTrackId?: number | null) => {
+  const handleScanNow = async (explicitTrackId?: number | null, skipPreScanCheck = false) => {
     setShowRunMenu(false)
     const hasTrack = typeof explicitTrackId === 'number' && explicitTrackId > 0
-    if (!boundTracks.some((track) => track.enabled && (!hasTrack || track.id === explicitTrackId))) {
+    const targetEnabledTracks = boundTracks.filter(
+      (track) => track.enabled && (!hasTrack || track.id === explicitTrackId)
+    )
+    if (targetEnabledTracks.length === 0) {
       setSaveResult({
         success: false,
         title: '尚未选择采集方向',
         message: '请先在「采集方向设置」为 Boss直聘启用要采集的方向。',
       })
       setShowSaveDialog(true)
+      return
+    }
+    const hasPriorRuns = Boolean(monitorStatus?.lastRun || monitorStatus?.lastScanAt || missionMeta.recentRunCount > 0)
+    if (
+      !skipPreScanCheck &&
+      shouldPromptPreScanCheck({
+        platform: 'boss',
+        requiresLogin: true,
+        targetTracks: targetEnabledTracks,
+        hasPriorRuns,
+        enableExpectFeed: config.enableExpectFeed === 1,
+        enableKeywordSearch: config.enableKeywordSearch === 1,
+      })
+    ) {
+      setPendingPreScan({ mode: 'scan', trackId: hasTrack ? explicitTrackId : null })
       return
     }
     try {
@@ -3022,6 +3063,30 @@ export default function BossPage() {
         description={saveResult?.message}
         hideCancel
         confirmLabel="知道了"
+      />
+
+      <PreScanCheckModal
+        open={Boolean(pendingPreScan)}
+        platform="boss"
+        platformName="Boss直聘"
+        scanModeLabel={pendingPreScan?.mode === 'full' ? '深度全量采集' : '立即增量快扫'}
+        targetTracks={boundTracks.filter(
+          (t) => t.enabled && (pendingPreScan?.trackId == null || t.id === pendingPreScan.trackId)
+        )}
+        autoDeliver={effectiveAutoGreet}
+        enableExpectFeed={config.enableExpectFeed === 1}
+        enableKeywordSearch={config.enableKeywordSearch === 1}
+        onClose={() => setPendingPreScan(null)}
+        onConfirmProceed={() => {
+          const pending = pendingPreScan
+          setPendingPreScan(null)
+          if (!pending) return
+          if (pending.mode === 'full') {
+            void handleStartDelivery(pending.trackId, true)
+          } else {
+            void handleScanNow(pending.trackId, true)
+          }
+        }}
       />
 
       <CommercialPlatformTour

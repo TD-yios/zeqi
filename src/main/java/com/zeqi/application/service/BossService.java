@@ -558,9 +558,10 @@ public class BossService {
                 ? entity.getRepeatChatMessages() : BossConfig.DEFAULT_REPEAT_CHAT_MESSAGES);
         config.setWaitTime(entity.getWaitTime() != null ? String.valueOf(entity.getWaitTime()) : null);
 
-        // 关键词（允许逗号或括号列表），直接解析为列表
-        config.setKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
-                .splitAndCleanTagList(parseListString(entity.getKeywords())));
+        // 关键词（允许逗号或括号列表），直接解析为列表并剔除平台 UI 栏目泛词
+        config.setKeywords(new ArrayList<>(com.zeqi.application.scoring.service.JobTrackService
+                .filterOutUiNoiseKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
+                        .splitAndCleanTagList(parseListString(entity.getKeywords())))));
 
         // 将中文名转换为代码，供 Worker 使用
         // 城市：单值或列表，统一转换为代码列表

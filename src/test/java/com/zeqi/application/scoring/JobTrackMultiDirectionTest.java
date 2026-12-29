@@ -19,6 +19,8 @@ import com.zeqi.application.scoring.dto.ResumeModels;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.dto.ScoringModels.HardVetoRules;
 import com.zeqi.application.scoring.dto.ScoringModels.PreferenceProfileDto;
+import com.zeqi.application.scoring.dto.ScoringModels.RecommendationItemDto;
+import com.zeqi.application.scoring.dto.SkillCatalogModels.SkillDiscoveryRequest;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity;
@@ -27,13 +29,17 @@ import com.zeqi.application.scoring.mapper.JobTrackMapper;
 import com.zeqi.application.scoring.mapper.PlatformExpectationBindingMapper;
 import com.zeqi.application.scoring.mapper.UserPreferenceProfileMapper;
 import com.zeqi.application.scoring.mapper.UserResumeMapper;
+import com.zeqi.application.scoring.service.BossRecommendationService;
 import com.zeqi.application.scoring.service.JobTrackService;
+import com.zeqi.application.scoring.service.MarketInsightService;
+import com.zeqi.application.scoring.service.OverviewService;
 import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.PreferenceProfileService;
 import com.zeqi.application.scoring.service.ResumeDocumentExtractor;
 import com.zeqi.application.scoring.service.ResumeParserService;
 import com.zeqi.application.scoring.service.ResumeResolutionService;
 import com.zeqi.application.scoring.service.ScoringSchemaInitializer;
+import com.zeqi.application.scoring.service.SkillDiscoveryService;
 import com.zeqi.application.scoring.service.UserResumeService;
 import com.zeqi.application.service.BossResumeImageService;
 import com.zeqi.application.service.BossService;
@@ -1309,5 +1315,306 @@ class JobTrackMultiDirectionTest {
         assertNull(copyClearProfile.getActiveResumeId());
         assertEquals("", copyClearProfile.getResumeText());
         assertEquals("", copyClearProfile.getGreetingIntroduce());
+    }
+
+    private static BossJobDataEntity makeBossJob(
+            long id, String encryptId, String jobName, String companyName,
+            String salary, String location, String degree, String experience,
+            String jd, String searchKeywords, String trackIdsJson, String obsStatus,
+            LocalDateTime now
+    ) {
+        BossJobDataEntity j = new BossJobDataEntity();
+        j.setId(id);
+        j.setEncryptId(encryptId);
+        j.setJobName(jobName);
+        j.setCompanyName(companyName);
+        j.setSalary(salary);
+        j.setLocation(location);
+        j.setDegree(degree);
+        j.setExperience(experience);
+        j.setJobDescription(jd);
+        j.setSearchKeywords(searchKeywords);
+        j.setTrackIdsJson(trackIdsJson);
+        j.setDeliveryStatus("未投递");
+        j.setObservationStatus(obsStatus);
+        j.setCreatedAt(now);
+        j.setFirstSeenAt(now);
+        j.setLastSeenAt(now);
+        return j;
+    }
+
+    @Test
+    void deletedTrackOrphanJobsAreIsolatedFromActiveViewsStatsInsightsOverviewAndSkillDiscovery() {
+        TestEnv env = createTestEnv("deleted_track_orphan_isolation.db");
+
+        JobTrackDto activeTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("运维工程师")
+                .enabled(true)
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("运维工程师"))
+                .inheritBaseline(false)
+                .build());
+        JobTrackDto pausedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("产品体验")
+                .enabled(false)
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("产品体验"))
+                .inheritBaseline(false)
+                .build());
+        JobTrackDto doomedTrack = env.trackService.createTrack(CreateJobTrackRequest.builder()
+                .name("临时废弃方向")
+                .enabled(true)
+                .platforms(List.of("boss"))
+                .searchKeywords(List.of("临时废弃方向"))
+                .inheritBaseline(false)
+                .build());
+        long activeId = activeTrack.getId();
+        long pausedId = pausedTrack.getId();
+        long deletedId = doomedTrack.getId();
+
+        LocalDateTime now = LocalDateTime.now();
+        BossJobDataEntity validJob = makeBossJob(
+                101L, "enc_valid", "Linux运维工程师", "成都科技",
+                "10-15K", "成都·武侯", "本科", "3-5年",
+                "负责 Linux、Kubernetes、Prometheus 日常运维与监控告警。",
+                "[\"运维工程师\"]", "[" + activeId + "]", "ACTIVE", now);
+        BossJobDataEntity pausedJob = makeBossJob(
+                102L, "enc_paused", "产品体验专员", "体验科技",
+                "9-13K", "成都·高新", "本科", "1-3年",
+                "负责用户研究与产品体验走查。",
+                "[\"产品体验\"]", "[" + pausedId + "]", "ACTIVE", now);
+        BossJobDataEntity crossTrackJob = makeBossJob(
+                103L, "enc_cross", "DevOps运维工程师", "云智科技",
+                "12-18K", "成都·锦江", "本科", "3-5年",
+                "负责 CI/CD、Docker 与运维自动化。",
+                "[\"运维工程师\"]", "[" + activeId + "," + deletedId + "]", "ACTIVE", now);
+        BossJobDataEntity legacyJob = makeBossJob(
+                104L, "enc_legacy", "系统运维", "老数据公司",
+                "10-14K", "成都·成华", "本科", "1-3年",
+                "负责服务器日常巡检与故障排查。",
+                "[\"运维工程师\"]", null, "ACTIVE", now);
+        BossJobDataEntity orphanSingleJob = makeBossJob(
+                105L, "enc_orphan_1", "求职服务专员", "名津致远",
+                "10-15K", "上海·黄浦", "本科", "经验不限",
+                "负责课程顾问、房产销售与求职辅导沟通。",
+                "[\"求职偏好\"]", "[" + deletedId + "]", "ACTIVE", now);
+        BossJobDataEntity orphanMultiDeletedJob = makeBossJob(
+                106L, "enc_orphan_2", "房产销售顾问", "成都科技",
+                "8-12K", "北京·海淀", "大专", "1-3年",
+                "负责楼盘带看与客户邀约。",
+                "[\"求职偏好\"]", "[" + deletedId + ",999]", "UNSEEN_RECENTLY", now);
+        List<BossJobDataEntity> allJobs = List.of(
+                validJob, pausedJob, crossTrackJob, legacyJob, orphanSingleJob, orphanMultiDeletedJob
+        );
+
+        when(env.mockBossService.listAllBossJobs()).thenReturn(allJobs);
+        for (BossJobDataEntity j : allJobs) {
+            when(env.mockBossService.getBossJobById(j.getId())).thenReturn(j);
+        }
+
+        // 先为各轨道落分，并构造待处理水位服务，验证删除方向后水位立即失效并排除孤儿岗
+        env.scoringService.rescoreAllJobs(ScoringModels.PLATFORM_BOSS, env.trackService.getProfileForTrack(activeId), activeId);
+        env.scoringService.rescoreAllJobs(ScoringModels.PLATFORM_BOSS, env.trackService.getProfileForTrack(pausedId), pausedId);
+        env.scoringService.rescoreAllJobs(ScoringModels.PLATFORM_BOSS, env.trackService.getProfileForTrack(deletedId), deletedId);
+
+        var bossAdapter = new com.zeqi.application.scoring.platform.BossPlatformJobAdapter(env.mockBossService);
+        var adapterRegistry = new com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry(List.of(bossAdapter));
+        var pendingQueueCountService = new com.zeqi.application.scoring.service.PendingQueueCountService(adapterRegistry, null);
+        pendingQueueCountService.setJobTrackMapperForTesting(env.trackMapper);
+        ReflectionTestUtils.setField(env.trackService, "pendingQueueCountService", pendingQueueCountService);
+        assertEquals(6, pendingQueueCountService.countPendingForPlatform("boss"), "删方向前全部 6 条在招未投递岗位计入水位");
+
+        env.trackService.deleteTrack(deletedId);
+
+        // 0. P0-1：删除方向自动失效水位缓存且待处理水位排除已删方向孤儿岗，不再误触水位暂停
+        assertEquals(4, pendingQueueCountService.countPendingForPlatform("boss"),
+                "删除方向后待处理水位必须立即排除 2 条已删方向孤儿岗，只计有效 4 条");
+
+        // 1. 删除方向不得清空历史岗位的 track_ids_json（防止倒灌进默认方向）
+        assertEquals("[" + deletedId + "]", orphanSingleJob.getTrackIdsJson());
+        assertEquals("[" + deletedId + ",999]", orphanMultiDeletedJob.getTrackIdsJson());
+
+        // 2. 推荐清单「全部方向」：DEFAULT 必须排除孤儿岗，但保留有效/停用/跨轨/早期老岗；且同社在招数不被孤儿岗污染
+        BossRecommendationService recService = new BossRecommendationService(
+                env.mockBossService, env.profileService, env.scoringService, env.evaluationMapper
+        );
+        recService.setJobTrackServiceForTesting(env.trackService);
+
+        var defaultPool = recService.listPlatformRecommendations(
+                "boss", null, null, null, null, null, null, null,
+                false, null, "DEFAULT", false, false, false, false, "score", 1, 50, null, null, null, null
+        );
+        assertEquals(4, defaultPool.getTotal(), "推荐池只应统计有效/停用/跨轨/早期老岗（4 条），排除 2 条已删方向孤儿岗");
+        Set<Long> defaultIds = defaultPool.getItems().stream().map(RecommendationItemDto::getId).collect(java.util.stream.Collectors.toSet());
+        assertEquals(Set.of(101L, 102L, 103L, 104L), defaultIds);
+        assertEquals(0L, defaultPool.getUnseenCount(), "孤儿岗不应计入近期未见数");
+        long gradeSum = defaultPool.getGradeCounts().values().stream().mapToLong(Long::longValue).sum();
+        assertEquals(defaultPool.getTotal(), gradeSum, "推荐池总数必须与 S/A/B/C/D 等级合计完全一致");
+        assertTrue(defaultPool.getSourceKeywordCounts().stream().noneMatch(c -> "求职偏好".equals(c.getName())),
+                "推荐池来源关键词统计不得包含已删方向孤儿岗的「求职偏好」");
+
+        // P1-2：成都科技有效岗 1 条 + 同 jobKey 重复旧行 1 条 + 已删方向孤儿岗 1 条，全部方向与指定方向下，列表与详情同社在招数均只能统计去重有效 1 条
+        BossJobDataEntity validJobDupRow = makeBossJob(
+                107L, "enc_valid", "Linux运维工程师", "成都科技",
+                "10-15K", "成都·武侯", "本科", "3-5年",
+                "负责 Linux、Kubernetes、Prometheus 日常运维与监控告警。",
+                "[\"运维工程师\"]", "[" + activeId + "]", "ACTIVE", now.minusHours(1));
+        List<BossJobDataEntity> jobsWithDup = new java.util.ArrayList<>(allJobs);
+        jobsWithDup.add(validJobDupRow);
+        when(env.mockBossService.listAllBossJobs()).thenReturn(jobsWithDup);
+        RecommendationItemDto validListItem = defaultPool.getItems().stream()
+                .filter(it -> Long.valueOf(101L).equals(it.getId())).findFirst().orElseThrow();
+        assertEquals(1, validListItem.getCompanyActiveJobCount(), "推荐列表同社在招岗位数不得计入已删方向孤儿岗");
+        RecommendationItemDto validDetail = recService.getRecommendationById("boss", 101L, null);
+        assertNotNull(validDetail);
+        assertEquals(1, validDetail.getCompanyActiveJobCount(), "全部方向详情抽屉同社在招岗位数必须按 jobKey 去重且排除已删方向孤儿岗");
+        RecommendationItemDto scopedDetail = recService.getRecommendationById("boss", 101L, activeId);
+        assertNotNull(scopedDetail);
+        assertEquals(1, scopedDetail.getCompanyActiveJobCount(), "指定方向详情抽屉同社在招岗位数必须按 jobKey 去重且不混入其他方向岗位");
+        when(env.mockBossService.listAllBossJobs()).thenReturn(allJobs);
+
+        // 3. 「全部方向」切到 ALL 视图：允许查到历史孤儿岗，且排在有效岗位之后、标 orphanedTrack=true、无评分、不计入等级统计
+        var allView = recService.listPlatformRecommendations(
+                "boss", null, null, null, null, null, null, null,
+                false, null, "ALL", false, false, false, false, "score", 1, 50, null, null, null, null
+        );
+        assertEquals(6, allView.getTotal(), "ALL 视角可查看全部 6 条（含 2 条历史孤儿岗）");
+        long allGradeSum = allView.getGradeCounts().values().stream().mapToLong(Long::longValue).sum();
+        assertEquals(4L, allGradeSum, "ALL 视角等级统计仍只统计有效方向的 4 条岗位");
+        List<RecommendationItemDto> items = allView.getItems();
+        assertFalse(items.get(0).isOrphanedTrack());
+        assertFalse(items.get(3).isOrphanedTrack());
+        assertTrue(items.get(4).isOrphanedTrack(), "历史孤儿岗在推荐分排序下应排在有效岗位之后");
+        assertTrue(items.get(5).isOrphanedTrack());
+        assertNull(items.get(4).getPreScreen(), "历史孤儿岗不得有当前方向评分");
+        assertNull(items.get(4).getBestTrackName(), "历史孤儿岗不得归属任何当前方向名");
+
+        // P0-3：历史孤儿岗必须遵守全局黑名单过滤，不得绕过 hideBlacklisted
+        when(env.mockBossService.getBlackCompanies()).thenReturn(Set.of("名津致远"));
+        var allViewHideBlacklisted = recService.listWithDiscoveryCursor(
+                "boss", null, null, null, null, null, null, null,
+                false, null, "ALL", false, true, false, false, false, false,
+                "score", 1, 50, null, null, null, null, null,
+                null, null, null, false, null, null
+        );
+        assertEquals(5, allViewHideBlacklisted.getTotal(), "开启隐藏黑名单时，ALL 视图中的黑名单孤儿岗（名津致远）必须被隐藏");
+        assertTrue(allViewHideBlacklisted.getItems().stream().noneMatch(it -> Long.valueOf(105L).equals(it.getId())));
+        assertEquals(1L, allViewHideBlacklisted.getBlacklistedHiddenCount());
+        when(env.mockBossService.getBlackCompanies()).thenReturn(Set.of());
+
+        // 4. 详情按 ID 查询：正确透出 orphanedTrack=true 且无评分
+        RecommendationItemDto orphanDetail = recService.getRecommendationById("boss", 105L, null);
+        assertNotNull(orphanDetail);
+        assertTrue(orphanDetail.isOrphanedTrack());
+        assertNull(orphanDetail.getPreScreen());
+        assertNull(orphanDetail.getBestTrackName());
+
+        // 5. 市场行情大盘「全部方向」排除孤儿岗；P1-3 显式传入已删除方向 ID 返回 0 条（不捞出旧方向孤儿岗）
+        MarketInsightService insightService = new MarketInsightService(env.mockBossService, env.profileService);
+        ReflectionTestUtils.setField(insightService, "evaluationMapper", env.evaluationMapper);
+        ReflectionTestUtils.setField(insightService, "jobTrackService", env.trackService);
+        var singleInsight = insightService.getPlatformMarketInsights(
+                "boss", null, null, null, null, null, null, null,
+                false, 30, true, null, null, false, null, null
+        );
+        assertEquals(4, singleInsight.getMeta().getUniqueJobCount(), "市场行情全部方向不得混入已删方向孤儿岗");
+
+        var deletedTrackInsight = insightService.getPlatformMarketInsights(
+                "boss", null, null, null, null, null, null, null,
+                false, 30, true, null, null, false, deletedId, null
+        );
+        assertEquals(0, deletedTrackInsight.getMeta().getUniqueJobCount(), "显式传入已删除方向 ID 时单平台行情必须返回 0 条");
+        var deletedCrossBundle = insightService.collectSampleBundle(
+                "all", List.of("boss"), null, null, null, null, null, null, null,
+                false, 30, true, null, null, false, deletedId, null
+        );
+        assertEquals(0, deletedCrossBundle.response().getMeta().getUniqueJobCount(), "显式传入已删除方向 ID 时跨平台行情必须返回 0 条");
+
+        // 6. 首页总览 KPI「全部方向」排除孤儿岗，显式传入已删除方向 ID 返回 0 条
+        OverviewService overviewService = new OverviewService(
+                env.profileService, recService, insightService, null, null, env.mockBossService, null
+        );
+        ReflectionTestUtils.setField(overviewService, "jobTrackService", env.trackService);
+        Map<String, Object> overview = overviewService.getHomeOverview(null, true);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> kpi = (Map<String, Object>) overview.get("funnelKpi");
+        assertNotNull(kpi);
+        assertEquals(4, ((Number) kpi.get("activeTotalCount")).intValue(), "总览有效在招 KPI 不得计入已删方向孤儿岗");
+        assertEquals(4, ((Number) kpi.get("globalActiveTotalCount")).intValue(), "总览全局在招数不得计入已删方向孤儿岗");
+        assertEquals(4L, ((Number) kpi.get("pendingTotalCount")).longValue(), "总览未投递待筛数不得计入已删方向孤儿岗");
+
+        Map<String, Object> deletedOverview = overviewService.getHomeOverview(deletedId, true);
+        @SuppressWarnings("unchecked")
+        Map<String, Object> deletedKpi = (Map<String, Object>) deletedOverview.get("funnelKpi");
+        assertEquals(0, ((Number) deletedKpi.get("activeTotalCount")).intValue(), "显式传入已删除方向 ID 时总览有效在招 KPI 必须为 0");
+
+        // 7. 候选技能挖掘「全部方向」排除孤儿岗
+        SkillDiscoveryService discoveryService = new SkillDiscoveryService(
+                null, null, env.mockBossService, env.trackService, null, null
+        );
+        var discoveryResp = discoveryService.discoverFromLocalJobs(SkillDiscoveryRequest.builder()
+                .platform("boss")
+                .useAi(false)
+                .limit(20)
+                .build());
+        assertEquals(4, discoveryResp.getScannedJobCount(), "技能挖掘全部方向扫描数不得包含已删方向孤儿岗");
+    }
+
+    @Test
+    void runtimeConfigsFilterPlatformUiNoiseKeywordsIncludingFallbackBase() {
+        TestEnv env = createTestEnv("runtime_noise_keywords.db");
+
+        // P0-2a：真实职业「编辑」绝不得被泛词表误伤，也不得回退到平台残留旧词「销售」
+        JobTrackEntity editorTrack = new JobTrackEntity();
+        editorTrack.setId(87L);
+        editorTrack.setName("编辑");
+        editorTrack.setSearchKeywordsJson("[\"编辑\"]");
+        PreferenceProfileDto editorProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("编辑"))
+                .build();
+        BossConfig legacySalesBoss = new BossConfig();
+        legacySalesBoss.setKeywords(List.of("销售"));
+        assertEquals(List.of("编辑"),
+                env.trackService.buildRuntimeBossConfig(legacySalesBoss, editorTrack, editorProfile).getKeywords(),
+                "真实职业「编辑」必须保留，不得被过滤或静默回退到旧词「销售」");
+
+        // P0-2b：方向显式填了「求职偏好」等脏词被滤空后，绝不可静默回退去搜无关旧词「销售」
+        JobTrackEntity noiseTrack = new JobTrackEntity();
+        noiseTrack.setId(88L);
+        noiseTrack.setName("求职偏好");
+        noiseTrack.setSearchKeywordsJson("[\"求职偏好\",\"求职意向\"]");
+        PreferenceProfileDto noiseProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("求职期望", "偏好设置"))
+                .build();
+        assertTrue(env.trackService.buildRuntimeBossConfig(legacySalesBoss, noiseTrack, noiseProfile).getKeywords().isEmpty(),
+                "方向关键词全被判为 UI 脏词时必须返回空列表，绝不可静默回退到平台旧词「销售」");
+
+        // P0-2c：仅当方向词与画像 targetRoles 原本均为空时，才兼容回退到过滤后的平台旧词
+        JobTrackEntity emptyTrack = new JobTrackEntity();
+        emptyTrack.setId(89L);
+        emptyTrack.setName("空白方向");
+        emptyTrack.setSearchKeywordsJson("[]");
+        PreferenceProfileDto emptyProfile = PreferenceProfileDto.builder().targetRoles(List.of()).build();
+
+        BossConfig baseBoss = new BossConfig();
+        baseBoss.setKeywords(List.of("求职偏好", "求职顾问"));
+        BossConfig rtBoss = env.trackService.buildRuntimeBossConfig(baseBoss, emptyTrack, emptyProfile);
+        assertEquals(List.of("求职顾问"), rtBoss.getKeywords(),
+                "空方向回退平台旧词时必须过滤「求职偏好」，同时放行「求职顾问」等真实岗位名");
+
+        ZhilianConfig baseZl = new ZhilianConfig();
+        baseZl.setKeywords(List.of("求职偏好", "期望职位"));
+        ZhilianConfig rtZl = env.trackService.buildRuntimeZhilianConfig(baseZl, emptyTrack, emptyProfile);
+        assertTrue(rtZl.getKeywords().isEmpty(), "空方向与平台旧词全为 UI 泛词时，运行时关键词必须为空列表");
+
+        LiepinConfig baseLp = new LiepinConfig();
+        baseLp.setKeywords(List.of("求职偏好", "运维工程师"));
+        assertEquals(List.of("运维工程师"),
+                env.trackService.buildRuntimeLiepinConfig(baseLp, emptyTrack, emptyProfile).getKeywords());
+
+        Job51Config base51 = new Job51Config();
+        base51.setKeywords(List.of("求职偏好", "Linux运维"));
+        assertEquals(List.of("Linux运维"),
+                env.trackService.buildRuntimeJob51Config(base51, emptyTrack, emptyProfile).getKeywords());
     }
 }

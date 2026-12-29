@@ -4541,7 +4541,9 @@ const AnalysisContent = memo(function AnalysisContent({
                           ? "bg-cyan-500 text-white"
                           : g === "C"
                           ? "bg-amber-500 text-white"
-                          : "bg-rose-500 text-white"
+                          : g === "D"
+                          ? "bg-rose-500 text-white"
+                          : "bg-slate-400/90 dark:bg-slate-600 text-white"
 
                       const roleMeta = getDimMeta(it, "role_skill_fit", prefHint)
                       const salaryMeta = getDimMeta(it, "salary_fit", prefHint)
@@ -4665,6 +4667,14 @@ const AnalysisContent = memo(function AnalysisContent({
                                   side="right"
                                   maxWidth={310}
                                   content={
+                                    it.orphanedTrack ? (
+                                      <div className="space-y-1">
+                                        <div className="font-semibold text-white">已失效方向 · 历史岗位</div>
+                                        <div className="text-[11px] text-slate-300">
+                                          该岗位原属求职方向已删除，无当前方向评分，不参与推荐与等级统计。
+                                        </div>
+                                      </div>
+                                    ) : (
                                     <div className="space-y-1">
                                       <div className="flex items-center justify-between gap-3 font-semibold text-white">
                                         <span>
@@ -4714,6 +4724,7 @@ const AnalysisContent = memo(function AnalysisContent({
                                           : "点击查看 10 维初筛拆解；悬停下方可一键 AI 复评"}
                                       </div>
                                     </div>
+                                    )
                                   }
                                 >
                                   <div className="rounded-lg p-1 -m-1 hover:bg-blue-500/10 transition-colors cursor-pointer">
@@ -4776,6 +4787,10 @@ const AnalysisContent = memo(function AnalysisContent({
                                         )
                                       )}
                                     </>
+                                  ) : it.orphanedTrack ? (
+                                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                      历史方向
+                                    </span>
                                   ) : (
                                     <>
                                       <span className="text-[10px] text-muted-foreground/75 group-hover:hidden">
@@ -4853,6 +4868,13 @@ const AnalysisContent = memo(function AnalysisContent({
                               })()}
                             </div>
                             <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                              {it.orphanedTrack && (
+                                <Tooltip content="该岗位原属求职方向已删除，仅保留为历史记录，不参与当前方向推荐与等级统计">
+                                  <span className="inline-flex items-center rounded-md border border-slate-300/80 dark:border-white/15 bg-slate-100 dark:bg-white/10 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                    已失效方向
+                                  </span>
+                                </Tooltip>
+                              )}
                               {selectedTrackId == null && it.bestTrackName && (() => {
                                 const tc = getTrackColorStyle(it.bestTrackColor)
                                 const extraTracks = (it.trackScores?.length ?? 0) > 1 ? (it.trackScores!.length - 1) : 0

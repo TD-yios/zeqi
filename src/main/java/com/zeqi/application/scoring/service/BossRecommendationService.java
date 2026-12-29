@@ -698,8 +698,14 @@ public class BossRecommendationService {
         int demoteDays = profile.getUnseenDemoteDays() != null ? profile.getUnseenDemoteDays() : 14;
         LocalDateTime now = LocalDateTime.now();
 
+        Set<Long> validTrackIdsForPeers = trackKeywords.keySet();
+        List<BossJobDataEntity> peerStatsJobs = (requestedTrackId == null && !validTrackIdsForPeers.isEmpty())
+                ? allJobs.stream()
+                        .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, validTrackIdsForPeers))
+                        .toList()
+                : allJobs;
         Map<String, PreScreenScoringService.CompanyPeerStats> peerStatsMap =
-                PreScreenScoringService.buildCompanyPeerStats(allJobs, demoteDays, now);
+                PreScreenScoringService.buildCompanyPeerStats(peerStatsJobs, demoteDays, now);
         Map<String, List<JobChangeItemDto>> recentChangesMap = jobChangeLogService != null
                 ? jobChangeLogService.loadRecentChangesByJobKey(normPlatform, 14)
                 : Collections.emptyMap();
@@ -739,12 +745,19 @@ public class BossRecommendationService {
         long resumeSentCount = 0L;
 
         // 基础属性筛选后的集合（先按行业/薪资/地点等过滤，来源胶囊计数放在观测视角与红线过滤之后以保证与列表总数 100% 口径一致）
+        boolean allowOrphanedHistory = "ALL".equals(obsFilter);
+        Set<Long> validTrackIds = trackKeywords.keySet();
         List<BossJobDataEntity> baseFilteredJobs = new ArrayList<>();
         Map<String, Long> sourceCounts = new LinkedHashMap<>();
         sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, 0L);
         sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED, 0L);
         sourceCounts.put(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_FAVORITE, 0L);
         for (BossJobDataEntity job : allJobs) {
+            boolean orphanedJob = requestedTrackId == null
+                    && JobTrackService.isOrphanedDeletedTrackJob(job, validTrackIds);
+            if (orphanedJob && !allowOrphanedHistory && normTrackerFilter.isEmpty()) {
+                continue;
+            }
             if (!matchesIndustry(job, industry) || !matchesBaseFilters(job, deliveryStatuses, location, experience, degree, minK, maxK, keyword, filterHeadhunter)) {
                 continue;
             }
@@ -754,7 +767,10 @@ public class BossRecommendationService {
             baseFilteredJobs.add(job);
         }
         List<com.zeqi.application.scoring.dto.MarketInsightModels.NameCount> sourceKeywordCounts =
-                buildSourceKeywordCounts(baseFilteredJobs);
+                buildSourceKeywordCounts(baseFilteredJobs.stream()
+                        .filter(job -> !(requestedTrackId == null
+                                && JobTrackService.isOrphanedDeletedTrackJob(job, validTrackIds)))
+                        .toList());
 
         boolean checking = discoveryCursor != null && !"start".equals(discoveryCursor);
         DiscoveryBaseline baseline = checking ? baselines.get(discoveryCursor) : null;
@@ -771,16 +787,29 @@ public class BossRecommendationService {
             }
 
             String jobKey = BossService.buildBossJobKey(job);
-            List<Long> matchedTrackIds = JobTrackService.matchingTrackIds(job, defaultTrackId, trackKeywords);
-            List<JobEvaluationEntity> jobTrackPres = allTrackPreByKey.getOrDefault(jobKey, Collections.emptyList());
-            List<JobEvaluationEntity> jobTrackAis = allTrackAiByKey.getOrDefault(jobKey, Collections.emptyList());
-            List<com.zeqi.application.scoring.dto.JobTrackModels.TrackScoreSummaryDto> trackSummaries =
-                    buildTrackScoreSummaries(matchedTrackIds, jobTrackPres, jobTrackAis, trackDtoById, defaultTrackId);
+            boolean orphanedTrack = requestedTrackId == null
+                    && JobTrackService.isOrphanedDeletedTrackJob(job, validTrackIds);
+            List<Long> matchedTrackIds = orphanedTrack
+                    ? Collections.emptyList()
+                    : JobTrackService.matchingTrackIds(job, defaultTrackId, trackKeywords);
+            List<JobEvaluationEntity> jobTrackPres = orphanedTrack
+                    ? Collections.emptyList()
+                    : allTrackPreByKey.getOrDefault(jobKey, Collections.emptyList());
+            List<JobEvaluationEntity> jobTrackAis = orphanedTrack
+                    ? Collections.emptyList()
+                    : allTrackAiByKey.getOrDefault(jobKey, Collections.emptyList());
+            List<com.zeqi.application.scoring.dto.JobTrackModels.TrackScoreSummaryDto> trackSummaries = orphanedTrack
+                    ? Collections.emptyList()
+                    : buildTrackScoreSummaries(matchedTrackIds, jobTrackPres, jobTrackAis, trackDtoById, defaultTrackId);
 
             JobEvaluationEntity pre;
             JobEvaluationEntity ai;
             Long bestTrackId = effectiveScoreTrackId;
-            if (requestedTrackId != null) {
+            if (orphanedTrack) {
+                pre = null;
+                ai = null;
+                bestTrackId = null;
+            } else if (requestedTrackId != null) {
                 pre = preMap.get(jobKey);
                 ai = aiMap.get(jobKey);
                 bestTrackId = requestedTrackId;
@@ -790,11 +819,13 @@ public class BossRecommendationService {
                         : matchedTrackIds.isEmpty() ? null : matchedTrackIds.getFirst();
                 ai = evaluationForTrack(jobTrackAis, bestTrackId, defaultTrackId);
             }
-            var bestTrackDto = trackDtoById.get(bestTrackId);
-            EvaluationSummaryDto preSummary = applyLiveBlacklistGuard(
-                    toSummaryDto(pre), job, pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
-                    true, liveBlacklist
-            );
+            var bestTrackDto = bestTrackId != null ? trackDtoById.get(bestTrackId) : null;
+            EvaluationSummaryDto preSummary = orphanedTrack
+                    ? null
+                    : applyLiveBlacklistGuard(
+                            toSummaryDto(pre), job, pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
+                            true, liveBlacklist
+                    );
             if (requestedTrackId != null && mixedScores && preSummary != null && !preSummary.isVetoTriggered()) {
                 preSummary = null;
             }
@@ -805,11 +836,14 @@ public class BossRecommendationService {
             String obsStatus = BossService.resolveEffectiveObservationStatus(job, warnDays, now);
             boolean demotedByUnseen = isDemotedByUnseen(obsStatus, BossService.effectiveLatestObservationAt(job), demoteDays, now);
 
-            // 红线过滤（基于叠加了实时黑名单兜底的 preSummary 与 AI 复评红线）
-            boolean hitGlobalBlacklist = preSummary != null
-                    && preSummary.getVetoReasons() != null
-                    && preSummary.getVetoReasons().stream().anyMatch(BossRecommendationService::isBlacklistVetoReason);
-            boolean effectiveVetoed = (preSummary != null && preSummary.isVetoTriggered())
+            // 红线过滤（已失效方向孤儿岗不展示当前方向评分，但仍须严格遵守用户全局黑名单显隐设置）
+            boolean hitGlobalBlacklist = orphanedTrack
+                    ? !liveBlacklistHits(job, liveBlacklist).isEmpty()
+                    : (preSummary != null
+                            && preSummary.getVetoReasons() != null
+                            && preSummary.getVetoReasons().stream().anyMatch(BossRecommendationService::isBlacklistVetoReason));
+            boolean effectiveVetoed = hitGlobalBlacklist
+                    || (preSummary != null && preSummary.isVetoTriggered())
                     || (ai != null && Integer.valueOf(1).equals(ai.getVetoTriggered()));
             if (hideVetoed && effectiveVetoed) {
                 continue;
@@ -849,11 +883,11 @@ public class BossRecommendationService {
             boolean observationMatches = matchesObservationFilter(obsStatus, demotedByUnseen, obsFilter);
             com.zeqi.application.scoring.dto.Phase3Models.ApplicationTrackerDto tracker = trackerMap.get(jobKey);
 
-            // 统计当前观测视角与前置筛选下的「采集来源」胶囊计数（在应用 sourceFilter 之前统计，且与在招/已关闭口径 100% 一致）
+            // 统计当前观测视角与前置筛选下的「采集来源」胶囊计数（在应用 sourceFilter 之前统计，且与在招/已关闭口径 100% 一致；已失效方向孤儿岗不参与有效方向统计）
             boolean visibleInCurrentView = !normTrackerFilter.isEmpty()
                     ? matchesTrackerFilter(tracker, normTrackerFilter)
                     : observationMatches;
-            if (visibleInCurrentView && !suppressBlacklistedInView) {
+            if (!orphanedTrack && visibleInCurrentView && !suppressBlacklistedInView) {
                 String st = com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType());
                 if (com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED.equals(st)) {
                     sourceCounts.merge(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_PLATFORM_EXPECT_FEED, 1L, Long::sum);
@@ -870,9 +904,11 @@ public class BossRecommendationService {
             }
 
             boolean hideBlacklistedInUnseenTab = hideBlacklisted && hitGlobalBlacklist && normTrackerFilter.isEmpty();
-            if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus) && !hideBlacklistedInUnseenTab) unseenCount++;
-            if (userIgnored || platformClosed) ignoredCount++;
-            if (ai != null && !suppressBlacklistedInView) aiDeepCount++;
+            if (!orphanedTrack) {
+                if (BossService.OBS_UNSEEN_RECENTLY.equals(obsStatus) && !hideBlacklistedInUnseenTab) unseenCount++;
+                if (userIgnored || platformClosed) ignoredCount++;
+                if (ai != null && !suppressBlacklistedInView) aiDeepCount++;
+            }
 
             if (!"DEFAULT".equals(obsFilter) && !observationMatches) continue;
 
@@ -923,17 +959,19 @@ public class BossRecommendationService {
                 continue;
             }
 
-            // 生效等级口径：当前硬红线一票否决最高优先（强制归 D）；未触发红线时优先取 AI 复评等级，否则取规则初筛等级
-            String effectiveGrade = effectiveVetoed
-                    ? "D"
-                    : (ai != null && ai.getGrade() != null && !ai.getGrade().isBlank())
-                            ? ai.getGrade().trim().toUpperCase(Locale.ROOT)
-                            : (preSummary != null && preSummary.getGrade() != null
-                                    ? preSummary.getGrade().trim().toUpperCase(Locale.ROOT)
-                                    : "");
+            // 生效等级口径：已失效方向孤儿岗无当前方向评分，不参与等级统计；其余按硬红线 > AI 复评 > 规则初筛
+            String effectiveGrade = orphanedTrack
+                    ? ""
+                    : effectiveVetoed
+                            ? "D"
+                            : (ai != null && ai.getGrade() != null && !ai.getGrade().isBlank())
+                                    ? ai.getGrade().trim().toUpperCase(Locale.ROOT)
+                                    : (preSummary != null && preSummary.getGrade() != null
+                                            ? preSummary.getGrade().trim().toUpperCase(Locale.ROOT)
+                                            : "");
 
             // 等级计数放在所有前置筛选（含仅活跃HR、隐藏红线、已AI研判、观测视角）之后，与列表总数 100% 实时联动
-            if (gradeCounts.containsKey(effectiveGrade)) {
+            if (!orphanedTrack && gradeCounts.containsKey(effectiveGrade)) {
                 gradeCounts.put(effectiveGrade, gradeCounts.get(effectiveGrade) + 1);
             }
 
@@ -1000,6 +1038,7 @@ public class BossRecommendationService {
                     .bestTrackId(bestTrackId)
                     .bestTrackName(bestTrackDto != null ? bestTrackDto.getName() : null)
                     .bestTrackColor(bestTrackDto != null ? bestTrackDto.getColorTag() : null)
+                    .orphanedTrack(orphanedTrack)
                     .trackScores(trackSummaries)
                     .createdAt(job.getCreatedAt())
                     .firstSeenAt(job.getFirstSeenAt())
@@ -1198,7 +1237,7 @@ public class BossRecommendationService {
         PreferenceProfileDto profile = (requestedTrackId != null && jobTrackService != null)
                 ? jobTrackService.getProfileForTrack(requestedTrackId)
                 : preferenceProfileService.getOrCreateActiveProfile();
-        List<BossJobDataEntity> allJobs = loadPlatformJobs(normPlatform);
+        List<BossJobDataEntity> allJobs = MarketInsightService.deduplicateByJobKey(loadPlatformJobs(normPlatform));
         Map<String, List<JobEvaluationEntity>> allTrackPre = loadAllTrackEvaluationsByStage(normPlatform, ScoringModels.STAGE_PRE_SCREEN);
         Map<String, List<JobEvaluationEntity>> allTrackAi = loadAllTrackEvaluationsByStage(normPlatform, ScoringModels.STAGE_AI_DEEP);
 
@@ -1213,31 +1252,57 @@ public class BossRecommendationService {
         int demoteDays = profile.getUnseenDemoteDays() != null ? profile.getUnseenDemoteDays() : 14;
         LocalDateTime now = LocalDateTime.now();
 
+        Set<Long> detailValidTrackIds = trackKeywords.keySet();
+        List<BossJobDataEntity> detailPeerJobs;
+        if (requestedTrackId != null) {
+            detailPeerJobs = allJobs.stream()
+                    .filter(j -> JobTrackService.matchingTrackIds(j, defaultTrackId, trackKeywords).contains(requestedTrackId))
+                    .toList();
+        } else if (!detailValidTrackIds.isEmpty()) {
+            detailPeerJobs = allJobs.stream()
+                    .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, detailValidTrackIds))
+                    .toList();
+        } else {
+            detailPeerJobs = allJobs;
+        }
         Map<String, PreScreenScoringService.CompanyPeerStats> peerStatsMap =
-                PreScreenScoringService.buildCompanyPeerStats(allJobs, demoteDays, now);
+                PreScreenScoringService.buildCompanyPeerStats(detailPeerJobs, demoteDays, now);
 
         BossService.BlacklistSnapshot liveBlacklist = loadBlacklistSnapshot(normPlatform);
 
         String jobKey = BossService.buildBossJobKey(job);
-        List<JobEvaluationEntity> jobTrackPres = allTrackPre.getOrDefault(jobKey, Collections.emptyList());
-        List<JobEvaluationEntity> jobTrackAis = allTrackAi.getOrDefault(jobKey, Collections.emptyList());
-        List<com.zeqi.application.scoring.dto.JobTrackModels.TrackScoreSummaryDto> trackSummaries =
-                buildTrackScoreSummaries(matchedTrackIds, jobTrackPres, jobTrackAis, trackDtoById, defaultTrackId);
-        JobEvaluationEntity pre = requestedTrackId != null
-                ? evaluationForTrack(jobTrackPres, requestedTrackId, defaultTrackId)
-                : pickBestTrackEvaluation(jobTrackPres, matchedTrackIds, defaultTrackId);
-        Long bestTrackId = requestedTrackId != null ? requestedTrackId
-                : pre != null ? Long.valueOf(evaluationTrackId(pre, defaultTrackId))
-                : matchedTrackIds.isEmpty() ? null : matchedTrackIds.getFirst();
-        JobEvaluationEntity ai = evaluationForTrack(jobTrackAis, bestTrackId, defaultTrackId);
-        var bestTrackDto = trackDtoById.get(bestTrackId);
-        EvaluationSummaryDto preSummary = applyLiveBlacklistGuard(
-                toSummaryDto(pre),
-                job,
-                pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
-                true,
-                liveBlacklist
-        );
+        boolean orphanedTrack = requestedTrackId == null
+                && JobTrackService.isOrphanedDeletedTrackJob(job, trackKeywords.keySet());
+        List<JobEvaluationEntity> jobTrackPres = orphanedTrack
+                ? Collections.emptyList()
+                : allTrackPre.getOrDefault(jobKey, Collections.emptyList());
+        List<JobEvaluationEntity> jobTrackAis = orphanedTrack
+                ? Collections.emptyList()
+                : allTrackAi.getOrDefault(jobKey, Collections.emptyList());
+        List<com.zeqi.application.scoring.dto.JobTrackModels.TrackScoreSummaryDto> trackSummaries = orphanedTrack
+                ? Collections.emptyList()
+                : buildTrackScoreSummaries(matchedTrackIds, jobTrackPres, jobTrackAis, trackDtoById, defaultTrackId);
+        JobEvaluationEntity pre = orphanedTrack
+                ? null
+                : (requestedTrackId != null
+                        ? evaluationForTrack(jobTrackPres, requestedTrackId, defaultTrackId)
+                        : pickBestTrackEvaluation(jobTrackPres, matchedTrackIds, defaultTrackId));
+        Long bestTrackId = orphanedTrack
+                ? null
+                : (requestedTrackId != null ? requestedTrackId
+                        : pre != null ? Long.valueOf(evaluationTrackId(pre, defaultTrackId))
+                        : matchedTrackIds.isEmpty() ? null : matchedTrackIds.getFirst());
+        JobEvaluationEntity ai = orphanedTrack ? null : evaluationForTrack(jobTrackAis, bestTrackId, defaultTrackId);
+        var bestTrackDto = bestTrackId != null ? trackDtoById.get(bestTrackId) : null;
+        EvaluationSummaryDto preSummary = orphanedTrack
+                ? null
+                : applyLiveBlacklistGuard(
+                        toSummaryDto(pre),
+                        job,
+                        pre != null && PreScreenScoringService.PRE_SCREEN_VERSION.equals(pre.getPromptVersion()),
+                        true,
+                        liveBlacklist
+                );
 
         boolean platformClosed = BossService.isPlatformClosed(job);
         boolean userIgnored = BossService.isUserIgnored(job);
@@ -1288,11 +1353,12 @@ public class BossRecommendationService {
                 .companyScale(job.getCompanyScale())
                 .jobDescription(job.getJobDescription())
                 .jobLabels(PreScreenScoringService.parseStringList(job.getJobLabels()))
-                .matchedTrackIds(matchedTrackIds)
+                .matchedTrackIds(orphanedTrack ? Collections.emptyList() : matchedTrackIds)
                 .activeTrackId(bestTrackId)
                 .bestTrackId(bestTrackId)
                 .bestTrackName(bestTrackDto != null ? bestTrackDto.getName() : null)
                 .bestTrackColor(bestTrackDto != null ? bestTrackDto.getColorTag() : null)
+                .orphanedTrack(orphanedTrack)
                 .trackScores(trackSummaries)
                 .searchKeywords(BossService.parseSearchKeywords(job.getSearchKeywords()))
                 .sourceType(com.zeqi.application.scoring.platform.CanonicalJob.normalizeSourceType(job.getSourceType()))
@@ -1657,7 +1723,8 @@ public class BossRecommendationService {
                 RecommendationItemDto::getCreatedAt,
                 Comparator.nullsLast(Comparator.reverseOrder())
         );
-        Comparator<RecommendationItemDto> byRuleScore = Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
+        Comparator<RecommendationItemDto> byRuleScore = Comparator.comparing(RecommendationItemDto::isOrphanedTrack)
+                .thenComparing(RecommendationItemDto::isDemotedByUnseen)
                 .thenComparing(it -> (it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
                         || (it.getAiDeep() != null && it.getAiDeep().isVetoTriggered()))
                 .thenComparing(
@@ -1667,13 +1734,14 @@ public class BossRecommendationService {
                 .thenComparing(byCreatedDesc);
 
         return switch (sortBy) {
-            case "distance" -> Comparator.comparing(
-                    RecommendationItemDto::getDistanceKm, Comparator.nullsLast(Comparator.naturalOrder())
-            ).thenComparing(byRuleScore)
+            case "distance" -> Comparator.comparing(RecommendationItemDto::isOrphanedTrack)
+                    .thenComparing(RecommendationItemDto::getDistanceKm, Comparator.nullsLast(Comparator.naturalOrder()))
+                    .thenComparing(byRuleScore)
                     .thenComparing(RecommendationItemDto::getJobKey, Comparator.nullsLast(Comparator.naturalOrder()))
                     .thenComparing(RecommendationItemDto::getId, Comparator.nullsLast(Comparator.naturalOrder()));
             case "latest" -> byCreatedDesc;
-            case "freshness" -> Comparator.comparing(RecommendationItemDto::isDemotedByUnseen)
+            case "freshness" -> Comparator.comparing(RecommendationItemDto::isOrphanedTrack)
+                    .thenComparing(RecommendationItemDto::isDemotedByUnseen)
                     .thenComparing(it -> it.getPreScreen() != null && it.getPreScreen().isVetoTriggered())
                     .thenComparing(
                             (RecommendationItemDto it) -> extractDimensionScore(it, ScoringModels.DIM_JOB_FRESHNESS),
@@ -1688,10 +1756,12 @@ public class BossRecommendationService {
                     RecommendationItemDto::getParsedSalaryMedianK,
                     Comparator.nullsLast(Comparator.reverseOrder())
             ).thenComparing(byCreatedDesc);
-            case "ai_score" -> Comparator.comparing(
-                    (RecommendationItemDto it) -> it.getAiDeep() != null ? it.getAiDeep().getTotalScore() : null,
-                    Comparator.nullsLast(Comparator.reverseOrder())
-            ).thenComparing(byRuleScore);
+            case "ai_score" -> Comparator.comparing(RecommendationItemDto::isOrphanedTrack)
+                    .thenComparing(
+                            (RecommendationItemDto it) -> it.getAiDeep() != null ? it.getAiDeep().getTotalScore() : null,
+                            Comparator.nullsLast(Comparator.reverseOrder())
+                    )
+                    .thenComparing(byRuleScore);
             case "deadline" -> {
                 LocalDateTime refNow = LocalDateTime.now();
                 yield Comparator

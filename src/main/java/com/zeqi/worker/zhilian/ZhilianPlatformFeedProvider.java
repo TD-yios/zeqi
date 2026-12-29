@@ -412,7 +412,8 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
     }
 
     public static ExpectationSnapshot parseExpectationResponse(CapturedJson payload) {
-        if (!PlatformWebReadUtils.isAllowedHost(payload.url(), List.of(DOMAIN))) return null;
+        if (payload == null || !PlatformWebReadUtils.isAllowedHost(payload.url(), List.of(DOMAIN))) return null;
+        if (ZhilianPlatformResumeProvider.isZhilianResumeNoiseUrl(payload.url())) return null;
         return parseExpectationSnapshot(payload.body(), payload.url(), PlatformFeedSnapshots.isExpectationListUrl(payload.url(), DOMAIN));
     }
 
@@ -456,6 +457,31 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
     private static void collectExpectationArrays(JsonNode node, List<JsonNode> explicitOut, int depth) {
         if (node == null || depth > 3) return;
         if (!node.isObject()) return;
+        // [PIT-13] 智联 /c/i/resume 真实意向数组依次为 UnifiedPurpose / resolvedUnifiedPurposes / fullTimePurposeList / purpose，
+        // 优先选取首个能解析出至少 1 条有效求职意向的数组；若全无有效项则退回首个非空或空数组，保留空数组权威语义。
+        JsonNode parsedZhilianArr = null;
+        JsonNode nonEmptyZhilianArr = null;
+        JsonNode emptyZhilianArr = null;
+        for (String key : List.of("UnifiedPurpose", "resolvedUnifiedPurposes", "fullTimePurposeList", "purpose")) {
+            JsonNode arr = PlatformWebReadUtils.getFieldIgnoreCase(node, key);
+            if (arr != null && arr.isArray()) {
+                if (!arr.isEmpty()) {
+                    if (hasParsableExpectation(arr)) {
+                        parsedZhilianArr = arr;
+                        break;
+                    }
+                    if (nonEmptyZhilianArr == null) nonEmptyZhilianArr = arr;
+                } else if (emptyZhilianArr == null) {
+                    emptyZhilianArr = arr;
+                }
+            }
+        }
+        JsonNode preferredZhilianArr = parsedZhilianArr != null
+                ? parsedZhilianArr
+                : (nonEmptyZhilianArr != null ? nonEmptyZhilianArr : emptyZhilianArr);
+        if (preferredZhilianArr != null) {
+            explicitOut.add(preferredZhilianArr);
+        }
         for (String key : List.of("intentionList", "expectList", "jobExpectList", "jobIntentionList",
                 "jobExpectations", "expectations", "jobIntentions", "purposes", "expectInfoList",
                 "desiredPositions", "jobTargets", "preferredPositions", "careerIntentions", "jobIntents")) {
@@ -472,31 +498,57 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
         }
     }
 
+    private static boolean hasParsableExpectation(JsonNode arr) {
+        if (arr == null || !arr.isArray()) return false;
+        for (JsonNode item : arr) {
+            if (parseSingleExpectationNode(item) != null) return true;
+        }
+        return false;
+    }
+
     private static DetectedExpectation parseSingleExpectationNode(JsonNode node) {
         if (node == null || !node.isObject()) return null;
-        String positionName = PlatformWebReadUtils.firstText(node,
+        // [PIT-13] 优先读取智联 /c/i/resume 真实翻译字段，并跳过纯数字编码
+        String positionName = firstNonNumericText(node,
+                "pnewPreferredJobTypeTranslation", "pnewPreferredJobTypeFirstTranslation",
+                "preferredJobTypeTranslation", "preferredJobTypeFirstTranslation",
                 "positionName", "jobTitle", "jobTypeName", "expectJobName", "expectPositionName",
                 "subJobTypeName", "intentionJobName", "expectPosition", "desiredPosition", "title");
         if ((positionName == null || positionName.isBlank()) && PlatformWebReadUtils.firstArray(node, "jobTypes", "jobTypeList", "expectJobTypes") != null) {
             List<String> names = PlatformWebReadUtils.extractStringList(
                     PlatformWebReadUtils.firstArray(node, "jobTypes", "jobTypeList", "expectJobTypes"),
                     "name", "label", "jobTypeName", "subJobTypeName");
-            if (!names.isEmpty()) positionName = names.getFirst();
+            for (String n : names) {
+                if (n != null && !n.matches("\\d+")) {
+                    positionName = n;
+                    break;
+                }
+            }
         }
         if (positionName == null || positionName.isBlank()) return null;
         String trimmedPos = positionName.trim();
-        if (NON_EXPECTATION_TITLES.contains(trimmedPos) || trimmedPos.length() < 2 || trimmedPos.length() > 40) {
+        if (NON_EXPECTATION_TITLES.contains(trimmedPos)
+                || isPlatformUiNoiseTitle(trimmedPos)
+                || trimmedPos.length() < 2 || trimmedPos.length() > 40) {
             return null;
         }
 
-        String expectId = PlatformWebReadUtils.firstText(node, "intentionId", "expectId", "id");
-        String positionCode = PlatformWebReadUtils.firstText(node, "jobTypeCode", "positionCode", "subJobTypeCode");
-        String cityName = PlatformWebReadUtils.firstText(node, "cityName", "workCityName", "workCity", "city", "locationName");
-        String cityCode = PlatformWebReadUtils.firstText(node, "cityCode", "cityId", "workCityCode");
-        String salaryDesc = PlatformWebReadUtils.firstText(node, "salaryDesc", "salaryName", "expectSalary", "salary");
+        String expectId = PlatformWebReadUtils.firstText(node, "intentionId", "expectId", "purposeId", "id");
+        if ("0".equals(expectId)) expectId = null;
+        String positionCode = PlatformWebReadUtils.firstText(node,
+                "pnewPreferredJobType", "preferredJobType", "jobTypeCode", "positionCode", "subJobTypeCode");
+        String cityName = firstNonNumericText(node,
+                "preferredLocationTranslation", "preferredLocationFirstTranslation", "preferredCityDistrictTranslation",
+                "cityName", "workCityName", "workCity", "city", "locationName");
+        String cityCode = PlatformWebReadUtils.firstText(node,
+                "preferredLocation", "preferredCityCode", "cityCode", "cityId", "workCityCode");
+        String salaryDesc = firstNonNumericText(node,
+                "preferredSalaryTranslation", "salaryDesc", "salaryName", "expectSalary", "salary");
 
-        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "minSalary", "salaryMin", "lowSalary");
-        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node, "maxSalary", "salaryMax", "highSalary");
+        Integer minK = PlatformWebReadUtils.parseOptionalPositiveInt(node,
+                "preferredSalaryMin", "minSalary", "salaryMin", "lowSalary");
+        Integer maxK = PlatformWebReadUtils.parseOptionalPositiveInt(node,
+                "preferredSalaryMax", "maxSalary", "salaryMax", "highSalary");
         if (minK != null && minK >= 1000) minK = Math.round(minK / 1000f);
         if (maxK != null && maxK >= 1000) maxK = Math.round(maxK / 1000f);
         if ((minK == null || maxK == null) && salaryDesc != null) {
@@ -524,6 +576,17 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                 minK,
                 maxK
         );
+    }
+
+    private static String firstNonNumericText(JsonNode node, String... keys) {
+        if (node == null || !node.isObject() || keys == null) return null;
+        for (String key : keys) {
+            String value = PlatformWebReadUtils.firstText(node, key);
+            if (value != null && !value.isBlank() && !value.matches("\\d+")) {
+                return value.trim();
+            }
+        }
+        return null;
     }
 
     public static FavoriteApiPage parseFavoriteResponse(CapturedJson payload) {
@@ -647,7 +710,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
                           .filter(s => s.length > 0 && !/^(编辑|删除|添加|新增|修改|全职|兼职|实习)$/.test(s));
                         const joined = lines.join(' | ');
                         if (!joined || joined.length < 2 || joined.length > 140 || seen.has(joined)) continue;
-                        if (/^(添加|新增|编辑|管理|全部|推荐|求职意向|在线简历|中文简历|英文简历)/.test(joined)) continue;
+                        if (/^(添加|新增|编辑|管理|全部|推荐|求职意向|求职偏好|求职期望|偏好设置|在线简历|中文简历|英文简历)/.test(joined)) continue;
                         seen.add(joined);
                         out.push(lines);
                         if (out.length >= 8) break;
@@ -728,7 +791,7 @@ public class ZhilianPlatformFeedProvider implements PlatformExpectationProvider,
         if (s == null) return false;
         String t = s.trim();
         if (t.length() < 2 || t.length() > 30) return false;
-        if (NON_EXPECTATION_TITLES.contains(t)) return false;
+        if (NON_EXPECTATION_TITLES.contains(t) || isPlatformDomChromeTitle(t)) return false;
         if (t.startsWith("请选择") || t.startsWith("请输入") || t.startsWith("请填写")
                 || t.contains("如：") || t.matches(".*\\b\\d+/\\d+\\b.*")) {
             return false;

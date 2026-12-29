@@ -1138,6 +1138,121 @@ class MultiPlatformP2BAndResumeSyncTest {
         assertTrue(nationwideSaved.getPreferredDistricts().isEmpty(), "全国模式主保存入口应清空意向商圈");
     }
 
+    @Test
+    void zhilianPit13ExpectationsParseUnifiedPurposeAndBlockPlatformUiNoise() throws Exception {
+        // 1. 智联 /c/i/resume 真实 PIT-13 结构（UnifiedPurpose / purpose + pnewPreferredJobTypeTranslation + 元转 K）
+        String realZhilianResumeJson = """
+                {
+                  "code": 200,
+                  "data": {
+                    "UnifiedPurpose": [
+                      {
+                        "purposeId": "zl_p_1",
+                        "pnewPreferredJobType": "160400",
+                        "pnewPreferredJobTypeTranslation": "运维工程师",
+                        "preferredLocation": "801",
+                        "preferredLocationTranslation": "成都",
+                        "preferredSalaryMin": 8000,
+                        "preferredSalaryMax": 12000,
+                        "preferredSalaryTranslation": "8000-12000元/月"
+                      }
+                    ],
+                    "purpose": [
+                      {
+                        "pnewPreferredJobTypeTranslation": "运维工程师",
+                        "preferredLocationTranslation": "成都"
+                      }
+                    ]
+                  }
+                }
+                """;
+        var parsedReal = ZhilianPlatformFeedProvider.parseExpectationsFromJson(realZhilianResumeJson);
+        assertEquals(1, parsedReal.size(), "应从智联 PIT-13 UnifiedPurpose 精准提取 1 条真实期望");
+        assertEquals("运维工程师", parsedReal.getFirst().positionName());
+        assertEquals("成都", parsedReal.getFirst().cityName());
+        assertEquals("801", parsedReal.getFirst().cityCode());
+        assertEquals(8, parsedReal.getFirst().salaryMinK());
+        assertEquals(12, parsedReal.getFirst().salaryMaxK());
+
+        // 1b. #08：首个数组仅含纯编码、无有效中文名时，应自动顺延至 resolvedUnifiedPurposes 拿到真实岗位名；同时放行真实职业「编辑」
+        var fallbackParsed = ZhilianPlatformFeedProvider.parseExpectationsFromJson("""
+                {
+                  "code": 200,
+                  "data": {
+                    "UnifiedPurpose": [
+                      {"pnewPreferredJobTypeTranslation": "1302"}
+                    ],
+                    "resolvedUnifiedPurposes": [
+                      {"pnewPreferredJobTypeTranslation": "编辑", "preferredLocationTranslation": "成都"}
+                    ]
+                  }
+                }
+                """);
+        assertEquals(1, fallbackParsed.size(), "首个意向数组无有效中文岗位时应顺延解析 resolvedUnifiedPurposes，并放行真实职业「编辑」");
+        assertEquals("编辑", fallbackParsed.getFirst().positionName());
+
+        // 2. 智联与 Boss DOM 解析器过滤操作按钮词（编辑/管理/求职偏好），但不误杀真实岗位「求职顾问」
+        var domFiltered = ZhilianPlatformFeedProvider.parseDomExpectationRows(List.of(
+                List.of("求职偏好"),
+                List.of("偏好设置"),
+                List.of("编辑"),
+                List.of("管理"),
+                List.of("求职顾问", "成都", "8000-12000元/月")
+        ));
+        assertEquals(1, domFiltered.size());
+        assertEquals("求职顾问", domFiltered.getFirst().positionName());
+
+        var bossParsed = com.zeqi.worker.boss.BossPlatformFeedProvider.parseExpectationsFromJson("""
+                {
+                  "code": 0,
+                  "zpData": {
+                    "expectList": [
+                      {"encryptExpectId": "e_real", "positionName": "运维工程师", "locationName": "成都", "lowSalary": 10, "highSalary": 15}
+                    ]
+                  }
+                }
+                """);
+        assertEquals(1, bossParsed.size());
+        var bossNoise = com.zeqi.worker.boss.BossPlatformFeedProvider.parseExpectationsFromJson("""
+                {
+                  "code": 0,
+                  "zpData": {
+                    "expectList": [
+                      {"encryptExpectId": "e_noise", "positionName": "求职偏好"}
+                    ]
+                  }
+                }
+                """);
+        assertTrue(bossNoise.isEmpty(), "Boss 期望解析必须过滤「求职偏好」UI 栏目词");
+
+        // 3. 中枢 PlatformExpectationService 拦截 UI 泛词建轨 + 执行时屏蔽存量脏绑定行
+        Env env = createEnv("expectation_ui_noise_guard.db");
+        int beforeTracks = env.trackService.listTrackEntities().size();
+        var noiseOnly = ExpectationDetectionResult.success(
+                "zhilian",
+                "dom",
+                List.of(new DetectedExpectation(
+                        "zhilian:求职偏好@all", "求职偏好", "求职偏好", null, null, null, null, null, null)),
+                false
+        );
+        env.expectationService.reconcileDetectedExpectations("zhilian", noiseOnly);
+        assertEquals(beforeTracks, env.trackService.listTrackEntities().size(), "仅含 UI 泛词时严禁自动建轨");
+
+        // 模拟存量库平台配置表残留「求职偏好」脏词，loadZhilianConfig 运行时必须直接过滤
+        env.jdbc.update("INSERT INTO zhilian_config (keywords, city_code, salary) VALUES ('[\"求职偏好\",\"运维工程师\"]', '0', '0')");
+        assertEquals(List.of("运维工程师"), env.zhilianService.loadZhilianConfig().getKeywords(),
+                "存量 zhilian_config 残留「求职偏好」时，运行时读取必须过滤掉但保留真实岗位词");
+
+        // 模拟存量库已残留一条「求职偏好」启用绑定，执行期读取必须将其过滤掉
+        env.jdbc.update("""
+                INSERT INTO platform_expectation_binding (
+                    platform, expect_id, expect_label, position_name, track_id, enabled, removed_on_platform, dismissed, created_at, updated_at
+                ) VALUES ('zhilian', 'zhilian:求职偏好@all', '求职偏好', '求职偏好', 1, 1, 0, 0, '2026-01-01T00:00:00', '2026-01-01T00:00:00')
+                """);
+        assertTrue(env.expectationService.listActiveBindingsForExecution("zhilian", null).isEmpty(),
+                "执行期读取自选期望时必须屏蔽存量库残留的「求职偏好」脏绑定");
+    }
+
     private static PlatformResumeProvider mockProvider(String platform, String title, String md) {
         PlatformResumeProvider p = mock(PlatformResumeProvider.class);
         when(p.supportsResumeSync(platform)).thenReturn(true);

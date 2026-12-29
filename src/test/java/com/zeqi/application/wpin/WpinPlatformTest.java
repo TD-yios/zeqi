@@ -1065,6 +1065,34 @@ class WpinPlatformTest {
                 "异常语义必须保留，不得伪装成采集成功");
     }
 
+    @Test
+    void resolveKeywordTasksFiltersPlatformUiNoiseAndPreservesRealRoleAndEmptyBrowseFallback() {
+        var trackMapper = mock(com.zeqi.application.scoring.mapper.JobTrackMapper.class);
+        var noiseTrack = new com.zeqi.application.scoring.entity.JobTrackEntity();
+        noiseTrack.setId(11L);
+        noiseTrack.setEnabled(1);
+        noiseTrack.setPlatformsJson("[\"wpin\"]");
+        noiseTrack.setSearchKeywordsJson("[\"求职偏好\",\"编辑\"]");
+        when(trackMapper.selectList(any())).thenReturn(List.of(noiseTrack));
+
+        var configMapper = mock(com.zeqi.application.wpin.mapper.WpinConfigMapper.class);
+        var cfgRow = new com.zeqi.application.wpin.entity.WpinConfigEntity();
+        cfgRow.setId(1L);
+        cfgRow.setKeywordsJson("[\"求职偏好\",\"求职意向\"]");
+        when(configMapper.selectById(1L)).thenReturn(cfgRow);
+
+        WpinService service = new WpinService(null, configMapper, trackMapper);
+        var tasks = service.resolveKeywordTasks(null);
+        assertEquals(1, tasks.size(), "外聘网应过滤「求职偏好/求职意向」并保留真实职业「编辑」");
+        assertEquals("编辑", tasks.getFirst().keyword());
+
+        // 方向与平台词全为脏词时，保留外聘网空词综合浏览兜底
+        noiseTrack.setSearchKeywordsJson("[\"求职偏好\"]");
+        var browseTasks = service.resolveKeywordTasks(null);
+        assertEquals(1, browseTasks.size());
+        assertEquals("", browseTasks.getFirst().keyword(), "外聘网关键词全被判为 UI 脏词时应保留空词综合浏览机制");
+    }
+
     private static void stubAuthenticatedTab(PlaywrightManager browser, Page page) {
         stubNavigation(page);
         when(browser.isLoggedIn(ScoringModels.PLATFORM_WPIN)).thenReturn(true);

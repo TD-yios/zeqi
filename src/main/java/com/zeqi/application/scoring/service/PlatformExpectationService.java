@@ -312,7 +312,11 @@ public class PlatformExpectationService {
             qw.eq("track_id", trackId);
         }
         List<PlatformExpectationBindingEntity> rows = bindingMapper.selectList(qw);
-        return rows != null ? rows : List.of();
+        if (rows == null || rows.isEmpty()) return List.of();
+        return rows.stream()
+                .filter(row -> row != null
+                        && !isPlatformUiNoiseTitle(firstNonBlank(row.getPositionName(), row.getExpectLabel())))
+                .toList();
     }
 
     // ==================== 探测与对账 ====================
@@ -730,6 +734,9 @@ public class PlatformExpectationService {
                 binding.getSalaryMaxK(),
                 loadTracks()
         );
+        if (createdTrack == null || createdTrack.getId() == null) {
+            throw new IllegalArgumentException("该条目属于平台界面通用文案而非有效岗位名称，无法自动创建求职方向");
+        }
 
         if (createdTrack != null && createdTrack.getId() != null) {
             boolean removed = Integer.valueOf(1).equals(binding.getRemovedOnPlatform());
@@ -755,10 +762,14 @@ public class PlatformExpectationService {
             Integer salaryMaxK,
             List<JobTrackEntity> existingTracks
     ) {
-        String baseName = firstNonBlank(positionName, expectLabel, "平台自选方向");
+        String baseName = firstNonBlank(positionName, expectLabel);
+        if (isPlatformUiNoiseTitle(baseName)) {
+            log.info("已拦截平台 UI 栏目噪声期望「{}」(platform={})，拒绝自动创建求职方向", baseName, platform);
+            return null;
+        }
         String trackName = buildUniqueTrackName(baseName, cityName, existingTracks);
         List<String> keywords = new ArrayList<>();
-        if (positionName != null && !positionName.isBlank()) {
+        if (positionName != null && !positionName.isBlank() && !isPlatformUiNoiseTitle(positionName)) {
             keywords.add(positionName.trim());
         }
 
@@ -2425,6 +2436,11 @@ public class PlatformExpectationService {
         Map<String, DetectedExpectation> map = new LinkedHashMap<>();
         for (DetectedExpectation item : items) {
             if (item == null || item.expectId() == null || item.expectId().isBlank()) continue;
+            String pos = firstNonBlank(item.positionName(), item.expectLabel());
+            if (isPlatformUiNoiseTitle(pos)) {
+                log.debug("已忽略疑似平台 UI 栏目噪声期望项: expectId={}, pos={}", item.expectId(), pos);
+                continue;
+            }
             map.putIfAbsent(item.expectId().trim(), item);
         }
         return new ArrayList<>(map.values());

@@ -896,8 +896,9 @@ public class LiepinService {
                 if (!t.isEmpty()) keywords.add(t);
             }
         }
-        config.setKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
-                .splitAndCleanTagList(keywords));
+        config.setKeywords(new ArrayList<>(com.zeqi.application.scoring.service.JobTrackService
+                .filterOutUiNoiseKeywords(com.zeqi.application.scoring.service.PreferenceProfileService
+                        .splitAndCleanTagList(keywords))));
 
         // 城市编码：支持中文名、去除“市”后缀、直接填编码，空或“不限”视为全国
         String cityCode = "";

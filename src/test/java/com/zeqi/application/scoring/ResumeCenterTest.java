@@ -2313,6 +2313,49 @@ class ResumeCenterTest {
         assertEquals(ResumeResolutionService.SOURCE_JOB_TAILORED, ownJobResolved.source());
     }
 
+    @Test
+    void localResumeParserExtractsCandidateRolesFromSyncedMarkdownAndFiltersPlatformUiNoise() {
+        ResumeParserService parser = new ResumeParserService(null, null);
+
+        // 1. 平台同步简历标准 Markdown（## 求职意向 分节列表）应精准提取岗位名，同时过滤「求职偏好」但放行「求职顾问」
+        String syncedMd = """
+                # 智联招聘在线简历
+
+                ## 基本信息
+                - 学历：本科
+                - 工作年限：4年
+                - 所在城市：成都
+
+                ## 求职意向
+                - 运维工程师 · 成都 · 8-12K
+                - 求职偏好 · 成都
+                - 编辑 · 成都 · 9-14K
+                - 求职顾问 · 成都 · 10-15K
+
+                ## 工作经历
+                ### 星云科技 · 系统运维（2022.06 - 2025.03）
+                负责 Linux 集群、Docker 与 Kubernetes 日常运维和监控告警。
+                """;
+        var res1 = parser.parse(syncedMd, false);
+        assertEquals(ResumeModels.PARSE_LOCAL_RULE, res1.parseMode());
+        assertEquals(List.of("运维工程师", "编辑", "求职顾问"), res1.draft().getSuggestedTargetRoles(),
+                "0-Key 规则解析应从「## 求职意向」分节提取候选岗位词，屏蔽 UI 泛词「求职偏好」，同时放行真实职业「编辑」与「求职顾问」");
+
+        // 2. 无求职意向分节时，回退从工作经历「### 公司 · 岗位（时间）」提取候选方向
+        String noExpectMd = """
+                # 本地简历
+
+                ## 工作经历
+                ### 成都云智科技 · Linux运维工程师（2022.06 - 2025.03）
+                负责 Prometheus 监控与容器编排自动化。
+                ### 四川网安信息 · 实施工程师（2020.07 - 2022.05）
+                负责政务项目现场部署。
+                """;
+        var res2 = parser.parse(noExpectMd, false);
+        assertEquals(List.of("Linux运维工程师", "实施工程师"), res2.draft().getSuggestedTargetRoles(),
+                "无求职意向段时应从工作经历抬头回退提取候选岗位方向");
+    }
+
     private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {
         try {
             return service.importJobSuggestion(parent, req);

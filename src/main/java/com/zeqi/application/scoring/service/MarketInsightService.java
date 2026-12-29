@@ -299,15 +299,21 @@ public class MarketInsightService {
         List<BossJobDataEntity> allJobs = loadPlatformJobs(normPlatform);
         Long effectiveTrackFilter = (trackId != null && trackId > 0) ? trackId : null;
         if (effectiveTrackFilter != null && jobTrackService != null) {
-            profile = jobTrackService.getProfileForTrack(effectiveTrackFilter);
-            long defaultTrackId = jobTrackService.resolveTrackIdOrDefault(null);
             var trackEntity = jobTrackService.getTrackEntityById(effectiveTrackFilter);
-            List<String> trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
-            allJobs = allJobs.stream()
-                    .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defaultTrackId, trackKws))
-                    .toList();
+            if (trackEntity == null) {
+                profile = resolveAllTracksProfile();
+                allJobs = Collections.emptyList();
+            } else {
+                profile = jobTrackService.getProfileForTrack(effectiveTrackFilter);
+                long defaultTrackId = jobTrackService.resolveTrackIdOrDefault(null);
+                List<String> trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
+                allJobs = allJobs.stream()
+                        .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defaultTrackId, trackKws))
+                        .toList();
+            }
         } else {
             profile = resolveAllTracksProfile();
+            allJobs = filterOutOrphanedDeletedTrackJobs(allJobs);
         }
         PreScreenSnapshotLookup preScreenLookup = loadEffectivePreScreenLookup(normPlatform, allJobs, profile, effectiveTrackFilter);
         return analyzeJobsSingleInternal(
@@ -447,15 +453,21 @@ public class MarketInsightService {
         List<BossJobDataEntity> allJobs = loadPlatformJobs(normPlatform);
         Long effectiveTrackFilter = (trackId != null && trackId > 0) ? trackId : null;
         if (effectiveTrackFilter != null && jobTrackService != null) {
-            profile = jobTrackService.getProfileForTrack(effectiveTrackFilter);
-            long defaultTrackId = jobTrackService.resolveTrackIdOrDefault(null);
             var trackEntity = jobTrackService.getTrackEntityById(effectiveTrackFilter);
-            List<String> trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
-            allJobs = allJobs.stream()
-                    .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defaultTrackId, trackKws))
-                    .toList();
+            if (trackEntity == null) {
+                profile = resolveAllTracksProfile();
+                allJobs = Collections.emptyList();
+            } else {
+                profile = jobTrackService.getProfileForTrack(effectiveTrackFilter);
+                long defaultTrackId = jobTrackService.resolveTrackIdOrDefault(null);
+                List<String> trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
+                allJobs = allJobs.stream()
+                        .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defaultTrackId, trackKws))
+                        .toList();
+            }
         } else {
             profile = resolveAllTracksProfile();
+            allJobs = filterOutOrphanedDeletedTrackJobs(allJobs);
         }
         PreScreenSnapshotLookup preScreenLookup = loadEffectivePreScreenLookup(normPlatform, allJobs, profile, effectiveTrackFilter);
         List<BossJobDataEntity> capturedJobs = new ArrayList<>();
@@ -491,25 +503,38 @@ public class MarketInsightService {
         PreferenceProfileDto profile;
         long defaultTrackId = 1L;
         List<String> trackKws = Collections.emptyList();
+        boolean missingExplicitTrack = false;
         if (effectiveTrackFilter != null && jobTrackService != null) {
-            profile = jobTrackService.getProfileForTrack(effectiveTrackFilter);
-            defaultTrackId = jobTrackService.resolveTrackIdOrDefault(null);
             var trackEntity = jobTrackService.getTrackEntityById(effectiveTrackFilter);
-            trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
+            if (trackEntity == null) {
+                missingExplicitTrack = true;
+                profile = resolveAllTracksProfile();
+            } else {
+                profile = jobTrackService.getProfileForTrack(effectiveTrackFilter);
+                defaultTrackId = jobTrackService.resolveTrackIdOrDefault(null);
+                trackKws = JobTrackService.resolveTrackKeywords(trackEntity, profile);
+            }
         } else {
             profile = resolveAllTracksProfile();
         }
 
+        Set<Long> validTrackIds = (effectiveTrackFilter == null && jobTrackService != null)
+                ? jobTrackService.trackKeywordsById().keySet()
+                : Collections.emptySet();
         Map<String, List<BossJobDataEntity>> jobsByPlatform = new LinkedHashMap<>();
         Map<String, String> compositeGrades = new HashMap<>();
         Map<String, Double> compositeScores = new HashMap<>();
         for (String pf : targetPlatforms) {
-            List<BossJobDataEntity> pfJobs = loadPlatformJobs(pf);
-            if (effectiveTrackFilter != null && jobTrackService != null) {
+            List<BossJobDataEntity> pfJobs = missingExplicitTrack ? Collections.emptyList() : loadPlatformJobs(pf);
+            if (!missingExplicitTrack && effectiveTrackFilter != null && jobTrackService != null) {
                 final long defTid = defaultTrackId;
                 final List<String> kws = trackKws;
                 pfJobs = pfJobs.stream()
                         .filter(j -> JobTrackService.jobBelongsToTrack(j, effectiveTrackFilter, defTid, kws))
+                        .toList();
+            } else if (!missingExplicitTrack && !validTrackIds.isEmpty()) {
+                pfJobs = pfJobs.stream()
+                        .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, validTrackIds))
                         .toList();
             }
             jobsByPlatform.put(pf, pfJobs);
@@ -2166,6 +2191,19 @@ public class MarketInsightService {
             return aggregated;
         }
         return preferenceProfileService != null ? preferenceProfileService.getOrCreateActiveProfile() : null;
+    }
+
+    private List<BossJobDataEntity> filterOutOrphanedDeletedTrackJobs(List<BossJobDataEntity> jobs) {
+        if (jobTrackService == null || jobs == null || jobs.isEmpty()) {
+            return jobs;
+        }
+        Set<Long> validTrackIds = jobTrackService.trackKeywordsById().keySet();
+        if (validTrackIds.isEmpty()) {
+            return jobs;
+        }
+        return jobs.stream()
+                .filter(j -> !JobTrackService.isOrphanedDeletedTrackJob(j, validTrackIds))
+                .toList();
     }
 
     private PreScreenSnapshotLookup loadEffectivePreScreenLookup(

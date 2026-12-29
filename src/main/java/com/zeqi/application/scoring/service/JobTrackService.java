@@ -116,6 +116,9 @@ public class JobTrackService {
     @Autowired(required = false)
     private com.zeqi.application.service.ConfigService configService;
 
+    @Autowired(required = false)
+    private PendingQueueCountService pendingQueueCountService;
+
     /**
      * 央国企招聘（soe）默认继承已有已启用的求职岗位，保持与商业四平台一致的操作惯性；
      * 一旦用户在央国企「参与采集」中显式保存过选择，即严格按用户自定义配置生效。
@@ -1013,6 +1016,9 @@ public class JobTrackService {
                     return nextDefault;
                 }
         );
+        if (pendingQueueCountService != null) {
+            pendingQueueCountService.invalidateAll();
+        }
     }
 
     /**
@@ -1286,8 +1292,8 @@ public class JobTrackService {
         BossConfig copy = new BossConfig();
         copy.setDebugger(base.getDebugger());
         copy.setSayHi(base.getSayHi());
-        List<String> trackKeywords = resolveTrackKeywords(track, profile);
-        copy.setKeywords(!trackKeywords.isEmpty() ? trackKeywords : base.getKeywords());
+        List<String> trackKeywords = resolveRuntimeKeywords(track, profile, base.getKeywords());
+        copy.setKeywords(trackKeywords);
 
         // 1. 城市编码（按 boss_option 字典转为真实编码；显式填写的城市未命中字典时退回全国纯采集并强制关闭自动打招呼，绝不静默沿用旧城市）
         String rawBossCity = profile != null ? profile.getHomeCity() : null;
@@ -1373,8 +1379,8 @@ public class JobTrackService {
     public LiepinConfig buildRuntimeLiepinConfig(LiepinConfig base, JobTrackEntity track, PreferenceProfileDto profile) {
         if (base == null || track == null) return base;
         LiepinConfig copy = new LiepinConfig();
-        List<String> kws = resolveTrackKeywords(track, profile);
-        copy.setKeywords(!kws.isEmpty() ? kws : base.getKeywords());
+        List<String> kws = resolveRuntimeKeywords(track, profile, base.getKeywords());
+        copy.setKeywords(kws);
 
         // 城市编码（按 liepin_option 映射为真实城市码；“全国/不限”映射为 ""；若显式配置了城市但字典未命中则退回全国并告警，绝不静默误采默认“上海”）
         String rawLpCity = profile != null ? profile.getHomeCity() : null;
@@ -1422,8 +1428,8 @@ public class JobTrackService {
     public ZhilianConfig buildRuntimeZhilianConfig(ZhilianConfig base, JobTrackEntity track, PreferenceProfileDto profile) {
         if (base == null || track == null) return base;
         ZhilianConfig copy = new ZhilianConfig();
-        List<String> kws = resolveTrackKeywords(track, profile);
-        copy.setKeywords(!kws.isEmpty() ? kws : base.getKeywords());
+        List<String> kws = resolveRuntimeKeywords(track, profile, base.getKeywords());
+        copy.setKeywords(kws);
 
         // 城市编码（按 zhilian_option 映射为真实城市码；“全国/不限”映射为 "0"；若显式配置了城市但字典未命中则退回全国并告警）
         String rawZlCity = profile != null ? profile.getHomeCity() : null;
@@ -1471,8 +1477,8 @@ public class JobTrackService {
     public Job51Config buildRuntimeJob51Config(Job51Config base, JobTrackEntity track, PreferenceProfileDto profile) {
         if (base == null || track == null) return base;
         Job51Config copy = new Job51Config();
-        List<String> kws = resolveTrackKeywords(track, profile);
-        copy.setKeywords(!kws.isEmpty() ? kws : base.getKeywords());
+        List<String> kws = resolveRuntimeKeywords(track, profile, base.getKeywords());
+        copy.setKeywords(kws);
 
         // 地区编码列表（按 job51_option 映射为真实地区码；“全国/不限”映射为空列表；若显式配置了城市但字典未命中则退回全国并告警）
         String rawJ51City = profile != null ? profile.getHomeCity() : null;
@@ -1651,12 +1657,45 @@ public class JobTrackService {
     }
 
     public static List<String> resolveTrackKeywords(JobTrackEntity track, PreferenceProfileDto profile) {
-        List<String> kws = cleanKeywords(parseStringList(track != null ? track.getSearchKeywordsJson() : null));
+        List<String> kws = filterOutUiNoiseKeywords(cleanKeywords(parseStringList(track != null ? track.getSearchKeywordsJson() : null)));
         if (!kws.isEmpty()) return kws;
         if (profile != null && profile.getTargetRoles() != null && !profile.getTargetRoles().isEmpty()) {
-            return cleanKeywords(profile.getTargetRoles());
+            return filterOutUiNoiseKeywords(cleanKeywords(profile.getTargetRoles()));
         }
         return Collections.emptyList();
+    }
+
+    /**
+     * 解析单轨道运行时搜索词：
+     * - 优先取方向关键词，其次取该方向画像 targetRoles，并统一剔除「求职偏好」等明确无歧义的平台 UI 栏目词；
+     * - 若用户在该方向已显式配置过词但全部被判为 UI 脏词，直接返回空列表，绝不静默回退到无关的旧平台配置词；
+     * - 仅当方向关键词与 targetRoles 原本均为空时，才兼容回退到过滤后的平台旧词。
+     */
+    public static List<String> resolveRuntimeKeywords(
+            JobTrackEntity track,
+            PreferenceProfileDto profile,
+            List<String> fallbackPlatformKeywords
+    ) {
+        List<String> rawTrackKws = cleanKeywords(parseStringList(track != null ? track.getSearchKeywordsJson() : null));
+        List<String> validTrackKws = filterOutUiNoiseKeywords(rawTrackKws);
+        if (!validTrackKws.isEmpty()) return validTrackKws;
+
+        List<String> rawProfileRoles = (profile != null && profile.getTargetRoles() != null)
+                ? cleanKeywords(profile.getTargetRoles()) : Collections.emptyList();
+        List<String> validProfileRoles = filterOutUiNoiseKeywords(rawProfileRoles);
+        if (!validProfileRoles.isEmpty()) return validProfileRoles;
+
+        if (!rawTrackKws.isEmpty() || !rawProfileRoles.isEmpty()) {
+            return Collections.emptyList();
+        }
+        return filterOutUiNoiseKeywords(cleanKeywords(fallbackPlatformKeywords));
+    }
+
+    public static List<String> filterOutUiNoiseKeywords(List<String> keywords) {
+        if (keywords == null || keywords.isEmpty()) return Collections.emptyList();
+        return keywords.stream()
+                .filter(kw -> kw != null && !com.zeqi.application.scoring.dto.PlatformExpectationModels.isPlatformUiNoiseTitle(kw))
+                .toList();
     }
 
     // ==================== track_ids_json 公共合并与解析工具 ====================
@@ -1743,6 +1782,29 @@ public class JobTrackService {
         return keywordsByTrack.keySet().stream()
                 .filter(trackId -> jobBelongsToTrack(job, trackId, defaultTrackId, keywordsByTrack.get(trackId)))
                 .toList();
+    }
+
+    /**
+     * 判断岗位是否为「已删除求职方向的历史孤儿岗」：
+     * - 岗位显式记录了 track_ids_json（非空），且其中没有任何 ID 属于当前仍存在的方向表（含停用方向 enabled=0）；
+     * - 早期无 track_ids_json 的存量老岗返回 false（仍按默认方向平滑兼容，不误杀）；
+     * - 同时命中有效方向与已删方向（如 "[1,3]"）的跨轨岗位返回 false（仍归属有效方向）。
+     */
+    public static boolean isOrphanedDeletedTrackJob(BossJobDataEntity job, Set<Long> validTrackIds) {
+        if (job == null) return false;
+        return isOrphanedDeletedTrackJob(job.getTrackIdsJson(), validTrackIds);
+    }
+
+    public static boolean isOrphanedDeletedTrackJob(String trackIdsJson, Set<Long> validTrackIds) {
+        if (validTrackIds == null || validTrackIds.isEmpty()) return false;
+        List<Long> recorded = parseTrackIds(trackIdsJson);
+        if (recorded.isEmpty()) return false;
+        for (Long id : recorded) {
+            if (validTrackIds.contains(id)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     Map<Long, List<String>> trackKeywordsById() {
