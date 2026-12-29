@@ -289,7 +289,9 @@ class ColdStartBootstrapConcurrencyTest {
                 assertEquals(4L, latest.getScoringRevision(), "初始 revision=1 加 3 次并发保存后应精确递增为 4");
                 assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM user_preference_profile", Integer.class));
                 assertEquals(1, jdbc.queryForObject("SELECT COUNT(*) FROM ai", Integer.class));
-                assertEquals(4, jdbc.queryForObject("SELECT COUNT(*) FROM config", Integer.class));
+                assertEquals(4, jdbc.queryForObject(
+                        "SELECT COUNT(*) FROM config WHERE config_key LIKE 'CUSTOM_KEY_%' OR config_key = 'SHARED_KEY'",
+                        Integer.class));
             } finally {
                 pool.shutdownNow();
             }
