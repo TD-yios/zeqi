@@ -123,6 +123,9 @@ public class AiGatewayMirrorStore {
         String now = nowIso();
         if (primary != null) {
             if (changedKeys.containsKey(KEY_BASE_URL)) {
+                if (!sameGatewayOrigin(primary.getBaseUrl(), baseUrl)) {
+                    primary.setExtraParamsJson(stripCustomHeadersFromExtraJson(primary.getExtraParamsJson()));
+                }
                 primary.setBaseUrl(baseUrl);
             }
             if (changedKeys.containsKey(KEY_API_KEY)) {
@@ -646,6 +649,44 @@ public class AiGatewayMirrorStore {
             return host != null ? host.toLowerCase(Locale.ROOT) : "";
         } catch (Exception ignored) {
             return "";
+        }
+    }
+
+    private static boolean sameGatewayOrigin(String a, String b) {
+        String oa = extractGatewayOrigin(a);
+        String ob = extractGatewayOrigin(b);
+        return !oa.isEmpty() && oa.equals(ob);
+    }
+
+    private static String extractGatewayOrigin(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) return "";
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isBlank()) return "";
+            String lowerScheme = scheme.toLowerCase(Locale.ROOT);
+            int port = uri.getPort();
+            int effectivePort = port >= 0 ? port : ("https".equals(lowerScheme) ? 443 : ("http".equals(lowerScheme) ? 80 : -1));
+            return lowerScheme + "://" + host.toLowerCase(Locale.ROOT) + ":" + effectivePort;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static String stripCustomHeadersFromExtraJson(String rawExtraJson) {
+        if (rawExtraJson == null || rawExtraJson.isBlank()) return "{}";
+        try {
+            Map<String, Object> extra = MAPPER.readValue(rawExtraJson, Map.class);
+            if (extra == null || !extra.containsKey("customHeaders")) {
+                return rawExtraJson;
+            }
+            Map<String, Object> copy = new LinkedHashMap<>(extra);
+            copy.remove("customHeaders");
+            return writeJsonQuietly(copy, "{}");
+        } catch (Exception ignored) {
+            return "{}";
         }
     }
 

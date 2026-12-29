@@ -660,6 +660,54 @@ class AiGatewayMirrorStoreAndRoutingTest {
                 "超过 20 项自定义请求头必须被拒绝");
     }
 
+    @Test
+    void legacyConfigCrossOriginUpdateClearsPrimaryCustomHeadersButPreservesOtherExtraFields() {
+        Map<String, String> headers = Map.of(
+                "x-opencode-session", "sess-legacy-secret-7788",
+                "X-Title", "ZeQi"
+        );
+        routeResolver.saveProvider(SaveProviderRequest.builder()
+                .name("OpenRouter 渠道")
+                .protocol("OPENAI_COMPAT")
+                .baseUrl("https://openrouter.ai/api/v1")
+                .apiKeyAction("REPLACE")
+                .apiKey("sk-or-origin-a-12345")
+                .defaultModel("openai/gpt-4o-mini")
+                .proxyMode("DIRECT")
+                .modelMetaOverrides(Map.of("openai/gpt-4o-mini", ModelMetaOverride.builder()
+                        .inputPricePer1m(0.15).outputPricePer1m(0.60).currency("USD").build()))
+                .customHeaders(headers)
+                .primary(true)
+                .build());
+
+        // 同 Origin 通过旧配置改模型：保留自定义请求头
+        configService.batchUpdateConfigs(Map.of(
+                "BASE_URL", "https://openrouter.ai/api/v1",
+                "MODEL", "openai/gpt-4o"
+        ));
+        ResolvedAiTarget sameOriginTarget = routeResolver.resolve(AiScene.QUICK_ASSIST).orElseThrow().primary();
+        assertEquals(headers, sameOriginTarget.customHeaders(), "同 Origin 旧接口更新应保留自定义请求头");
+
+        // 跨 Origin 通过旧配置切网关：必须清空旧自定义头，同时保留 modelMetaOverrides
+        configService.batchUpdateConfigs(Map.of(
+                "BASE_URL", "https://api.deepseek.com/v1",
+                "API_KEY", "sk-deepseek-origin-b-67890",
+                "MODEL", "deepseek-chat"
+        ));
+        ResolvedAiTarget crossOriginTarget = routeResolver.resolve(AiScene.QUICK_ASSIST).orElseThrow().primary();
+        assertEquals("https://api.deepseek.com/v1", crossOriginTarget.baseUrl());
+        assertTrue(crossOriginTarget.customHeaders().isEmpty(),
+                "旧接口跨 Origin 切换 BASE_URL 时必须清空原网关自定义请求头，严禁跨域名串漏");
+
+        ProviderSummaryDto summary = routeResolver.listProviderSummaries().stream()
+                .filter(ProviderSummaryDto::isPrimary)
+                .findFirst()
+                .orElseThrow();
+        assertTrue(summary.getCustomHeaders().isEmpty());
+        assertNotNull(summary.getModelMetaOverrides().get("openai/gpt-4o-mini"),
+                "清理 customHeaders 时应保留 extraParamsJson 中的其他无关配置");
+    }
+
     private void insertLegacyConfig(String key, String value) {
         ConfigEntity e = new ConfigEntity();
         e.setConfigKey(key);

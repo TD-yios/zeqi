@@ -599,12 +599,17 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
     kind: 'test' | 'models',
     setBusy: (b: boolean) => void,
     setNotice: (n: { ok: boolean; text: string } | null) => void,
-    applyModels: (models: string[]) => void
+    applyModels: (models: string[]) => void,
+    onOriginUsed?: (origin: string) => void
   ) => {
     const headersCheck = buildCustomHeadersPayload(targetDraft.customHeaders)
     if (!headersCheck.ok) {
       setNotice({ ok: false, text: headersCheck.error })
       return
+    }
+    const probeOrigin = gatewayOrigin(targetDraft.baseUrl)
+    if (probeOrigin && hasAnyCustomHeader(targetDraft.customHeaders)) {
+      onOriginUsed?.(probeOrigin)
     }
     setBusy(true)
     setNotice(null)
@@ -1138,8 +1143,6 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                           apiKeyAction: leavingOllama ? 'REPLACE' : prev.apiKeyAction,
                           capabilities: leavingOllama ? { ...prev.capabilities, isFreeOrLocal: false } : prev.capabilities,
                           keySourceOrigin: resolveDraftKeySourceOrigin(nextUrl, prev.apiKey, prev.apiKey, prev.keySourceOrigin),
-                          customHeadersSourceOrigin:
-                            prev.customHeadersSourceOrigin ?? (hasAnyCustomHeader(prev.customHeaders) ? gatewayOrigin(nextUrl) : null),
                         }
                       })
                     }}
@@ -1612,8 +1615,6 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                             : prev.apiKeyAction,
                           capabilities: leavingOllama ? { ...prev.capabilities, isFreeOrLocal: false } : prev.capabilities,
                           keySourceOrigin: resolveDraftKeySourceOrigin(nextUrl, prev.apiKey, prev.apiKey, prev.keySourceOrigin),
-                          customHeadersSourceOrigin:
-                            prev.customHeadersSourceOrigin ?? (hasAnyCustomHeader(prev.customHeaders) ? gatewayOrigin(nextUrl) : null),
                         }
                       })
                     }}
@@ -1657,7 +1658,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                     <span className="inline-flex items-center gap-1.5">
                       <AlertTriangle className="h-4 w-4 shrink-0" />
                       <span>
-                        网关地址已改为 {drawerDraftOrigin}，当前仍带有 {draft.customHeaders.filter((r) => r.key.trim() || r.value.trim()).length} 项原地址自定义请求头。为防旧网关凭据串漏，建议清空后再保存。
+                        网关地址已改为 <span className="privacy-mask">{drawerDraftOrigin}</span>，当前仍带有 {draft.customHeaders.filter((r) => r.key.trim() || r.value.trim()).length} 项原地址自定义请求头。为防旧网关凭据串漏，建议清空后再保存。
                       </span>
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
@@ -1791,13 +1792,25 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                         type="button"
                         disabled={drawerFetchingModels || !draft.baseUrl.trim() || drawerBlockedByOrigin}
                         onClick={() =>
-                          void probeDraft(draft, 'models', setDrawerFetchingModels, setDrawerNotice, (ids) => {
-                            setDraft((prev) => ({
-                              ...prev,
-                              cachedModels: ids,
-                              defaultModel: prev.defaultModel.trim() || ids[0] || '',
-                            }))
-                          })
+                          void probeDraft(
+                            draft,
+                            'models',
+                            setDrawerFetchingModels,
+                            setDrawerNotice,
+                            (ids) => {
+                              setDraft((prev) => ({
+                                ...prev,
+                                cachedModels: ids,
+                                defaultModel: prev.defaultModel.trim() || ids[0] || '',
+                              }))
+                            },
+                            (origin) => {
+                              setDraft((prev) => ({
+                                ...prev,
+                                customHeadersSourceOrigin: prev.customHeadersSourceOrigin ?? origin,
+                              }))
+                            }
+                          )
                         }
                         className="text-[11px] font-medium text-primary hover:underline disabled:opacity-40"
                       >
@@ -1993,14 +2006,14 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                                     ...prev,
                                     customHeaders: nextRows,
                                     customHeadersSourceOrigin: nonEmpty ? (prev.customHeadersSourceOrigin ?? curOrigin) : null,
-                                    confirmedCustomHeadersOrigin: nonEmpty ? prev.confirmedCustomHeadersOrigin : null,
+                                    confirmedCustomHeadersOrigin: null,
                                   }
                                 })
                                 setDrawerNotice(null)
                               }}
                               placeholder={idx === 0 ? '如 HTTP-Referer / User-Agent' : 'Header 名称'}
                               aria-label={`自定义请求头名称 ${idx + 1}`}
-                              className="h-8 w-[42%] text-xs font-mono"
+                              className="h-8 w-[42%] text-xs font-mono privacy-mask"
                             />
                             <Input
                               type="text"
@@ -2019,7 +2032,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                                     ...prev,
                                     customHeaders: nextRows,
                                     customHeadersSourceOrigin: nonEmpty ? (prev.customHeadersSourceOrigin ?? curOrigin) : null,
-                                    confirmedCustomHeadersOrigin: nonEmpty ? prev.confirmedCustomHeadersOrigin : null,
+                                    confirmedCustomHeadersOrigin: null,
                                   }
                                 })
                                 setDrawerNotice(null)
@@ -2098,7 +2111,14 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                   variant="outline"
                   size="sm"
                   disabled={drawerTesting || drawerSaving || drawerBlockedByOrigin || !draft.baseUrl.trim() || !draft.defaultModel.trim()}
-                  onClick={() => void probeDraft(draft, 'test', setDrawerTesting, setDrawerNotice, () => {})}
+                  onClick={() =>
+                    void probeDraft(draft, 'test', setDrawerTesting, setDrawerNotice, () => {}, (origin) => {
+                      setDraft((prev) => ({
+                        ...prev,
+                        customHeadersSourceOrigin: prev.customHeadersSourceOrigin ?? origin,
+                      }))
+                    })
+                  }
                   className="h-8 text-xs"
                 >
                   {drawerTesting ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Zap className="mr-1.5 h-3.5 w-3.5" />}

@@ -180,4 +180,71 @@ class AiServiceBodyTimeoutTest {
             executor.shutdownNow();
         }
     }
+
+    @Test
+    void visionAndNativeWebSearchRedactCustomHeadersAndBearerTokensOnError() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        ExecutorService executor = Executors.newCachedThreadPool();
+        server.setExecutor(executor);
+        byte[] errBody = ("{\"error\":{\"code\":\"forbidden\",\"message\":\"rejected token cf-secret-7788 and session sess-secret-9988 for sk-demo-key\"}}")
+                .getBytes(StandardCharsets.UTF_8);
+        server.createContext("/v1/responses", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(403, errBody.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(errBody);
+            }
+        });
+        server.createContext("/v1/chat/completions", exchange -> {
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(403, errBody.length);
+            try (OutputStream os = exchange.getResponseBody()) {
+                os.write(errBody);
+            }
+        });
+        server.start();
+
+        try {
+            int port = server.getAddress().getPort();
+            String baseUrl = "http://127.0.0.1:" + port + "/v1";
+            Map<String, String> customHeaders = new LinkedHashMap<>();
+            customHeaders.put("cf-aig-authorization", "Bearer cf-secret-7788");
+            customHeaders.put("x-opencode-session", "sess-secret-9988");
+
+            ResolvedAiTarget target = new ResolvedAiTarget(
+                    "p_custom", "Custom Gateway", AiProtocol.OPENAI_COMPAT, baseUrl, "sk-demo-key",
+                    "demo-model", ProxyDirective.direct(), null, ProviderCapabilities.empty(),
+                    null, null, "CNY", customHeaders
+            );
+            AiService ai = new AiService(mock(ConfigService.class), null);
+
+            // 1. 原生联网 403 回显敏感头值（含 Bearer 裸 token）必须脱敏
+            AiService.AiChatResult searchRes = ai.sendWebSearchCompletionWithDirective(
+                    target.baseUrl(), target.apiKey(), target.model(),
+                    target.proxyDirective(), target.reasoningEffort(),
+                    "sys", "user", 15, null, true, target.customHeaders()
+            );
+            assertFalse(searchRes.webSearchApplied());
+            assertNotNull(searchRes.webSearchFailure());
+            String searchErr = searchRes.webSearchFailure().providerErrorMessage();
+            assertFalse(searchErr.contains("cf-secret-7788"), "原生联网报错严禁泄露 Bearer 裸 token: " + searchErr);
+            assertFalse(searchErr.contains("sess-secret-9988"), "原生联网报错严禁泄露会话自定义头: " + searchErr);
+            assertFalse(searchErr.contains("sk-demo-key"), "原生联网报错严禁泄露 API Key: " + searchErr);
+            assertTrue(searchErr.contains("[已隐藏自定义头]"));
+
+            // 2. AI 识图 403 回显敏感头值必须脱敏
+            long deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(15);
+            AiService.AiInvocationException visionEx = assertThrows(AiService.AiInvocationException.class,
+                    () -> ai.sendVisionCompletionWithTarget(
+                            target, "sys", "user", List.of("data:image/png;base64,AA=="), 15, deadlineNanos));
+            String visionErr = visionEx.getMessage();
+            assertFalse(visionErr.contains("cf-secret-7788"), "识图报错严禁泄露 Bearer 裸 token: " + visionErr);
+            assertFalse(visionErr.contains("sess-secret-9988"), "识图报错严禁泄露会话自定义头: " + visionErr);
+            assertFalse(visionErr.contains("sk-demo-key"), "识图报错严禁泄露 API Key: " + visionErr);
+            assertTrue(visionErr.contains("[已隐藏自定义头]"));
+        } finally {
+            server.stop(0);
+            executor.shutdownNow();
+        }
+    }
 }

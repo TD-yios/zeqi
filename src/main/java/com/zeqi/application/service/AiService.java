@@ -451,8 +451,10 @@ public class AiService {
                     failures.add(new NativeWebSearchFailure(dialect, lastEndpoint, -1, "", "", NativeWebSearchFailure.KIND_INTERRUPTED));
                     break;
                 }
-                log.warn("模型原生联网协议调用异常 (dialect={}, model={}): {}", dialect, trimmedModel, e.getMessage());
-                NativeWebSearchFailure classified = classifyNativeSearchException(dialect, lastEndpoint, trimmedKey, e);
+                log.warn("模型原生联网协议调用异常 (dialect={}, model={}): {}", dialect, trimmedModel,
+                        sanitizeDiagnosticText(e.getMessage(), trimmedKey, customHeaders, 200));
+                NativeWebSearchFailure classified = classifyNativeSearchException(
+                        dialect, lastEndpoint, trimmedKey, customHeaders, e);
                 failures.add(classified);
                 if (isRetryableWebSearchFailure(classified)) {
                     log.warn("模型原生联网命中可重试异常(status={}, kind={})，立即早退交由外层单跳兜底: dialect={}, model={}",
@@ -618,6 +620,7 @@ public class AiService {
             NativeWebSearchDialect dialect,
             String endpoint,
             String apiKey,
+            Map<String, String> customHeaders,
             RawJsonResponse resp,
             boolean isResponses,
             String model,
@@ -637,8 +640,8 @@ public class AiService {
                     dialect, endpoint, 200, "", "", NativeWebSearchFailure.KIND_NO_SEARCH_TRIGGERED));
         }
         log.warn("{}返回非 200 (status={}, endpoint={}): {}",
-                logLabel, resp.statusCode(), endpoint, truncate(resp.body(), 320));
-        return DialectAttempt.failed(buildHttpFailure(dialect, endpoint, apiKey, resp.statusCode(), resp.body()));
+                logLabel, resp.statusCode(), endpoint, sanitizeDiagnosticText(resp.body(), apiKey, customHeaders, 320));
+        return DialectAttempt.failed(buildHttpFailure(dialect, endpoint, apiKey, customHeaders, resp.statusCode(), resp.body()));
     }
 
     private DialectAttempt executeOpenAiResponsesWebSearch(
@@ -668,7 +671,7 @@ public class AiService {
                 appliedEffort = null;
             }
         }
-        return finalizeNativeSearchAttempt(NativeWebSearchDialect.OPENAI_RESPONSES, endpoint, apiKey, resp,
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.OPENAI_RESPONSES, endpoint, apiKey, customHeaders, resp,
                 true, model, startMs, appliedEffort, "Responses 原生联网接口未启用或");
     }
 
@@ -702,7 +705,7 @@ public class AiService {
                 resp = retryResp;
             }
         }
-        return finalizeNativeSearchAttempt(NativeWebSearchDialect.DASHSCOPE_NATIVE, endpoint, apiKey, resp,
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.DASHSCOPE_NATIVE, endpoint, apiKey, customHeaders, resp,
                 false, model, startMs, null, "阿里云百炼原生联网接口");
     }
 
@@ -730,7 +733,7 @@ public class AiService {
                 resp = retryResp;
             }
         }
-        return finalizeNativeSearchAttempt(NativeWebSearchDialect.ZHIPU_CHAT, endpoint, apiKey, resp,
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.ZHIPU_CHAT, endpoint, apiKey, customHeaders, resp,
                 false, model, startMs, null, "智谱 GLM 原生联网接口");
     }
 
@@ -758,7 +761,7 @@ public class AiService {
                 resp = retryResp;
             }
         }
-        return finalizeNativeSearchAttempt(NativeWebSearchDialect.HUNYUAN_CHAT, endpoint, apiKey, resp,
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.HUNYUAN_CHAT, endpoint, apiKey, customHeaders, resp,
                 false, model, startMs, null, "腾讯混元原生联网接口");
     }
 
@@ -786,7 +789,7 @@ public class AiService {
                 resp = retryResp;
             }
         }
-        return finalizeNativeSearchAttempt(NativeWebSearchDialect.QIANFAN_CHAT, endpoint, apiKey, resp,
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.QIANFAN_CHAT, endpoint, apiKey, customHeaders, resp,
                 false, model, startMs, null, "百度千帆原生联网接口");
     }
 
@@ -814,7 +817,7 @@ public class AiService {
                 resp = retryResp;
             }
         }
-        return finalizeNativeSearchAttempt(NativeWebSearchDialect.OPENROUTER_CHAT, endpoint, apiKey, resp,
+        return finalizeNativeSearchAttempt(NativeWebSearchDialect.OPENROUTER_CHAT, endpoint, apiKey, customHeaders, resp,
                 false, model, startMs, null, "OpenRouter 原生联网接口");
     }
 
@@ -827,6 +830,7 @@ public class AiService {
             NativeWebSearchDialect dialect,
             String endpoint,
             String apiKey,
+            Map<String, String> customHeaders,
             int statusCode,
             String rawBody
     ) {
@@ -865,8 +869,8 @@ public class AiService {
                 dialect,
                 endpoint != null ? endpoint : "",
                 statusCode,
-                sanitizeDiagnosticText(errorCode, apiKey, 40),
-                sanitizeDiagnosticText(errorMessage, apiKey, 160),
+                sanitizeDiagnosticText(errorCode, apiKey, customHeaders, 40),
+                sanitizeDiagnosticText(errorMessage, apiKey, customHeaders, 160),
                 NativeWebSearchFailure.KIND_HTTP_ERROR
         );
     }
@@ -875,6 +879,7 @@ public class AiService {
             NativeWebSearchDialect dialect,
             String endpoint,
             String apiKey,
+            Map<String, String> customHeaders,
             Exception e
     ) {
         String kind;
@@ -896,7 +901,7 @@ public class AiService {
                 endpoint != null ? endpoint : "",
                 -1,
                 "",
-                sanitizeDiagnosticText(msg, apiKey, 160),
+                sanitizeDiagnosticText(msg, apiKey, customHeaders, 160),
                 kind
         );
     }
@@ -956,7 +961,7 @@ public class AiService {
         return sanitizeDiagnosticText(raw, apiKey, Map.of(), maxLen);
     }
 
-    static String sanitizeDiagnosticText(String raw, String apiKey, Map<String, String> customHeaders, int maxLen) {
+    public static String sanitizeDiagnosticText(String raw, String apiKey, Map<String, String> customHeaders, int maxLen) {
         if (raw == null || raw.isBlank()) return "";
         String cleaned = raw.trim();
         if (cleaned.startsWith("<")) {
@@ -966,6 +971,7 @@ public class AiService {
             cleaned = cleaned.replace(apiKey.trim(), "[已隐藏密钥]");
         }
         if (customHeaders != null && !customHeaders.isEmpty()) {
+            List<String> sensitiveValues = new ArrayList<>();
             for (Map.Entry<String, String> entry : customHeaders.entrySet()) {
                 String k = entry.getKey() == null ? "" : entry.getKey().trim();
                 String v = entry.getValue() == null ? "" : entry.getValue().trim();
@@ -973,8 +979,22 @@ public class AiService {
                 boolean sensitiveName = SENSITIVE_CUSTOM_HEADER_NAME.matcher(k).find();
                 boolean longOpaqueValue = v.length() >= 16 && !v.startsWith("http://") && !v.startsWith("https://");
                 if ((sensitiveName && v.length() >= 4) || longOpaqueValue) {
-                    cleaned = cleaned.replace(v, "[已隐藏自定义头]");
+                    sensitiveValues.add(v);
+                    if (sensitiveName) {
+                        String lowerVal = v.toLowerCase(Locale.ROOT);
+                        if (lowerVal.startsWith("bearer ") && v.length() >= 11) {
+                            String bare = v.substring(7).trim();
+                            if (bare.length() >= 4) sensitiveValues.add(bare);
+                        } else if (lowerVal.startsWith("basic ") && v.length() >= 10) {
+                            String bare = v.substring(6).trim();
+                            if (bare.length() >= 4) sensitiveValues.add(bare);
+                        }
+                    }
                 }
+            }
+            sensitiveValues.sort(Comparator.comparingInt(String::length).reversed());
+            for (String secret : sensitiveValues) {
+                cleaned = cleaned.replace(secret, "[已隐藏自定义头]");
             }
         }
         cleaned = SECRET_REDACT_PATTERN.matcher(cleaned).replaceAll("[已隐藏密钥]");
@@ -1323,7 +1343,7 @@ public class AiService {
         return executeVisionWithSceneFallback(route, systemPrompt, userPrompt, imageDataUrls, effectiveTimeout);
     }
 
-    private AiChatResult sendVisionCompletionWithTarget(
+    AiChatResult sendVisionCompletionWithTarget(
             ResolvedAiTarget target,
             String systemPrompt,
             String userPrompt,
@@ -1358,7 +1378,7 @@ public class AiService {
             int status = resp.statusCode();
             String errBody = resp.body();
             if (isRetryableHttpStatus(status)) {
-                throw buildHttpInvocationException(status, errBody, apiKey, target.providerId(), model, "AI 识图请求失败");
+                throw buildHttpInvocationException(status, errBody, apiKey, target.customHeaders(), target.providerId(), model, "AI 识图请求失败");
             }
 
             if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
@@ -1375,7 +1395,7 @@ public class AiService {
                 status = fbResp.statusCode();
                 errBody = fbResp.body();
                 if (isRetryableHttpStatus(status)) {
-                    throw buildHttpInvocationException(status, errBody, apiKey, target.providerId(), model, "AI 识图请求失败");
+                    throw buildHttpInvocationException(status, errBody, apiKey, target.customHeaders(), target.providerId(), model, "AI 识图请求失败");
                 }
             }
 
@@ -1385,12 +1405,13 @@ public class AiService {
                 throw new IllegalStateException("当前模型（" + model
                         + "）暂不支持识图。截图仍可正常本地存档，如需自动识图请切换多模态模型（如 GPT-4o / Gemini / Claude / Qwen-VL）。");
             }
-            throw buildHttpInvocationException(status, errBody, apiKey, target.providerId(), model, "AI 识图请求失败");
+            throw buildHttpInvocationException(status, errBody, apiKey, target.customHeaders(), target.providerId(), model, "AI 识图请求失败");
         } catch (AiInvocationException | IllegalStateException | IllegalArgumentException e) {
             throw e;
         } catch (Exception e) {
-            log.warn("AI 识图调用异常 (model={}): {}", model, sanitizeDiagnosticText(e.getMessage(), apiKey, 200));
-            throw classifyExceptionToInvocation(e, apiKey, target.providerId(), model, "AI 识图调用失败");
+            log.warn("AI 识图调用异常 (model={}): {}", model,
+                    sanitizeDiagnosticText(e.getMessage(), apiKey, target.customHeaders(), 200));
+            throw classifyExceptionToInvocation(e, apiKey, target.customHeaders(), target.providerId(), model, "AI 识图调用失败");
         }
     }
 
@@ -1738,7 +1759,7 @@ public class AiService {
         } catch (Exception e) {
             log.error("调用 AI 服务异常 (model={}, endpoint={}): {}", model, primaryEndpoint,
                     sanitizeDiagnosticText(e.getMessage(), trimmedKey, customHeaders, 240));
-            throw classifyExceptionToInvocation(e, trimmedKey, providerId, model.trim(), "AI请求失败");
+            throw classifyExceptionToInvocation(e, trimmedKey, customHeaders, providerId, model.trim(), "AI请求失败");
         }
     }
 
@@ -2979,6 +3000,17 @@ public class AiService {
             String model,
             String prefix
     ) {
+        return classifyExceptionToInvocation(e, apiKey, Map.of(), providerId, model, prefix);
+    }
+
+    private static AiInvocationException classifyExceptionToInvocation(
+            Exception e,
+            String apiKey,
+            Map<String, String> customHeaders,
+            String providerId,
+            String model,
+            String prefix
+    ) {
         if (e instanceof AiInvocationException aie) {
             return aie;
         }
@@ -2989,15 +3021,15 @@ public class AiService {
         }
         if (hasCauseOfType(e, HttpTimeoutException.class, SocketTimeoutException.class, TimeoutException.class)) {
             return new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
-                    prefix + "：请求超时（" + sanitizeDiagnosticText(e.getMessage(), apiKey, 180) + "）", e);
+                    prefix + "：请求超时（" + sanitizeDiagnosticText(e.getMessage(), apiKey, customHeaders, 180) + "）", e);
         }
         if (hasCauseOfType(e, UnknownHostException.class, ConnectException.class, NoRouteToHostException.class,
                 SSLHandshakeException.class, IOException.class)) {
             return new AiInvocationException(-1, "NETWORK_ERROR", true, false, providerId, model,
-                    prefix + "：网络连接失败（" + sanitizeDiagnosticText(e.getMessage(), apiKey, 180) + "）", e);
+                    prefix + "：网络连接失败（" + sanitizeDiagnosticText(e.getMessage(), apiKey, customHeaders, 180) + "）", e);
         }
         return new AiInvocationException(-1, "UNKNOWN", false, false, providerId, model,
-                prefix + "：" + sanitizeDiagnosticText(e.getMessage(), apiKey, 240), e);
+                prefix + "：" + sanitizeDiagnosticText(e.getMessage(), apiKey, customHeaders, 240), e);
     }
 
     public record GatewayConfig(String baseUrl, String apiKey, String model) {

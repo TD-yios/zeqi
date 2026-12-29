@@ -266,7 +266,8 @@ public class WebSearchService {
         } catch (Exception e) {
             resp.put("success", false);
             resp.put("provider", PROVIDER_LLM_NATIVE);
-            resp.put("message", "模型原生联网测试失败：" + truncate(e.getMessage(), 200));
+            resp.put("message", "模型原生联网测试失败："
+                    + AiService.sanitizeDiagnosticText(e.getMessage(), target.apiKey(), target.customHeaders(), 200));
             return resp;
         }
     }
