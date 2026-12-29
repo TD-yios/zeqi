@@ -556,20 +556,31 @@ if ($IsFull) {
     Write-Host "`n[7/7] 轻量版开发包：跳过内置浏览器" -ForegroundColor Yellow
 }
 
-# 写入面向用户的简洁使用说明
+# 写入面向用户的简洁使用说明与新手 AI 陪跑配置手册（单源来自 front/public/ai-setup-guide.txt）
+$AiGuideFileName = '不会配置-拖给豆包或DeepSeek问.txt'
+$AiGuideSource = Join-Path $RepoRoot 'front\public\ai-setup-guide.txt'
+if (-not (Test-Path -LiteralPath $AiGuideSource -PathType Leaf)) {
+    throw "缺少新手 AI 陪跑配置手册：$AiGuideSource"
+}
+Assert-NoReparsePoint $AiGuideSource
+Copy-Item -LiteralPath $AiGuideSource -Destination (Join-Path $OutDir $AiGuideFileName) -Force
+
 $ReadmeText = @"
 择栖 ZeQi v$AppVersion — 便携桌面版使用说明
 ====================================
 
 1. 直接双击 ZeQi.exe 启动（无黑框，首次启动约 3~8 秒自动初始化本地数据库）。
-2. 关闭主窗口会最小化到右下角系统托盘，后台监控与 AI 深度研判不受影响；
+2. 首次配置有疑问或不懂大模型 API Key？
+   直接把同目录的「$AiGuideFileName」拖进豆包 / DeepSeek 对话框提问即可；
+   也可以先跳过向导第 1 步，0-Key 照常免费联网抓岗、看行情、10 维打分并推高分岗到手机。
+3. 关闭主窗口会最小化到右下角系统托盘，后台监控与 AI 深度研判不受影响；
    如需彻底退出，请右键托盘图标点击「退出择栖」。
-3. 抓岗浏览器采用按需懒启动：只有点击「去登录 / 增量快扫 / 全量采集」时才会弹出受控浏览器，
+4. 抓岗浏览器采用按需懒启动：只有点击「去登录 / 增量快扫 / 全量采集」时才会弹出受控浏览器，
    且默认直连不污染你日常使用的浏览器插件与账号。
-4. 你的全部个人数据（数据库、登录态、图片简历、日志）统一保存在本目录的 data\ 文件夹内：
+5. 你的全部个人数据（数据库、登录态、图片简历、日志）统一保存在本目录的 data\ 文件夹内：
    - 升级新版本时，保留 data\ 文件夹，覆盖其他文件即可无损升级；
    - 如遇到报错，右键托盘点击「打开日志目录」，查看或脱敏提供 launcher.log 与 zeqi.log 以便排查。
-5. 许可与防倒卖声明：
+6. 许可与防倒卖声明：
    本软件依据 PolyForm Noncommercial License 1.0.0 面向个人求职免费提供，严禁任何商业用途或收费转卖
    （如你通过付费渠道购得本安装包，请警惕倒卖）。官方主页：https://github.com/banbanzhige/zeqi
    完整许可与第三方开源声明请查阅同目录的 LICENSE、NOTICE 与 THIRD_PARTY_NOTICES.md。
@@ -595,7 +606,8 @@ foreach ($it in $Items) {
 Write-Host ("  {0,-38} {1,8:N2} MB" -f '目录总计（解压后）', (Get-DirSizeMB $OutDir)) -ForegroundColor Cyan
 
 Assert-NoReparsePoint $StageRoot -Tree
-$RequiredFiles = @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app/zeqi.jar', 'app/template/zeqi.db',
+$RequiredFiles = @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', '使用说明.txt', $AiGuideFileName,
+    'app/zeqi.jar', 'app/template/zeqi.db',
     'runtime/jre/bin/java.exe', 'runtime/node/node.exe', 'runtime/patchright-driver/package/cli.js')
 if ($IsFull) { $RequiredFiles += @('runtime/chrome/chrome.exe', 'runtime/chrome/chrome.dll', 'runtime/chrome/LICENSE') }
 foreach ($relative in $RequiredFiles) {
@@ -835,7 +847,7 @@ try {
     }
     if (Test-Path -LiteralPath $PackageDir) {
         $unexpected = Get-ChildItem -LiteralPath $PackageDir -Force |
-            Where-Object { $_.Name -notin @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app', 'runtime', 'data', '使用说明.txt') } |
+            Where-Object { $_.Name -notin @('ZeQi.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'app', 'runtime', 'data', '使用说明.txt', $AiGuideFileName) } |
             Select-Object -First 1
         $personalData = (Test-Path -LiteralPath (Join-Path $PackageDir 'data')) -and
             (Get-ChildItem -LiteralPath (Join-Path $PackageDir 'data') -Force | Select-Object -First 1)

@@ -23,6 +23,8 @@ import {
 } from '@/app/components/CityDistrictPicker'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
 import { API_BASE } from '@/lib/api'
+import { copyFreshText } from '@/lib/copy-fresh-text'
+import { exportTextFile } from '@/lib/file-export'
 import { normalizePlatformId } from '@/lib/platforms'
 import { gatewayOrigin, needsGatewayKeyConfirmation, resolveDraftKeySourceOrigin } from '@/lib/llm-gateway'
 import type { CommAutoSyncConfig } from '@/lib/offers-badge'
@@ -66,10 +68,13 @@ import {
   ChevronUp,
   Clock,
   Compass,
+  Copy,
+  Download,
   ExternalLink,
   Eye,
   EyeOff,
   FileText,
+  HelpCircle,
   KeyRound,
   Loader2,
   Play,
@@ -129,12 +134,70 @@ type Props = {
   onClose: () => void
 }
 
+const AI_SETUP_GUIDE_URL = '/ai-setup-guide.txt'
+const AI_SETUP_GUIDE_FILENAME = '不会配置-拖给豆包或DeepSeek问.txt'
+
 const LLM_PROVIDER_PRESETS = [
-  { id: 'deepseek', label: 'DeepSeek', baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat', protocol: 'OPENAI_COMPAT' as const },
-  { id: 'qwen', label: '通义千问', baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus', protocol: 'OPENAI_COMPAT' as const },
-  { id: 'zhipu', label: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4.5', protocol: 'OPENAI_COMPAT' as const },
-  { id: 'moonshot', label: 'Kimi', baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k', protocol: 'OPENAI_COMPAT' as const },
-  { id: 'ollama', label: '本地 Ollama（免 Key）', baseUrl: 'http://127.0.0.1:11434/v1', model: 'qwen2.5:14b', protocol: 'OLLAMA' as const },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    baseUrl: 'https://api.deepseek.com/v1',
+    model: 'deepseek-chat',
+    protocol: 'OPENAI_COMPAT' as const,
+    consoleUrl: 'https://platform.deepseek.com/api_keys',
+    consoleLabel: 'DeepSeek 开放平台',
+    badge: '高性价比推理',
+  },
+  {
+    id: 'qwen',
+    label: '通义千问',
+    baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+    model: 'qwen-plus',
+    protocol: 'OPENAI_COMPAT' as const,
+    consoleUrl: 'https://bailian.console.aliyun.com',
+    consoleLabel: '通义千问（百炼）',
+    badge: '推荐 · 联网背调',
+  },
+  {
+    id: 'doubao',
+    label: '豆包（火山方舟）',
+    baseUrl: 'https://ark.cn-beijing.volces.com/api/v3',
+    model: 'doubao-seed-1-6',
+    protocol: 'OPENAI_COMPAT' as const,
+    consoleUrl: 'https://console.volcengine.com/ark',
+    consoleLabel: '豆包（火山方舟）',
+    badge: '联网背调',
+  },
+  {
+    id: 'zhipu',
+    label: '智谱 GLM',
+    baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+    model: 'glm-4.5',
+    protocol: 'OPENAI_COMPAT' as const,
+    consoleUrl: 'https://open.bigmodel.cn/',
+    consoleLabel: '智谱开放平台',
+    badge: '联网背调',
+  },
+  {
+    id: 'moonshot',
+    label: 'Kimi',
+    baseUrl: 'https://api.moonshot.cn/v1',
+    model: 'moonshot-v1-8k',
+    protocol: 'OPENAI_COMPAT' as const,
+    consoleUrl: 'https://platform.moonshot.cn/',
+    consoleLabel: 'Kimi 开放平台',
+    badge: '纯对话分析',
+  },
+  {
+    id: 'ollama',
+    label: '本地 Ollama（免 Key）',
+    baseUrl: 'http://127.0.0.1:11434/v1',
+    model: 'qwen2.5:14b',
+    protocol: 'OLLAMA' as const,
+    consoleUrl: '',
+    consoleLabel: '',
+    badge: '',
+  },
 ] as const
 
 const FALLBACK_PRESETS: ScoringPresetOption[] = [
@@ -146,7 +209,7 @@ const FALLBACK_PRESETS: ScoringPresetOption[] = [
 ]
 
 const STEP_ITEMS = [
-  { id: 1, title: '大模型 API', desc: '可选，支持 0-Key 跳过' },
+  { id: 1, title: '大模型 API', desc: '可选 · 不配照常联网抓岗' },
   { id: 2, title: '登录与同步', desc: '拉取自选岗位与在线简历' },
   { id: 3, title: '选岗与简历', desc: '勾选方向并一键智能填充' },
   { id: 4, title: '偏好问卷', desc: '15 秒定调 10 维评分' },
@@ -287,6 +350,79 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
   const [fetchingModels, setFetchingModels] = useState(false)
   const [availableModels, setAvailableModels] = useState<string[]>([])
   const [step1Notice, setStep1Notice] = useState<{ ok: boolean; text: string } | null>(null)
+  const [beginnerGuideOpen, setBeginnerGuideOpen] = useState(false)
+  const [aiGuideBusy, setAiGuideBusy] = useState<'copy' | 'download' | null>(null)
+  const [aiGuideFeedback, setAiGuideFeedback] = useState<{ ok: boolean; text: string } | null>(null)
+  const aiGuideCacheRef = useRef<string | null>(null)
+  const aiGuideFeedbackTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (aiGuideFeedbackTimerRef.current !== null) {
+        window.clearTimeout(aiGuideFeedbackTimerRef.current)
+      }
+    }
+  }, [])
+
+  const showAiGuideFeedback = useCallback((ok: boolean, text: string) => {
+    setAiGuideFeedback({ ok, text })
+    if (aiGuideFeedbackTimerRef.current !== null) {
+      window.clearTimeout(aiGuideFeedbackTimerRef.current)
+    }
+    aiGuideFeedbackTimerRef.current = window.setTimeout(() => {
+      setAiGuideFeedback(null)
+      aiGuideFeedbackTimerRef.current = null
+    }, 4500)
+  }, [])
+
+  const loadAiSetupGuideText = useCallback(async (): Promise<string> => {
+    if (aiGuideCacheRef.current) return aiGuideCacheRef.current
+    const res = await fetch(AI_SETUP_GUIDE_URL, { cache: 'no-store' })
+    if (!res.ok) {
+      throw new Error('加载陪跑配置手册失败，请稍后重试')
+    }
+    const text = await res.text()
+    const trimmed = text.trim()
+    if (!trimmed || /^<!doctype\s+html/i.test(trimmed) || /^<html[\s>]/i.test(trimmed)) {
+      throw new Error('未找到陪跑配置手册文本，请刷新页面或使用解压目录下的同名文件')
+    }
+    aiGuideCacheRef.current = text
+    return text
+  }, [])
+
+  const handleCopyAiGuide = async () => {
+    if (aiGuideBusy) return
+    setAiGuideBusy('copy')
+    try {
+      await copyFreshText(loadAiSetupGuideText)
+      showAiGuideFeedback(true, '已复制到剪贴板，去豆包或 DeepSeek 粘贴后直接提问即可')
+    } catch (err) {
+      showAiGuideFeedback(false, err instanceof Error ? err.message : '复制失败，请改点右侧保存 .txt 文件')
+    } finally {
+      setAiGuideBusy(null)
+    }
+  }
+
+  const handleDownloadAiGuide = async () => {
+    if (aiGuideBusy) return
+    setAiGuideBusy('download')
+    try {
+      const content = await loadAiSetupGuideText()
+      const res = await exportTextFile(AI_SETUP_GUIDE_FILENAME, content, {
+        mimeType: 'text/plain;charset=utf-8',
+        fallbackExt: 'txt',
+      })
+      if (!res.ok) {
+        showAiGuideFeedback(false, res.error)
+      } else if (!res.cancelled) {
+        showAiGuideFeedback(true, `已保存「${res.fileName}」，直接拖进豆包或 DeepSeek 对话框提问即可`)
+      }
+    } catch (err) {
+      showAiGuideFeedback(false, err instanceof Error ? err.message : '保存手册失败，请改用复制按钮')
+    } finally {
+      setAiGuideBusy(null)
+    }
+  }
 
   // Step 2: 平台登录 + 自动拉取自选岗位 & 平台在线简历
   const [syncingPlatform, setSyncingPlatform] = useState<string | null>(null)
@@ -1545,7 +1681,7 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                 <span className="text-[11px] font-normal text-muted-foreground">（可选）</span>
               </h3>
               <p className="text-xs text-muted-foreground">
-                配好解锁 AI 深度解析与研判，不配可直接 0-Key 使用。
+                不配也能正常联网抓 7 大平台、看同城薪资、10 维打分并推高分岗到手机；配置 API 仅用于 AI 深度背调与逐岗改简历。
               </p>
             </div>
             {aiConfigured && !aiDirty && (
@@ -1553,6 +1689,112 @@ function formatMatchSourceBadge(source?: string | null): { label: string; cls: s
                 <CheckCircle2 className="h-3.5 w-3.5" />
                 <span>已配置 · {model}</span>
               </span>
+            )}
+          </div>
+
+          <div className="rounded-xl border border-teal-500/25 bg-teal-500/[0.04] dark:bg-teal-500/[0.07]">
+            <button
+              type="button"
+              aria-expanded={beginnerGuideOpen}
+              onClick={() => setBeginnerGuideOpen((v) => !v)}
+              className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs cursor-pointer"
+            >
+              <span className="flex items-center gap-1.5 font-medium text-teal-900 dark:text-teal-200">
+                <HelpCircle className="h-3.5 w-3.5 shrink-0 text-teal-600 dark:text-teal-400" />
+                <span>纯新手？不知道 API Key 是啥（和豆包 / DeepSeek 网页版有啥区别 · 1 分钟领 Key 指引）</span>
+              </span>
+              <span className="inline-flex items-center gap-1 shrink-0 text-[11px] text-teal-700 dark:text-teal-300">
+                <span>{beginnerGuideOpen ? '收起' : '展开'}</span>
+                {beginnerGuideOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </span>
+            </button>
+
+            {beginnerGuideOpen && (
+              <div className="space-y-3 border-t border-teal-500/15 px-3 py-2.5 text-xs text-foreground/85">
+                <p className="leading-relaxed text-muted-foreground">
+                  <span className="font-medium text-foreground">一句话分清：</span>
+                  平时用的豆包 / DeepSeek 网页版就像“堂食”，择栖没法直接拿网页账号去点；这里的
+                  <span className="font-medium text-foreground"> API Key </span>
+                  相当于官网给择栖发的“按次取餐码”（通常充 5–10 元就能按需分析几十到上百个岗，无需买月卡）。暂时不想折腾，直接点下方「暂不配置，0-Key 跳过」即可照常联网抓岗与打分。
+                </p>
+
+                <div className="space-y-1.5">
+                  <div className="text-[11px] font-medium text-foreground/85">
+                    1 分钟去官网开放平台领 Key（领完点下方对应服务商按钮，会自动填好地址和模型）：
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {LLM_PROVIDER_PRESETS.filter((p) => Boolean(p.consoleUrl)).map((p) => (
+                      <a
+                        key={`console-${p.id}`}
+                        href={p.consoleUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200/90 dark:border-white/15 bg-white/85 dark:bg-white/[0.06] px-2.5 py-1 text-[11px] text-foreground hover:border-teal-500/60 hover:text-teal-700 dark:hover:text-teal-300 transition-colors"
+                      >
+                        <span className="font-medium">{p.consoleLabel}</span>
+                        {p.badge && (
+                          <span className="text-[10px] text-muted-foreground">· {p.badge}</span>
+                        )}
+                        <ExternalLink className="h-3 w-3 shrink-0 opacity-70" />
+                      </a>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    小提示：通义千问、豆包（火山方舟）、智谱 GLM 支持原生联网查公司口碑；豆包（火山方舟）创建 Key 后需先在控制台「开通管理」里点开通对应模型。
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-black/20 px-2.5 py-2">
+                  <span className="text-[11px] text-muted-foreground">
+                    还是拿不准？把择栖陪跑手册发给豆包或 DeepSeek，让它一步步带你配好：
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={aiGuideBusy !== null}
+                      onClick={() => void handleCopyAiGuide()}
+                      className="h-7 rounded-full px-2.5 text-[11px]"
+                    >
+                      {aiGuideBusy === 'copy' ? (
+                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                      ) : (
+                        <Copy className="mr-1 h-3 w-3" />
+                      )}
+                      复制陪跑手册
+                    </Button>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={aiGuideBusy !== null}
+                      onClick={() => void handleDownloadAiGuide()}
+                      className="h-7 rounded-full px-2.5 text-[11px]"
+                    >
+                      {aiGuideBusy === 'download' ? (
+                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                      ) : (
+                        <Download className="mr-1 h-3 w-3" />
+                      )}
+                      保存 .txt 文件
+                    </Button>
+                  </div>
+                </div>
+
+                {aiGuideFeedback && (
+                  <div
+                    role="status"
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      aiGuideFeedback.ok
+                        ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                        : 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    }`}
+                  >
+                    {aiGuideFeedback.text}
+                  </div>
+                )}
+              </div>
             )}
           </div>
 

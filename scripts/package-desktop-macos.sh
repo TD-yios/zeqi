@@ -393,8 +393,9 @@ else
 fi
 [ -x "$SHELL_BIN" ] || { echo "未找到已编译桌面壳二进制: $SHELL_BIN" >&2; exit 1; }
 
-# ------------------------------------------------------- 5. 在 stage 中组装 .app
-STAGED_APP="$STAGE_DIR/$APP_NAME.app"
+# ------------------------------------------------------- 5. 在 stage 中组装 .app（与随包新手陪跑手册分置于 DMG 根目录）
+DMG_STAGE="$STAGE_DIR/dmg-root"
+STAGED_APP="$DMG_STAGE/$APP_NAME.app"
 CONTENTS="$STAGED_APP/Contents"
 RES="$CONTENTS/Resources"
 echo "-- 在暂存目录组装 $APP_NAME.app"
@@ -473,10 +474,16 @@ codesign --verify --strict "$RES/runtime/node/bin/node"
 codesign --force --deep --timestamp=none -s - "$STAGED_APP"
 codesign --verify --deep --strict "$STAGED_APP"
 
+AI_GUIDE_SRC="$REPO_ROOT/front/public/ai-setup-guide.txt"
+AI_GUIDE_NAME="不会配置-拖给豆包或DeepSeek问.txt"
+[ -f "$AI_GUIDE_SRC" ] && [ ! -L "$AI_GUIDE_SRC" ] && [ -s "$AI_GUIDE_SRC" ] \
+  || { echo "缺少新手 AI 陪跑配置手册（或文件无效）: $AI_GUIDE_SRC" >&2; exit 1; }
+cp "$AI_GUIDE_SRC" "$DMG_STAGE/$AI_GUIDE_NAME"
+
 DMG_NAME="ZeQi-v$VERSION-mac-$DMG_ARCH.dmg"
 STAGED_DMG="$STAGE_DIR/$DMG_NAME"
 echo "-- 生成暂存 DMG: $DMG_NAME"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGED_APP" -ov -format UDZO "$STAGED_DMG" >/dev/null
+hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$STAGED_DMG" >/dev/null
 [ -s "$STAGED_DMG" ] || { echo "生成的 DMG 文件为空，已中止替换旧产物" >&2; exit 1; }
 
 # 全部校验通过后再成组替换 .app 与 .dmg；备份放在 STAGE_DIR 之外，确保任何失败都能完整回滚（含清理首次新增的新产物）
