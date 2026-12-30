@@ -248,8 +248,8 @@
     { "key": "builtin:trd_forklift_warehouse", "canonical": "仓配操作/叉车", "category": "TRADE_SERVICE", "aliases": ["仓配操作", "叉车证", "叉车操作", "叉车司机", "pda扫码", "理货员", "forklift operator"] },
 
     { "key": "builtin:gen_data_bi", "canonical": "数据分析/BI", "category": "GENERAL", "aliases": ["数据分析", "tableau", "powerbi", "power bi", "数据复盘", "指标体系", "商业分析", "bi看板", "finebi", "帆软", "quickbi", "business intelligence", "data analysis", "dashboard"] },
-    { "key": "builtin:gen_office", "canonical": "Excel/Office办公", "category": "GENERAL", "aliases": ["excel", "数据透视表", "vlookup", "vba", "ppt", "office", "wps", "演示汇报", "visio", "powerpoint", "spreadsheet"] },
-    { "key": "builtin:gen_pm", "canonical": "项目管理/跨部门协作", "category": "GENERAL", "aliases": ["项目管理", "pmp", "跨部门协作", "跨部门沟通", "项目推进", "里程碑管理", "敏捷管理", "敏捷开发", "scrum"] },
+    { "key": "builtin:gen_office", "canonical": "Excel/Office办公", "category": "GENERAL", "aliases": ["excel", "office/excel", "数据透视表", "vlookup", "vba", "ppt", "office", "wps", "演示汇报", "visio", "powerpoint", "spreadsheet"] },
+    { "key": "builtin:gen_pm", "canonical": "项目管理/跨部门协作", "category": "GENERAL", "aliases": ["项目管理", "pmp", "跨部门协作", "跨部门沟通", "沟通协作", "项目推进", "里程碑管理", "敏捷管理", "敏捷开发", "scrum"] },
     { "key": "builtin:gen_sop", "canonical": "SOP/流程体系搭建", "category": "GENERAL", "aliases": ["sop", "流程搭建", "流程优化", "制度建设", "标准化管理", "体系搭建", "process optimization", "standardization"] },
     { "key": "builtin:gen_doc", "canonical": "方案撰写/汇报表达", "category": "GENERAL", "aliases": ["方案撰写", "汇报能力", "逻辑清晰", "文档撰写", "商业计划书", "调研报告", "proposal writing", "report writing"] },
     { "key": "builtin:gen_ai_tools", "canonical": "AI工具提效", "category": "GENERAL", "aliases": ["ai工具", "chatgpt", "deepseek", "ai提效", "ai办公", "自动化工作流", "claude", "kimi", "cursor", "gemini", "workflow automation"] },

@@ -390,7 +390,7 @@ public final class JobTrackModels {
                         .crowdTag("校招 · 实习")
                         .scoringPresetMode("FRESH_GRAD")
                         .suggestedRoles(List.of("管培生", "运营专员", "产品助理", "研发工程师"))
-                        .coreSkills(List.of("沟通协作", "数据分析", "Office/Excel", "项目推进"))
+                        .coreSkills(List.of("跨部门沟通", "数据分析", "Excel/Office办公", "项目推进"))
                         .bonusSkills(List.of("实习经历", "SQL", "AI工具提效", "英语六级"))
                         .excludeKeywords(List.of("培训贷", "付费培训", "招转培", "劳务派遣", "电话销售", "外包", "驻场"))
                         .targetLevels(List.of("JUNIOR"))

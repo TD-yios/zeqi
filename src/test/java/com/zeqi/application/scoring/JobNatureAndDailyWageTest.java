@@ -491,7 +491,7 @@ class JobNatureAndDailyWageTest {
         // SOE 采集有效配置：全部启用方向都是纯实习时，自动收窄 recruitmentTypes 为 INTERN (+ GENERAL)
         assertTrue(JobNatureClassifier.toSoeRecruitmentTypes(pureIntern.getPreferredJobNatures()).equals(List.of(SoeModels.RECRUIT_INTERN)));
         assertTrue(SoeService.defaultConfigDto().getRecruitmentTypes().contains(SoeModels.RECRUIT_INTERN));
-        assertEquals("pre-v3.7", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.8", PreScreenScoringService.PRE_SCREEN_VERSION);
     }
 
     @Test

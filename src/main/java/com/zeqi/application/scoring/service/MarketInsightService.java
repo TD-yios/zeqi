@@ -51,12 +51,43 @@ public class MarketInsightService {
 
     private static final Pattern LOCATION_SPLIT_PATTERN = Pattern.compile("[·•・/|\\s,，-]+");
     private static final Pattern ADMIN_PREFIX_PATTERN = Pattern.compile("^.*?(?:自治区|特别行政区|省)");
-    private static final Pattern CITY_PREFIX_PATTERN = Pattern.compile("^[\\u4e00-\\u9fa5]{1,5}市");
-    private static final Pattern DISTRICT_PATTERN = Pattern.compile(
-            "^([\\u4e00-\\u9fa5]{1,5}(?:高新区|经开区|开发区|自贸区|新区|工业园区|产业园|区|县))"
+    private static final Pattern CITY_PREFIX_PATTERN = Pattern.compile(
+            "^(?:[\\u4e00-\\u9fa5&&[^省市区县州盟]]{2,10}自治州"
+                    + "|[\\u4e00-\\u9fa5&&[^省市区县盟]]{1,5}市"
+                    + "|[\\u4e00-\\u9fa5&&[^省市区县州盟]]{2,5}(?:州|地区|盟))(?!区|县)"
     );
-    private static final Pattern DISTRICT_ANYWHERE_PATTERN = Pattern.compile(
-            "([\\u4e00-\\u9fa5]{2,5}(?:高新区|经开区|开发区|自贸区|新区|区|县))"
+    private static final Pattern DUP_ADMIN_TOKEN_PATTERN = Pattern.compile(
+            "([\\u4e00-\\u9fa5]{1,5}(?:高新区|经开区|开发区|自贸区|新区|工业园区|区|县))\\1+"
+    );
+    // 行政区名内部绝不会出现的纯地址结构/分隔字（保留 港/州/楼/门/园/路/道/镇/乡 等，避免误伤 海港区/通州区/鼓楼区/镇海区/道里区/绿园区 等真实区县）
+    private static final String DISTRICT_INTERNAL_FORBIDDEN =
+            "省市区县盟号院栋幢座层室所期段块";
+    private static final String DISTRICT_STEM =
+            "[\\u4e00-\\u9fa5&&[^" + DISTRICT_INTERNAL_FORBIDDEN + "]]";
+    private static final String SPECIAL_ADMIN_DISTRICTS =
+            "经济技术开发区|高新技术产业开发区|高新技术开发区|高新区|经开区|开发区|自贸区|工业园区|市中区|市南区|市北区|新市区|沙市区|西市区|梅县区|赣县区|沙县区";
+    private static final String DISTRICT_CORE_EXPR =
+            "(?:" + SPECIAL_ADMIN_DISTRICTS + ")"
+                    + "|" + DISTRICT_STEM + "{1,4}(?:经济技术开发区|高新技术产业开发区|高新技术开发区|新技术开发区|经济开发区|高新区|经开区|开发区|自贸区|新区|工业园区)"
+                    + "|" + DISTRICT_STEM + "{1,8}自治县"
+                    + "|" + DISTRICT_STEM + "{2,4}区"
+                    + "|" + DISTRICT_STEM + "{1,4}县";
+    private static final Pattern LEADING_DISTRICT_PATTERN = Pattern.compile("^(" + DISTRICT_CORE_EXPR + ")");
+    private static final Pattern ANYWHERE_DISTRICT_PATTERN = Pattern.compile(
+            "(?:^|[省市州盟号路街道巷弄院栋幢座楼层室门园港所站场馆,\\s，、；;()（）\\d])(" + DISTRICT_CORE_EXPR + ")"
+    );
+    private static final Pattern NON_ADMIN_DISTRICT_SUFFIX_PATTERN = Pattern.compile(
+            "(?:小区|生活区|住宅区|宿舍区|家属区|安置区|回迁区|商业区|商务区|办公区|工作区|教学区|校区|院区|厂区|库区|片区|社区|景区|风景区|旅游区|服务区|休息区|核心区|功能区|示范区|展示区|体验区|实验区|试验区|物流区|仓储区|保税区|园园区|科技园区|产业园区|软件园区|创业园区|创意园区|物流园区|商业园区|商务园区|生态园区|^园区|产业园|.+工业园|科技园|软件园|创业园|自治区|行政区|地区)$"
+    );
+    private static final Pattern BUILDING_ZONE_DISTRICT_PATTERN = Pattern.compile(
+            "(?:(?:中心|广场|大厦|大楼|写字楼|商城|市场|公寓|嘉苑|家园|新村|时代|公馆)[东西南北中一二三四五六七八九十]?区"
+                    + "|(?:.+城|花园|院|期|座|栋|楼)[东西南北中一二三四五六七八九十]区)$"
+    );
+    private static final Pattern ETHNIC_AUTONOMOUS_SUFFIX_PATTERN = Pattern.compile(
+            "^[\\u4e00-\\u9fa5]{1,5}族自治[县区旗]"
+    );
+    private static final Pattern ORDINAL_OR_DIR_ZONE_PATTERN = Pattern.compile(
+            "^[东西南北中一二三四五六七八九十]?区$"
     );
 
     public static final int RECOMMENDED_MIN_SAMPLES = 30;
@@ -2558,51 +2589,152 @@ public class MarketInsightService {
     }
 
     /**
-     * 提取行政区/核心商圈名称（优先 location 第二段如「南宁·青秀区·东盟商务区」->「青秀区」，
-     * 其次从 companyAddress 解析区/县/高新区/新区，最后回退 location 首段或「未标注区域」）。
+     * 提取规范行政区名称（优先 location 第二段如「南宁·青秀区·东盟商务区」->「青秀区」，
+     * 其次从 companyAddress 解析单个规范区/县/功能区，最后回退规范区县形态的 businessDistrict、location 首段或「未标注区域」）。
      */
     public static String extractDistrict(BossJobDataEntity job) {
         if (job == null) return "未标注区域";
         String loc = safe(job.getLocation());
         String cityPrefix = "";
+        String normalizedCity = "";
         if (!loc.isEmpty()) {
             String[] parts = LOCATION_SPLIT_PATTERN.split(loc);
             int startIdx = 0;
             while (startIdx < parts.length && isProvincePrefixToken(parts[startIdx])) {
                 startIdx++;
             }
-            if (startIdx < parts.length) cityPrefix = parts[startIdx].trim();
+            if (startIdx < parts.length) {
+                cityPrefix = parts[startIdx].trim();
+                normalizedCity = GeoLocationService.normalizeCityName(cityPrefix);
+            }
             if (startIdx + 1 < parts.length && !parts[startIdx + 1].isBlank()) {
-                return parts[startIdx + 1].trim();
+                String cleanToken = normalizeLocationDistrictToken(parts[startIdx + 1], normalizedCity);
+                if (!cleanToken.isEmpty()) {
+                    return cleanToken;
+                }
             }
         }
         String addr = safe(job.getCompanyAddress());
         if (!addr.isEmpty()) {
-            String stripped = ADMIN_PREFIX_PATTERN.matcher(addr).replaceFirst("");
-            stripped = CITY_PREFIX_PATTERN.matcher(stripped).replaceFirst("");
-            if (!cityPrefix.isEmpty() && stripped.startsWith(cityPrefix)) {
-                stripped = stripped.substring(cityPrefix.length());
+            String fromAddress = extractDistrictFromAddress(addr, normalizedCity);
+            if (fromAddress != null) {
+                return fromAddress;
             }
-            Matcher m = DISTRICT_PATTERN.matcher(stripped);
-            if (m.find()) {
-                String candidate = m.group(1);
-                if (!candidate.endsWith("自治区") && !candidate.endsWith("地区") && !candidate.endsWith("行政区")) {
-                    return candidate;
-                }
-            }
-            Matcher m2 = DISTRICT_ANYWHERE_PATTERN.matcher(stripped);
-            while (m2.find()) {
-                String candidate = m2.group(1);
-                if (!candidate.endsWith("自治区") && !candidate.endsWith("地区") && !candidate.endsWith("行政区")) {
-                    return candidate;
-                }
+        }
+        String biz = safe(job.getBusinessDistrict());
+        if (!biz.isEmpty()) {
+            String fromBiz = extractDistrictFromAddress(biz, normalizedCity);
+            if (fromBiz != null) {
+                return fromBiz;
             }
         }
         if (!cityPrefix.isEmpty()) {
-            String normalizedCity = GeoLocationService.normalizeCityName(cityPrefix);
             return !normalizedCity.isEmpty() ? normalizedCity : cityPrefix;
         }
         return "未标注区域";
+    }
+
+    private static String normalizeLocationDistrictToken(String rawToken, String normalizedCity) {
+        if (rawToken == null || rawToken.isBlank()) return "";
+        String cleaned = foldRepeatedAdminTokens(rawToken.trim());
+        cleaned = stripAdminAndCityPrefixes(cleaned, normalizedCity);
+        if (cleaned.isEmpty()) return "";
+        // 若单段内仍粘连两个行政区（如「双流区高新区」），仅保留首个规范行政区；其余合法短名（如智联「青秀」、海外「新加坡」）原样保留
+        if (cleaned.endsWith("区") || cleaned.endsWith("县") || cleaned.endsWith("园")) {
+            Matcher m = LEADING_DISTRICT_PATTERN.matcher(cleaned);
+            if (m.find() && isValidAdminDistrictCandidate(m.group(1))) {
+                return m.group(1);
+            }
+            if (!isValidAdminDistrictCandidate(cleaned)) {
+                return "";
+            }
+        }
+        return cleaned;
+    }
+
+    private static String extractDistrictFromAddress(String rawAddress, String normalizedCity) {
+        String normalized = foldRepeatedAdminTokens(rawAddress.trim());
+        String stripped = stripAdminAndCityPrefixes(normalized, normalizedCity);
+        if (stripped.isEmpty()) return null;
+
+        Matcher leading = LEADING_DISTRICT_PATTERN.matcher(stripped);
+        if (leading.find()) {
+            String candidate = leading.group(1);
+            if (isValidAdminDistrictCandidate(candidate)) {
+                return candidate;
+            }
+        }
+        Matcher anywhere = ANYWHERE_DISTRICT_PATTERN.matcher(stripped);
+        while (anywhere.find()) {
+            String candidate = anywhere.group(1);
+            if (isValidAdminDistrictCandidate(candidate)) {
+                return candidate;
+            }
+        }
+        return null;
+    }
+
+    private static String foldRepeatedAdminTokens(String text) {
+        if (text == null || text.isEmpty()) return "";
+        String current = text;
+        for (int i = 0; i < 3; i++) {
+            String next = DUP_ADMIN_TOKEN_PATTERN.matcher(current).replaceAll("$1");
+            if (next.equals(current)) break;
+            current = next;
+        }
+        return current;
+    }
+
+    private static String stripAdminAndCityPrefixes(String text, String normalizedCity) {
+        String stripped = ADMIN_PREFIX_PATTERN.matcher(text).replaceFirst("");
+        for (int i = 0; i < 3; i++) {
+            String before = stripped;
+            stripped = stripBareCityPrefixIfSafe(stripped, normalizedCity);
+            Matcher cityMatcher = CITY_PREFIX_PATTERN.matcher(stripped);
+            if (cityMatcher.find() && cityMatcher.end() < stripped.length()) {
+                stripped = stripped.substring(cityMatcher.end());
+            }
+            if (stripped.equals(before)) break;
+        }
+        return stripped;
+    }
+
+    /**
+     * 安全剥除裸城市前缀：
+     * - 防止将城市同源区县截成残缺片段（如「岳阳楼区」->「楼区」、「黄石港区」->「港区」、「本溪满族自治县」->「满族自治县」）；
+     * - 先于 CITY_PREFIX_PATTERN 执行，避免「宁波杭州湾新区」「大连金州新区」被误吞成「湾新区」或丢区。
+     */
+    private static String stripBareCityPrefixIfSafe(String text, String normalizedCity) {
+        if (normalizedCity == null || normalizedCity.isEmpty()
+                || !text.startsWith(normalizedCity) || text.length() <= normalizedCity.length()) {
+            return text;
+        }
+        char nextChar = text.charAt(normalizedCity.length());
+        if (nextChar == '区' || nextChar == '县' || nextChar == '市' || nextChar == '州' || nextChar == '盟') {
+            return text;
+        }
+        String remainder = text.substring(normalizedCity.length());
+        if (remainder.length() < 2 || ETHNIC_AUTONOMOUS_SUFFIX_PATTERN.matcher(remainder).find()) {
+            return text;
+        }
+        Matcher wholeLead = LEADING_DISTRICT_PATTERN.matcher(text);
+        if (wholeLead.find() && isValidAdminDistrictCandidate(wholeLead.group(1))) {
+            Matcher remLead = LEADING_DISTRICT_PATTERN.matcher(remainder);
+            boolean remHasValidDistrict = remLead.find() && isValidAdminDistrictCandidate(remLead.group(1));
+            boolean remHasCityPrefix = CITY_PREFIX_PATTERN.matcher(remainder).find();
+            if (!remHasValidDistrict && !remHasCityPrefix) {
+                return text;
+            }
+        }
+        return remainder;
+    }
+
+    private static boolean isValidAdminDistrictCandidate(String candidate) {
+        if (candidate == null || candidate.length() < 2) return false;
+        if (ORDINAL_OR_DIR_ZONE_PATTERN.matcher(candidate).matches()) return false;
+        if (NON_ADMIN_DISTRICT_SUFFIX_PATTERN.matcher(candidate).find()) return false;
+        if (BUILDING_ZONE_DISTRICT_PATTERN.matcher(candidate).find()) return false;
+        return true;
     }
 
     /**

@@ -53,7 +53,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.7";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.8";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -1612,6 +1612,28 @@ public class PreScreenScoringService {
         return stripped;
     }
 
+    private static final double WEAK_PURE_SKILL_B_CAP_THRESHOLD = 46.0;
+    private static final int SPECIALIZED_CORE_SKILL_ZERO_HIT_MIN_COUNT = 3;
+
+    private static boolean matchesAnyTargetRoleOrStem(String bodyLower, List<String> targetRoles) {
+        for (String role : targetRoles) {
+            if (matchesTerm(bodyLower, role)) return true;
+            String stem = extractRoleCoreStem(role);
+            if (stem != null && matchesTerm(bodyLower, stem)) return true;
+        }
+        return false;
+    }
+
+    private static int countMatchedProfileSkills(String bodyLower, List<String> skills) {
+        int hits = 0;
+        for (String skill : skills) {
+            if (CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, skill)) {
+                hits++;
+            }
+        }
+        return hits;
+    }
+
     /**
      * 判断岗位在已获取完整正文时是否与当前方向的目标岗位和专业技能均无交集（明显跨行/不对口岗位）。
      * - 未配置目标岗位与核心技能、尚未拿到完整 JD 正文或央国企汇总公告条目均返回 false，避免误杀；
@@ -1637,11 +1659,7 @@ public class PreScreenScoringService {
         String bodyLower = buildRoleSkillBodyLower(job, labels);
         if (bodyLower.isBlank()) return false;
 
-        for (String role : targetRoles) {
-            if (matchesTerm(bodyLower, role)) return false;
-            String stem = extractRoleCoreStem(role);
-            if (stem != null && matchesTerm(bodyLower, stem)) return false;
-        }
+        if (matchesAnyTargetRoleOrStem(bodyLower, targetRoles)) return false;
         // 仅依据核心技能判断是否包含专业技能，严禁让加分技能反向屏蔽已命中的核心技能（保持加分项严格单调正向）
         boolean hasSpecializedCoreSkills = coreSkills.stream()
                 .anyMatch(s -> !CrossIndustrySkillCatalog.isGenericWorkplaceSkill(s));
@@ -1654,6 +1672,62 @@ public class PreScreenScoringService {
             if (CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, bonus)) return false;
         }
         return true;
+    }
+
+    /**
+     * 跨行业通用的低岗位技能匹配「封顶B级」防抬轿护栏（仅在未触发双零封顶 C 级时调用，不叠加 riskPenalty）。
+     * // [PIT-15] 仅用跨行业通用证据护栏拦截大厂/热岗/福利外围高分把低匹配岗抬进 S/A，不建行业岗位族词典、不强封 C 误杀简写真岗（2026-12-31 真机实证）
+     * 触发条件（均需完整 JD 已获取、非 NOTICE 汇总公告且用户已配置明确目标/核心技能）：
+     * 1. 用户配置了 >= 3 项非通用专业核心技能但完整 JD 中 0 命中（拦截借 2 字词干穿透的同名跨行大厂岗，同时保留简写真岗在 B 级、豁免纯通用办公岗）；
+     * 2. 用户配置了目标岗位，但完整 JD 连目标岗位与词干均未命中，且纯专业技能匹配分 < 46.0（剔除经验跨度扣分、行业加分与套话通用词干扰：
+     *    拦截 1~2 项孤立高频技能擦边，同时放行 3/6+ 高技能重合的换马甲真岗与 50%+ 小技能集）。
+     * 判定是否过滤通用词仅由 coreSkills 决定，确保加分技能严格单调正向。
+     */
+    public static String resolveWeakRoleSkillGradeCapNote(
+            BossJobDataEntity job,
+            List<String> labels,
+            PreferenceProfileDto profile,
+            boolean fullDescriptionAvailable
+    ) {
+        if (job == null || profile == null || !fullDescriptionAvailable) return null;
+        if ("NOTICE".equalsIgnoreCase(job.getEntryType())) return null;
+        if (safe(job.getJobDescription()).isBlank()) return null;
+
+        List<String> targetRoles = PreferenceProfileService.splitAndCleanTagList(profile.getTargetRoles());
+        List<String> coreSkills = PreferenceProfileService.splitAndCleanTagList(profile.getCoreSkills());
+        if (targetRoles.isEmpty() && coreSkills.isEmpty()) return null;
+
+        String bodyLower = buildRoleSkillBodyLower(job, labels);
+        if (bodyLower.isBlank()) return null;
+
+        List<String> specializedCoreSkills = coreSkills.stream()
+                .filter(s -> !CrossIndustrySkillCatalog.isGenericWorkplaceSkill(s))
+                .toList();
+        boolean hasSpecializedCoreSkills = !specializedCoreSkills.isEmpty();
+        List<String> effectiveCoreSkills = hasSpecializedCoreSkills ? specializedCoreSkills : coreSkills;
+        int effectiveCoreHits = countMatchedProfileSkills(bodyLower, effectiveCoreSkills);
+
+        if (specializedCoreSkills.size() >= SPECIALIZED_CORE_SKILL_ZERO_HIT_MIN_COUNT && effectiveCoreHits == 0) {
+            return "未命中专业核心技能（封顶B级）";
+        }
+        if (!targetRoles.isEmpty() && !matchesAnyTargetRoleOrStem(bodyLower, targetRoles)) {
+            List<String> bonusSkills = PreferenceProfileService.splitAndCleanTagList(profile.getBonusSkills());
+            List<String> effectiveBonusSkills = hasSpecializedCoreSkills
+                    ? bonusSkills.stream().filter(s -> !CrossIndustrySkillCatalog.isGenericWorkplaceSkill(s)).toList()
+                    : bonusSkills;
+            int effectiveBonusHits = countMatchedProfileSkills(bodyLower, effectiveBonusSkills);
+            double pureSkillScore;
+            if (effectiveCoreSkills.isEmpty()) {
+                pureSkillScore = 44.0 + Math.min(6.0, effectiveBonusHits * 3.0);
+            } else {
+                double ratio = (double) effectiveCoreHits / Math.min(effectiveCoreSkills.size(), 6);
+                pureSkillScore = 30.0 + Math.min(32.0, ratio * 32.0) + Math.min(6.0, effectiveBonusHits * 3.0);
+            }
+            if (pureSkillScore < WEAK_PURE_SKILL_B_CAP_THRESHOLD - 1e-6) {
+                return "岗位方向未命中且技能匹配偏低（封顶B级）";
+            }
+        }
+        return null;
     }
 
     private DimensionScore scoreRoleSkillFit(
@@ -2954,9 +3028,16 @@ public class PreScreenScoringService {
             }
         }
 
-        // 方向与专业技能双零命中保护（已在 role_skill_fit 降地板分，此处不叠加 riskPenalty 防止双重扣分，仅复用封顶 C 级阻断明显跨行岗混进 B 级）
+        // 方向与专业技能双零命中保护（已在 role_skill_fit 降地板分，此处不叠加 riskPenalty 防止双重扣分，仅复用封顶 C 级阻断明显跨行岗混进 B 级）；
+        // 未触发 C 级封顶时，再做轻量跨行业「封顶 B 级」防抬轿保护，阻断大厂/热岗/福利外围高分把 0 专业技能或方向未命中且仅单技能擦边的岗位抬进 S/A。
         if (isCompletelyOffTopicRoleAndSkill(job, labels, profile, fullDescriptionAvailable)) {
             riskNotes.add("岗位方向与专业技能未命中（封顶C级）");
+        } else {
+            String weakRoleCapNote = resolveWeakRoleSkillGradeCapNote(
+                    job, labels, profile, fullDescriptionAvailable);
+            if (weakRoleCapNote != null) {
+                riskNotes.add(weakRoleCapNote);
+            }
         }
 
         return Math.min(32.0, penalty);

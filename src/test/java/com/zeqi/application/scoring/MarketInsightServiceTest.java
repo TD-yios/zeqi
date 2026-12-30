@@ -836,6 +836,101 @@ class MarketInsightServiceTest {
         assertEquals(2, cross.getDistrictStats().get(0).getJobCount());
     }
 
+    @Test
+    void extractDistrictNormalizesDuplicateConcatenatedAndAddressFragmentSamples() {
+        // 1. 重复区县折叠
+        assertEquals("武侯区", extractDistrictOf("成都", "成都武侯区武侯区西部智谷4栋", null));
+        assertEquals("锦江区", extractDistrictOf("成都", "成都锦江区锦江区春熙路1号", null));
+        assertEquals("朝阳区", extractDistrictOf("北京", "北京朝阳区朝阳区国贸写字楼1层", null));
+        assertEquals("泸县", extractDistrictOf("泸州", "四川省泸州市泸县泸县福集镇", null));
+        assertEquals("常山县", extractDistrictOf("衢州", "浙江省衢州市常山县常山县天马街道", null));
+
+        // 2. 相邻双地名与园区拼接拆分为单个规范行政区
+        assertEquals("双流区", extractDistrictOf("成都", "成都新川路1700号四川省成都市双流区高新区新川路1700号", "华阳"));
+        assertEquals("武侯区", extractDistrictOf("成都", "四川省成都市武侯区高新区天府二街100号", null));
+        assertEquals("吴中区", extractDistrictOf("苏州", "江苏省苏州市吴中区苏州工业园区星海街1号", null));
+        assertEquals("滨江区", extractDistrictOf("杭州", "浙江省杭州市滨江区杭州高新区江南大道", null));
+        assertEquals("容城县", extractDistrictOf("保定", "河北省保定市容城县雄安新区市民服务中心", null));
+        assertEquals("清城区", extractDistrictOf("清远", "广东省清远市清城区清远高新区创兴大道", null));
+        assertEquals("海港区", extractDistrictOf("秦皇岛", "河北省秦皇岛市海港区开发区秦皇西大街", null));
+        assertEquals("砚山县", extractDistrictOf("文山", "云南省文山州砚山县砚山工业园区", null));
+        assertEquals("郫都区", extractDistrictOf("成都", "四川省成都市郫都区四威产业园2栋", null));
+
+        // 3. 地址门牌/机构前缀剥离与合法中段行政区提取
+        assertEquals("金牛区", extractDistrictOf("成都", "成都一环路北二段11号金牛区人民北路街道一环路北二段11号", "沙湾"));
+        assertEquals("滨湖区", extractDistrictOf("无锡", "无锡太湖大道15号滨湖区建筑路", null));
+        assertEquals("新市区", extractDistrictOf("乌鲁木齐", "乌鲁木齐xx研究所新市区北京南路", null));
+        assertEquals("经济技术开发区", extractDistrictOf("连云港", "连云港xx港经济技术开发区花果山大道", null));
+        assertEquals("青羊区", extractDistrictOf("成都", "成都成都市青羊区顺城大街88号", null));
+        assertEquals("青羊区", extractDistrictOf("成都", "成都一环路12号成都市青羊区人民中路", null));
+
+        // 4. 小区/生活区/园区/楼宇分区/门牌号院绝不当成行政区，干净回退城市名
+        assertEquals("成都", extractDistrictOf("成都", "成都xx路5号院四区", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都xx路怡景湾小区3栋", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都公园时光小区1期", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都欣晨嘉苑小区", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都什市汇城小区", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都xx园项目生活区", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都xx隆工业园园区", null));
+        assertEquals("成都", extractDistrictOf("成都", "成都国际贸易中心北区", null));
+        assertEquals("乌鲁木齐", extractDistrictOf("乌鲁木齐", "乌鲁木齐二枢纽新市区", null));
+
+        // 5. 合法功能区、含特殊字真实行政区、location 第二段清洗与 businessDistrict 边界保护
+        assertEquals("高新区", extractDistrictOf("成都", "成都高新区天府软件园G区", null));
+        assertEquals("天府新区", extractDistrictOf("成都", "四川省成都市天府新区天府大道南段", null));
+        assertEquals("市中区", extractDistrictOf("济南", "山东省济南市市中区经四路1号", null));
+        assertEquals("城北区", extractDistrictOf("西宁", "青海省西宁市城北区朝阳西路", null));
+        assertEquals("通州区", extractDistrictOf("北京", "北京市通州区新华大街1号", null));
+        assertEquals("东城区", extractDistrictOf("北京", "北京市东城区东城区王府井大街", null));
+        assertEquals("鼓楼区", extractDistrictOf("南京", "江苏省南京市鼓楼区中山北路10号", null));
+        assertEquals("龙湾区", extractDistrictOf("温州", "浙江省温州市龙湾区永中街道", null));
+        assertEquals("镇海区", extractDistrictOf("宁波", "浙江省宁波市镇海区骆驼街道", null));
+        assertEquals("道里区", extractDistrictOf("哈尔滨", "黑龙江省哈尔滨市道里区中央大街", null));
+        assertEquals("绿园区", extractDistrictOf("长春", "吉林省长春市绿园区普阳街", null));
+        assertEquals("工业园区", extractDistrictOf("苏州", "江苏省苏州市苏州工业园区星海街1号", null));
+        assertEquals("双流区", extractDistrictOf("成都·双流区高新区", null, null));
+        assertEquals("朝阳区", extractDistrictOf("北京·朝阳区朝阳区", null, null));
+        assertEquals("青羊区", extractDistrictOf("成都·成都市青羊区", null, null));
+        // 地址缺失时仅把规范行政区形态的 businessDistrict 作为兜底，细粒度商圈（如「华阳」「沙湾」）绝不冒充行政区
+        assertEquals("武侯区", extractDistrictOf("成都", "天府大道100号", "武侯区"));
+        assertEquals("成都", extractDistrictOf("成都", "天府大道100号", "华阳"));
+
+        // 6. 回归审查边界：城市同源区县、含「州」功能区、特殊「×县区/西市区」、长复合开发区、智联「工业园」简写及「下花园区」
+        assertEquals("岳阳楼区", extractDistrictOf("岳阳·岳阳楼区", null, null));
+        assertEquals("岳阳楼区", extractDistrictOf("岳阳", "湖南省岳阳市岳阳楼区巴陵中路1号", null));
+        assertEquals("黄石港区", extractDistrictOf("黄石·黄石港区", null, null));
+        assertEquals("黄石港区", extractDistrictOf("黄石", "湖北省黄石市黄石港区湖滨大道1号", null));
+        assertEquals("本溪满族自治县", extractDistrictOf("本溪·本溪满族自治县", null, null));
+        assertEquals("本溪满族自治县", extractDistrictOf("本溪", "辽宁省本溪市本溪满族自治县小市镇1号", null));
+        assertEquals("阜新蒙古族自治县", extractDistrictOf("阜新·阜新蒙古族自治县", null, null));
+        assertEquals("杭州湾新区", extractDistrictOf("宁波", "宁波杭州湾新区滨海二路", null));
+        assertEquals("通州湾新区", extractDistrictOf("南通", "南通通州湾新区兴海大道", null));
+        assertEquals("金州新区", extractDistrictOf("大连", "大连金州新区双D港", null));
+        assertEquals("万州经开区", extractDistrictOf("重庆", "重庆万州经开区高峰园", null));
+        assertEquals("通州开发区", extractDistrictOf("北京", "北京通州开发区环宇路1号", null));
+        assertEquals("梅县区", extractDistrictOf("梅州·梅县区", null, null));
+        assertEquals("梅县区", extractDistrictOf("梅州", "广东省梅州市梅县区程江镇1号", null));
+        assertEquals("赣县区", extractDistrictOf("赣州", "江西省赣州市赣县区梅林大街1号", null));
+        assertEquals("沙县区", extractDistrictOf("三明", "福建省三明市沙县区新城中路1号", null));
+        assertEquals("西市区", extractDistrictOf("营口", "辽宁省营口市西市区渤海大街1号", null));
+        assertEquals("东湖新技术开发区", extractDistrictOf("武汉", "湖北省武汉市东湖新技术开发区光谷大道1号", null));
+        assertEquals("大亚湾经济开发区", extractDistrictOf("惠州", "广东省惠州市大亚湾经济开发区石化大道1号", null));
+        assertEquals("亦庄经济技术开发区", extractDistrictOf("北京", "北京市亦庄经济技术开发区荣华中路1号", null));
+        assertEquals("江宁经济技术开发区", extractDistrictOf("南京", "江苏省南京市江宁经济技术开发区将军大道1号", null));
+        assertEquals("工业园", extractDistrictOf("苏州·工业园", null, null));
+        assertEquals("工业园", extractDistrictOf("苏州·工业园·湖东", null, null));
+        assertEquals("下花园区", extractDistrictOf("张家口·下花园区", null, null));
+        assertEquals("下花园区", extractDistrictOf("张家口", "河北省张家口市下花园区中学西街1号", null));
+    }
+
+    private static String extractDistrictOf(String location, String companyAddress, String businessDistrict) {
+        BossJobDataEntity j = new BossJobDataEntity();
+        j.setLocation(location);
+        j.setCompanyAddress(companyAddress);
+        j.setBusinessDistrict(businessDistrict);
+        return MarketInsightService.extractDistrict(j);
+    }
+
     private static MarketInsightResponse aggregate(
             MarketInsightService service, Map<String, List<BossJobDataEntity>> platforms,
             LocalDateTime now, boolean history

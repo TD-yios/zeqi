@@ -1931,7 +1931,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.7", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.8", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))
@@ -3083,6 +3083,292 @@ class ScoringPhase1ATest {
         assertFalse(aliasEval.getRedFlagsJson().contains("封顶C级"), "核心技能 K8s 必须通过反向别名命中 Kubernetes JD");
         assertEquals(canonEval.getGrade(), aliasEval.getGrade(), "K8s 与 Kubernetes 应对同一 Kubernetes 岗位评出相同等级");
         assertTrue(Set.of("S", "A").contains(aliasEval.getGrade()), "Kubernetes 对口岗应获 S/A，实际=" + aliasEval.getGrade());
+    }
+
+    @Test
+    void weakRoleSkillGuardrailCapsBigTechOffTopicAtBWithoutHurtingRealMatches() {
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        LocalDateTime now = LocalDateTime.of(2026, 12, 31, 4, 0);
+
+        Map<String, Integer> stars = new LinkedHashMap<>(ScoringModels.defaultPresets().get(0).getStars());
+        stars.put(ScoringModels.DIM_LOCATION_FIT, 0);
+        PreferenceProfileDto opsProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux", "Docker", "Kubernetes", "Nginx", "MySQL", "Prometheus", "Zabbix", "Shell", "Ansible", "Redis"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(11)
+                .hardFloorSalaryK(7)
+                .homeCity("成都")
+                .weights(ScoringModels.starsToWeights(stars))
+                .hardVetoRules(new HardVetoRules())
+                .build();
+
+        // 1. 复现反馈案例 A：大厂+高福利+新出热岗，标题仅蹭到 2 字词干「运维」且 0 专业核心技能 -> 封顶 B 级（绝不进 A/S）
+        BossJobDataEntity customerOps = new BossJobDataEntity();
+        customerOps.setId(901L);
+        customerOps.setEncryptId("weak-customer-ops");
+        customerOps.setCompanyName("某上市物流集团");
+        customerOps.setJobName("英语+小语种客户运维+六险一金");
+        customerOps.setSalary("6-8K");
+        customerOps.setLocation("成都");
+        customerOps.setExperience("1-3年");
+        customerOps.setDegree("大专");
+        customerOps.setFinancingStage("已上市");
+        customerOps.setCompanyScale("10000人以上");
+        customerOps.setJobLabels("[\"补充医疗保险\",\"定期体检\",\"五险一金\",\"餐补\",\"全勤奖\",\"年终奖\"]");
+        customerOps.setHrActiveStatus("刚刚活跃");
+        customerOps.setHrStatusObservedAt(now);
+        customerOps.setFirstSeenAt(now.minusHours(1));
+        customerOps.setLastSeenAt(now);
+        customerOps.setJobDescription("负责海外仓2B/2C客户异常处理、客户满意度调查、监控KPI达成情况与运营数据报表制作，要求英语加二外语种沟通。");
+
+        JobEvaluationEntity customerEval = svc.evaluateSingleBossJob(customerOps, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertTrue(customerEval.getRedFlagsJson().contains("未命中专业核心技能（封顶B级）"),
+                "0 专业技能命中的大厂同名异行岗必须触发 B 级封顶，实际=" + customerEval.getRedFlagsJson());
+        assertEquals("B", customerEval.getGrade(), "大厂高福利不得把 0 专业技能客户运维抬进 A/S，实际=" + customerEval.getGrade());
+        assertEquals(0.0, customerEval.getRiskPenalty(), "封顶 B 护栏不叠加 riskPenalty 避免双重扣分");
+        var reweightedCustomer = PreScreenScoringService.reweightEvaluation(
+                customerEval, PreScreenScoringService.parseDimensions(customerEval.getDimensionScoresJson()), opsProfile);
+        assertEquals("B", reweightedCustomer.getGrade(), "0ms 权重重算必须继续维持 B 级封顶");
+
+        // 2. 复现反馈案例 B：方向 0 命中且仅靠单一高频技能 Linux 擦边的高薪嵌入式开发 -> 封顶 B 级（绝不进 A/S）
+        BossJobDataEntity embeddedDev = new BossJobDataEntity();
+        embeddedDev.setId(902L);
+        embeddedDev.setEncryptId("weak-embedded-linux");
+        embeddedDev.setCompanyName("某汽车科技大厂");
+        embeddedDev.setJobName("嵌入式linux系统开发工程师");
+        embeddedDev.setSalary("12-16K");
+        embeddedDev.setLocation("成都");
+        embeddedDev.setExperience("3-5年");
+        embeddedDev.setDegree("本科");
+        embeddedDev.setFinancingStage("已上市");
+        embeddedDev.setCompanyScale("1000-9999人");
+        embeddedDev.setJobLabels("[\"周末双休\",\"六险一金\",\"年终奖\"]");
+        embeddedDev.setHrActiveStatus("刚刚活跃");
+        embeddedDev.setHrStatusObservedAt(now);
+        embeddedDev.setFirstSeenAt(now.minusHours(1));
+        embeddedDev.setLastSeenAt(now);
+        embeddedDev.setJobDescription("负责智能座舱 Linux 底层、Hypervisor 与内核驱动开发调试，熟悉 C/C++、BSP 移植与板级联调。");
+
+        JobEvaluationEntity embeddedEval = svc.evaluateSingleBossJob(embeddedDev, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertTrue(embeddedEval.getRedFlagsJson().contains("岗位方向未命中且技能匹配偏低（封顶B级）"),
+                "方向未命中且仅单技能擦边的嵌入式开发必须触发 B 级封顶，实际=" + embeddedEval.getRedFlagsJson());
+        assertEquals("B", embeddedEval.getGrade(), "单技能擦边的嵌入式开发不得靠高薪热岗冲上 A/S，实际=" + embeddedEval.getGrade());
+
+        // 3. 防误杀对照①：标题含词干「运维」且命中 2 项专业核心技能的真岗「系统运维经理」必须稳守 A 级
+        BossJobDataEntity opsManager = new BossJobDataEntity();
+        opsManager.setId(903L);
+        opsManager.setEncryptId("real-ops-manager");
+        opsManager.setCompanyName("某通信设备公司");
+        opsManager.setJobName("系统运维经理");
+        opsManager.setSalary("10-14K·13薪");
+        opsManager.setLocation("成都");
+        opsManager.setExperience("3-5年");
+        opsManager.setDegree("大专");
+        opsManager.setFinancingStage("不需要融资");
+        opsManager.setCompanyScale("500-999人");
+        opsManager.setJobLabels("[\"周末双休\",\"五险一金\",\"年终奖\"]");
+        opsManager.setHrActiveStatus("刚刚活跃");
+        opsManager.setHrStatusObservedAt(now);
+        opsManager.setFirstSeenAt(now.minusHours(1));
+        opsManager.setLastSeenAt(now);
+        opsManager.setJobDescription("负责生产环境 Linux 服务器集群维护与 Nginx 负载均衡配置，统筹机房巡检与值班排期。");
+
+        JobEvaluationEntity opsMgrEval = svc.evaluateSingleBossJob(opsManager, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(opsMgrEval.getRedFlagsJson().contains("封顶B级"), "同向运维管理岗命中核心技能不得误触发封顶B");
+        assertTrue(Set.of("S", "A").contains(opsMgrEval.getGrade()), "真运维管理岗应保住 A/S，实际=" + opsMgrEval.getGrade());
+
+        // 4. 防误杀对照②：标题直中「运维工程师」且仅命中 1 项专业核心技能的「云运维工程师」不得误降
+        BossJobDataEntity cloudOps = new BossJobDataEntity();
+        cloudOps.setId(904L);
+        cloudOps.setEncryptId("real-cloud-ops");
+        cloudOps.setCompanyName("某云服务商");
+        cloudOps.setJobName("云运维工程师（成都）");
+        cloudOps.setSalary("10-13K");
+        cloudOps.setLocation("成都");
+        cloudOps.setExperience("3-5年");
+        cloudOps.setDegree("大专");
+        cloudOps.setFinancingStage("C轮");
+        cloudOps.setCompanyScale("500-999人");
+        cloudOps.setJobLabels("[\"周末双休\",\"五险一金\"]");
+        cloudOps.setHrActiveStatus("刚刚活跃");
+        cloudOps.setHrStatusObservedAt(now);
+        cloudOps.setFirstSeenAt(now.minusHours(1));
+        cloudOps.setLastSeenAt(now);
+        cloudOps.setJobDescription("负责私有云平台日常巡检、故障响应及 Kubernetes 集群日常维护，周末双休。");
+
+        JobEvaluationEntity cloudOpsEval = svc.evaluateSingleBossJob(cloudOps, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(cloudOpsEval.getRedFlagsJson().contains("封顶B级"), "标题直中且命中专业技能的云运维工程师不得误封顶B");
+        assertTrue(Set.of("S", "A").contains(cloudOpsEval.getGrade()), "云运维工程师应保住 A/S，实际=" + cloudOpsEval.getGrade());
+
+        // 5. 防误杀对照③：标题换马甲（不含「运维」），但命中 4+ 项专业核心技能的 SRE 平台岗不得误封顶
+        BossJobDataEntity sreJob = new BossJobDataEntity();
+        sreJob.setId(905L);
+        sreJob.setEncryptId("real-sre-job");
+        sreJob.setCompanyName("某互联网科技大厂");
+        sreJob.setJobName("SRE 平台工程师");
+        sreJob.setSalary("12-16K");
+        sreJob.setLocation("成都");
+        sreJob.setExperience("3-5年");
+        sreJob.setDegree("本科");
+        sreJob.setFinancingStage("已上市");
+        sreJob.setCompanyScale("1000-9999人");
+        sreJob.setJobLabels("[\"周末双休\",\"六险一金\",\"年终奖\"]");
+        sreJob.setHrActiveStatus("刚刚活跃");
+        sreJob.setHrStatusObservedAt(now);
+        sreJob.setFirstSeenAt(now.minusHours(1));
+        sreJob.setLastSeenAt(now);
+        sreJob.setJobDescription("负责生产稳定性建设，熟练掌握 Linux、Docker、Kubernetes、Prometheus、Nginx 与 Shell 自动化脚本。");
+
+        JobEvaluationEntity sreEval = svc.evaluateSingleBossJob(sreJob, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(sreEval.getRedFlagsJson().contains("封顶B级"), "技术栈高度重合的 SRE 岗位不得因标题无词干被误封顶");
+        assertTrue(Set.of("S", "A").contains(sreEval.getGrade()), "高技能重合的 SRE 岗应获 S/A，实际=" + sreEval.getGrade());
+
+        // 6. 回归 Finding #1：内置 FRESH_GRAD（应届生/校招实习）预设及老库已落盘旧别名("沟通协作"/"Office/Excel")不得误封顶对口校招岗
+        var freshPreset = com.zeqi.application.scoring.dto.JobTrackModels.defaultIndustryPresets().stream()
+                .filter(p -> "FRESH_GRAD".equals(p.getCode()))
+                .findFirst()
+                .orElseThrow();
+        PreferenceProfileDto freshProfile = PreferenceProfileDto.builder()
+                .targetRoles(freshPreset.getSuggestedRoles())
+                .coreSkills(freshPreset.getCoreSkills())
+                .bonusSkills(freshPreset.getBonusSkills())
+                .targetLevels(freshPreset.getTargetLevels())
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(12)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(1).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        PreferenceProfileDto legacyFreshProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("管培生", "运营专员", "产品助理", "研发工程师"))
+                .coreSkills(List.of("沟通协作", "数据分析", "Office/Excel", "项目推进"))
+                .bonusSkills(List.of("实习经历", "SQL", "AI工具提效", "英语六级"))
+                .targetLevels(List.of("JUNIOR"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(12)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(1).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity campusTrainee = new BossJobDataEntity();
+        campusTrainee.setId(906L);
+        campusTrainee.setEncryptId("real-campus-trainee");
+        campusTrainee.setCompanyName("某上市消费品牌");
+        campusTrainee.setJobName("管培生（2026届校招）");
+        campusTrainee.setSalary("9-12K");
+        campusTrainee.setLocation("成都");
+        campusTrainee.setExperience("在校/应届");
+        campusTrainee.setDegree("本科");
+        campusTrainee.setFinancingStage("已上市");
+        campusTrainee.setCompanyScale("1000-9999人");
+        campusTrainee.setJobLabels("[\"周末双休\",\"五险一金\",\"导师带教\"]");
+        campusTrainee.setHrActiveStatus("刚刚活跃");
+        campusTrainee.setHrStatusObservedAt(now);
+        campusTrainee.setFirstSeenAt(now.minusHours(1));
+        campusTrainee.setLastSeenAt(now);
+        campusTrainee.setJobDescription("面向应届毕业生提供系统培训与导师带教，负责项目推进与部门协作，沟通表达强，熟练使用 Excel 与 PPT。");
+        JobEvaluationEntity freshEval = svc.evaluateSingleBossJob(campusTrainee, freshProfile, Set.of(), Set.of(), Set.of(), null, now);
+        JobEvaluationEntity legacyFreshEval = svc.evaluateSingleBossJob(campusTrainee, legacyFreshProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(freshEval.getRedFlagsJson().contains("封顶B级"), "新版 FRESH_GRAD 预设对口校招岗不得被误封顶 B");
+        assertFalse(legacyFreshEval.getRedFlagsJson().contains("封顶B级"), "旧库已存 Office/Excel 与 沟通协作 的 FRESH_GRAD 偏好同样必须自愈豁免");
+        assertTrue(Set.of("S", "A").contains(freshEval.getGrade()), "对口校招管培生应获 S/A，实际=" + freshEval.getGrade());
+        assertTrue(Set.of("S", "A").contains(legacyFreshEval.getGrade()), "老库 FRESH_GRAD 对口校招管培生应获 S/A，实际=" + legacyFreshEval.getGrade());
+
+        // 7. 回归 Finding #2：条件 2 只看纯专业技能匹配（排除经验跨度 -8 与套话通用词干扰）
+        PreferenceProfileDto juniorOpsWithLevels = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux", "Docker", "Kubernetes", "Nginx", "MySQL", "Prometheus", "Zabbix", "Shell", "Ansible", "Redis"))
+                .targetLevels(List.of("JUNIOR"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(11)
+                .homeCity("成都")
+                .weights(ScoringModels.starsToWeights(stars))
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity seniorSre = new BossJobDataEntity();
+        seniorSre.setId(907L);
+        seniorSre.setEncryptId("real-sre-5of10-exp-gap");
+        seniorSre.setCompanyName("某互联网科技大厂");
+        seniorSre.setJobName("SRE平台工程师");
+        seniorSre.setSalary("12-16K");
+        seniorSre.setLocation("成都");
+        seniorSre.setExperience("5-10年");
+        seniorSre.setDegree("本科");
+        seniorSre.setFinancingStage("已上市");
+        seniorSre.setCompanyScale("1000-9999人");
+        seniorSre.setJobLabels("[\"周末双休\",\"六险一金\",\"年终奖\"]");
+        seniorSre.setHrActiveStatus("刚刚活跃");
+        seniorSre.setHrStatusObservedAt(now);
+        seniorSre.setFirstSeenAt(now.minusHours(1));
+        seniorSre.setLastSeenAt(now);
+        seniorSre.setJobDescription("负责核心基础设施高可用保障，精通 Linux、Docker、Kubernetes、Prometheus 与 Nginx。");
+        JobEvaluationEntity seniorSreEval = svc.evaluateSingleBossJob(seniorSre, juniorOpsWithLevels, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(seniorSreEval.getRedFlagsJson().contains("封顶B级"), "命中 5/10 专业核心技能的 SRE 岗不得因经验跨度 -8 被误封顶 B");
+        assertTrue(Set.of("S", "A").contains(seniorSreEval.getGrade()), "5/10 技能 SRE 应获 S/A，实际=" + seniorSreEval.getGrade());
+
+        BossJobDataEntity sre3of10 = new BossJobDataEntity();
+        sre3of10.setId(908L);
+        sre3of10.setEncryptId("real-sre-3of10");
+        sre3of10.setCompanyName("某互联网科技大厂");
+        sre3of10.setJobName("SRE工程师");
+        sre3of10.setSalary("12-16K");
+        sre3of10.setLocation("成都");
+        sre3of10.setExperience("3-5年");
+        sre3of10.setDegree("本科");
+        sre3of10.setFinancingStage("已上市");
+        sre3of10.setCompanyScale("1000-9999人");
+        sre3of10.setJobLabels("[\"周末双休\",\"六险一金\",\"年终奖\"]");
+        sre3of10.setHrActiveStatus("刚刚活跃");
+        sre3of10.setHrStatusObservedAt(now);
+        sre3of10.setFirstSeenAt(now.minusHours(1));
+        sre3of10.setLastSeenAt(now);
+        sre3of10.setJobDescription("负责生产集群稳定性建设，熟练使用 Linux、Docker、Kubernetes 进行容器编排与排障。");
+        JobEvaluationEntity sre3Eval = svc.evaluateSingleBossJob(sre3of10, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(sre3Eval.getRedFlagsJson().contains("封顶B级"), "命中 3/10 专业核心技能的 SRE 岗不得被误判为 1~2 项擦边");
+        assertTrue(Set.of("S", "A").contains(sre3Eval.getGrade()), "3/10 技能 SRE 应获 S/A，实际=" + sre3Eval.getGrade());
+
+        PreferenceProfileDto opsWithGenericSkills = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux", "Docker", "Kubernetes", "Excel", "跨部门沟通", "项目管理"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(11)
+                .homeCity("成都")
+                .weights(ScoringModels.starsToWeights(stars))
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity embeddedWithGenericJd = new BossJobDataEntity();
+        embeddedWithGenericJd.setId(909L);
+        embeddedWithGenericJd.setEncryptId("weak-embedded-generic-escape");
+        embeddedWithGenericJd.setCompanyName("某汽车科技大厂");
+        embeddedWithGenericJd.setJobName("嵌入式Linux系统开发工程师");
+        embeddedWithGenericJd.setSalary("14-20K");
+        embeddedWithGenericJd.setLocation("成都");
+        embeddedWithGenericJd.setExperience("3-5年");
+        embeddedWithGenericJd.setDegree("本科");
+        embeddedWithGenericJd.setFinancingStage("已上市");
+        embeddedWithGenericJd.setCompanyScale("10000人以上");
+        embeddedWithGenericJd.setJobLabels("[\"周末双休\",\"六险一金\",\"年终奖\"]");
+        embeddedWithGenericJd.setHrActiveStatus("刚刚活跃");
+        embeddedWithGenericJd.setHrStatusObservedAt(now);
+        embeddedWithGenericJd.setFirstSeenAt(now.minusHours(1));
+        embeddedWithGenericJd.setLastSeenAt(now);
+        embeddedWithGenericJd.setJobDescription("负责智能座舱 Linux 底层内核驱动开发与 BSP 移植，具备良好的跨部门沟通与项目管理能力，熟练使用 Excel 整理测试台账。");
+        JobEvaluationEntity embeddedGenericEval = svc.evaluateSingleBossJob(
+                embeddedWithGenericJd, opsWithGenericSkills, Set.of(), Set.of(), Set.of(), null, now);
+        assertTrue(embeddedGenericEval.getRedFlagsJson().contains("岗位方向未命中且技能匹配偏低（封顶B级）"),
+                "单专业技能擦边绝不可借 Excel/跨部门沟通/项目管理 等通用套话绕过 B 级封顶");
+        assertEquals("B", embeddedGenericEval.getGrade(), "借通用词逃逸的嵌入式开发必须被封顶在 B 级，实际=" + embeddedGenericEval.getGrade());
+
+        // 8. 升级迁移验收：旧版 pre-v3.7 存量 A 级记录升级至 pre-v3.8 后自动识别过期
+        JobEvaluationEntity legacyV37 = new JobEvaluationEntity();
+        legacyV37.setPromptVersion("pre-v3.7");
+        legacyV37.setStaleFlag(0);
+        legacyV37.setScoringRevision(opsProfile.getScoringRevision());
+        legacyV37.setProfileInputHash(opsProfile.getProfileInputHash());
+        legacyV37.setAnalyzedAt(LocalDateTime.now());
+        assertFalse(PreScreenScoringService.isEvaluationCurrent(legacyV37, opsProfile),
+                "旧版 pre-v3.7 记录升级到 pre-v3.8 后必须触发自动重算");
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(
