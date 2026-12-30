@@ -276,7 +276,7 @@ export default function PreScanCheckModal({
                 : '尚未为方向单独绑定母版简历（会沿用全局默认简历或仅按方向词评分）；如需更精准打分，可前往简历中心绑定。'}
               {enableExpectFeed === false && enableKeywordSearch === false && (
                 <span className="block mt-1 text-amber-700 dark:text-amber-300">
-                  提示：当前平台的「自选期望流」与「关键词补搜」均处于关闭状态。
+                  提示：当前平台的「自选方向检索」与「关键词补搜」均处于关闭状态。
                 </span>
               )}
             </div>

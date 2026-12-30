@@ -1801,7 +1801,7 @@ public class UserResumeService {
         if (localDraft.getCoreSkills() != null) {
             for (String skill : localDraft.getCoreSkills()) {
                 if (skill != null && !skill.isBlank()
-                        && !CrossIndustrySkillCatalog.matchesProfileSkill(onlineLower, skill.trim())) {
+                        && !CrossIndustrySkillCatalog.matchesSkillEvidence(onlineLower, skill.trim())) {
                     missingCoreSkills.add(skill.trim());
                 }
             }
@@ -1810,7 +1810,7 @@ public class UserResumeService {
         if (localDraft.getBonusSkills() != null) {
             for (String skill : localDraft.getBonusSkills()) {
                 if (skill != null && !skill.isBlank()
-                        && !CrossIndustrySkillCatalog.matchesProfileSkill(onlineLower, skill.trim())) {
+                        && !CrossIndustrySkillCatalog.matchesSkillEvidence(onlineLower, skill.trim())) {
                     missingBonusSkills.add(skill.trim());
                 }
             }

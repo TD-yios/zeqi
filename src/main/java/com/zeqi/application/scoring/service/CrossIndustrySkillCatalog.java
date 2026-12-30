@@ -55,6 +55,60 @@ public final class CrossIndustrySkillCatalog {
     public static final String SOURCE_USER_ADDED = "USER_ADDED";
     public static final String SOURCE_JD_DISCOVERED = "JD_DISCOVERED";
 
+    /**
+     * 虽归属 {@link #CAT_GENERAL} 但具备明确专业工具/职能属性（如 BI 看板、公文写作、商务谈判）的内置词条，
+     * 不应视作“Excel/跨部门沟通”类纯通用办公词而被跨行防护忽略。
+     */
+    private static final Set<String> SPECIALIZED_GENERAL_KEYS = Set.of(
+            "builtin:gen_data_bi",
+            "builtin:gen_gov_writing",
+            "builtin:gen_negotiation"
+    );
+
+    /**
+     * 严格 1:1 等价的拼写/缩写/中英同义组（绝不含版本号如 Vue2/Vue3、独立库如 LangChain/LangGraph、
+     * 具体工具与上位类如 JMeter/自动化测试、或不同资格证如 焊工证/特种作业操作证）。
+     * 供岗位技能匹配与简历零编造核验共同安全复用。
+     */
+    private static final List<List<String>> STRICT_SYNONYM_GROUPS = List.of(
+            List.of("kubernetes", "k8s"),
+            List.of("golang", "go"),
+            List.of("postgresql", "postgres"),
+            List.of("spring boot", "springboot"),
+            List.of("spring cloud", "springcloud"),
+            List.of("node.js", "nodejs"),
+            List.of("next.js", "nextjs"),
+            List.of("nuxt", "nuxt.js", "nuxtjs"),
+            List.of("tailwind css", "tailwindcss"),
+            List.of("sql server", "mssql"),
+            List.of(".net", "dotnet"),
+            List.of("power bi", "powerbi"),
+            List.of("uni-app", "uniapp"),
+            List.of("大模型", "llm", "大语言模型"),
+            List.of("微服务", "microservices"),
+            List.of("分布式", "distributed systems"),
+            List.of("高并发", "high concurrency"),
+            List.of("自动化测试", "test automation"),
+            List.of("网络安全", "cybersecurity"),
+            List.of("rag", "检索增强"),
+            List.of("向量数据库", "vector database"),
+            List.of("机器学习", "machine learning"),
+            List.of("数据挖掘", "data mining"),
+            List.of("深度学习", "deep learning"),
+            List.of("nlp", "自然语言处理"),
+            List.of("ai", "人工智能"),
+            List.of("前端", "frontend"),
+            List.of("后端", "backend"),
+            List.of("全栈", "full stack"),
+            List.of("算法", "algorithm"),
+            List.of("sre", "site reliability"),
+            List.of("会计", "accounting"),
+            List.of("招聘", "recruiting", "talent acquisition"),
+            List.of("产品经理", "product manager"),
+            List.of("教师资格证", "教资"),
+            List.of("特种作业操作证", "特种作业证")
+    );
+
     public static final Map<String, String> CATEGORY_LABELS;
     public static final List<String> ORDERED_CATEGORIES;
     public static final List<SkillDefinition> ALL_SKILLS;
@@ -104,19 +158,25 @@ public final class CrossIndustrySkillCatalog {
     public static final class CatalogSnapshot {
         private final List<SkillDefinition> activeSkills;
         private final Map<String, List<String>> aliasesByCanonicalLower;
+        private final Map<String, List<String>> strictSynonymsByTermLower;
         private final Set<String> coveredTermsLower;
         private final Set<String> disabledTermsLower;
+        private final Set<String> genericWorkplaceTermsLower;
 
         private CatalogSnapshot(
                 List<SkillDefinition> activeSkills,
                 Map<String, List<String>> aliasesByCanonicalLower,
+                Map<String, List<String>> strictSynonymsByTermLower,
                 Set<String> coveredTermsLower,
-                Set<String> disabledTermsLower
+                Set<String> disabledTermsLower,
+                Set<String> genericWorkplaceTermsLower
         ) {
             this.activeSkills = activeSkills;
             this.aliasesByCanonicalLower = aliasesByCanonicalLower;
+            this.strictSynonymsByTermLower = strictSynonymsByTermLower;
             this.coveredTermsLower = coveredTermsLower;
             this.disabledTermsLower = disabledTermsLower;
+            this.genericWorkplaceTermsLower = genericWorkplaceTermsLower;
         }
 
         public static CatalogSnapshot of(List<SkillDefinition> definitions) {
@@ -124,6 +184,8 @@ public final class CrossIndustrySkillCatalog {
             Map<String, List<String>> byName = new LinkedHashMap<>();
             Set<String> covered = new LinkedHashSet<>();
             Set<String> disabled = new LinkedHashSet<>();
+            Set<String> genericTerms = new LinkedHashSet<>();
+            Set<String> specializedTerms = new LinkedHashSet<>();
             if (definitions != null) {
                 for (SkillDefinition def : definitions) {
                     if (def == null) continue;
@@ -138,10 +200,11 @@ public final class CrossIndustrySkillCatalog {
                         if (builtin != null) disabled.add(builtin.canonical().toLowerCase(Locale.ROOT));
                         continue;
                     }
+                    String normCategory = normalizeCategory(def.category());
                     SkillDefinition clean = new SkillDefinition(
                             def.skillKey(),
                             canon,
-                            normalizeCategory(def.category()),
+                            normCategory,
                             normAliases,
                             def.source() != null ? def.source() : SOURCE_BUILTIN,
                             true
@@ -150,6 +213,11 @@ public final class CrossIndustrySkillCatalog {
                     byName.put(canonLower, normAliases);
                     covered.add(canonLower);
                     covered.addAll(normAliases);
+                    boolean isGenericWorkplace = CAT_GENERAL.equals(normCategory)
+                            && (clean.skillKey() == null || !SPECIALIZED_GENERAL_KEYS.contains(clean.skillKey()));
+                    Set<String> bucket = isGenericWorkplace ? genericTerms : specializedTerms;
+                    bucket.add(canonLower);
+                    bucket.addAll(normAliases);
                 }
             }
             for (SkillDefinition def : active) {
@@ -158,12 +226,32 @@ public final class CrossIndustrySkillCatalog {
                 List<String> terms = new ArrayList<>(def.aliases());
                 terms.add(def.canonical().toLowerCase(Locale.ROOT));
                 byName.putIfAbsent(builtin.canonical().toLowerCase(Locale.ROOT), List.copyOf(terms));
+                boolean isGenericWorkplace = CAT_GENERAL.equals(def.category())
+                        && (def.skillKey() == null || !SPECIALIZED_GENERAL_KEYS.contains(def.skillKey()));
+                Set<String> bucket = isGenericWorkplace ? genericTerms : specializedTerms;
+                bucket.add(builtin.canonical().toLowerCase(Locale.ROOT));
             }
+            Map<String, List<String>> strictSynonyms = new LinkedHashMap<>();
+            for (List<String> group : STRICT_SYNONYM_GROUPS) {
+                List<String> live = group.stream()
+                        .filter(term -> !disabled.contains(term))
+                        .toList();
+                if (live.size() < 2) continue;
+                for (String term : live) {
+                    List<String> peers = live.stream().filter(other -> !other.equals(term)).toList();
+                    if (!peers.isEmpty()) {
+                        strictSynonyms.put(term, peers);
+                    }
+                }
+            }
+            genericTerms.removeAll(specializedTerms);
             return new CatalogSnapshot(
                     List.copyOf(active),
                     Collections.unmodifiableMap(byName),
+                    Collections.unmodifiableMap(strictSynonyms),
                     Collections.unmodifiableSet(covered),
-                    Collections.unmodifiableSet(disabled)
+                    Collections.unmodifiableSet(disabled),
+                    Collections.unmodifiableSet(genericTerms)
             );
         }
 
@@ -175,12 +263,20 @@ public final class CrossIndustrySkillCatalog {
             return aliasesByCanonicalLower;
         }
 
+        public Map<String, List<String>> strictSynonymsByTermLower() {
+            return strictSynonymsByTermLower;
+        }
+
         public Set<String> coveredTermsLower() {
             return coveredTermsLower;
         }
 
         public Set<String> disabledTermsLower() {
             return disabledTermsLower;
+        }
+
+        public Set<String> genericWorkplaceTermsLower() {
+            return genericWorkplaceTermsLower;
         }
     }
 
@@ -327,15 +423,46 @@ public final class CrossIndustrySkillCatalog {
     }
 
     /**
-     * 判断文本（需已转小写）是否命中用户配置的某项技能或其生效词库中的任意同义别名。
+     * 判断某技能标签是否仅属于通用基础/办公能力（如 Excel/Office、跨部门沟通、SOP、外语等），
+     * 排除具备明确专业工具属性的 {@code 数据分析/BI}、{@code 公文写作}、{@code 商务谈判} 以及全部专业分类与用户自填技能。
+     */
+    public static boolean isGenericWorkplaceSkill(String skill) {
+        if (skill == null || skill.isBlank()) return false;
+        return runtimeSnapshot.genericWorkplaceTermsLower().contains(skill.trim().toLowerCase(Locale.ROOT));
+    }
+
+    /**
+     * 简历零编造事实核验与在线简历对比专用匹配：
+     * - 允许原文直接命中；
+     * - 允许具体经历证明其上位标准技能（canonical → aliases，如简历写“电工证”证明“特种作业操作证”、写“Vue3”证明“Vue”）；
+     * - 允许严格 1:1 等价同义词（如 Kubernetes ↔ K8s、Golang ↔ Go、Power BI ↔ PowerBI）；
+     * - 严禁借分类反推未证实的具体工具、版本号或资格证书（如 Vue2 绝不证明 Vue3、特种作业操作证绝不证明焊工证、自动化测试绝不证明 JMeter、LangChain 绝不证明 LangGraph）。
+     */
+    public static boolean matchesSkillEvidence(String textLower, String skill) {
+        return matchesSkillWithStrictSynonyms(textLower, skill);
+    }
+
+    /**
+     * 岗位评分专用技能匹配：支持标准名→别名及严格 1:1 等价同义词（如 K8s ↔ Kubernetes、Go ↔ Golang），
+     * 不跨版本/跨工具/跨证书虚增命中。
      */
     public static boolean matchesProfileSkill(String textLower, String skill) {
+        return matchesSkillWithStrictSynonyms(textLower, skill);
+    }
+
+    private static boolean matchesSkillWithStrictSynonyms(String textLower, String skill) {
         if (PreScreenScoringService.matchesTerm(textLower, skill)) return true;
         if (skill == null || skill.isBlank()) return false;
-        List<String> aliases = runtimeSnapshot.aliasesByCanonicalLower()
-                .getOrDefault(skill.trim().toLowerCase(Locale.ROOT), List.of());
+        String lower = skill.trim().toLowerCase(Locale.ROOT);
+        List<String> aliases = runtimeSnapshot.aliasesByCanonicalLower().getOrDefault(lower, List.of());
         for (String alias : aliases) {
             if (PreScreenScoringService.matchesTerm(textLower, alias)) {
+                return true;
+            }
+        }
+        List<String> strictSynonyms = runtimeSnapshot.strictSynonymsByTermLower().getOrDefault(lower, List.of());
+        for (String synonym : strictSynonyms) {
+            if (PreScreenScoringService.matchesTerm(textLower, synonym)) {
                 return true;
             }
         }

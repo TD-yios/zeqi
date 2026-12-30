@@ -157,7 +157,7 @@ export default function PlatformExpectationsCard({
   autoSyncing = false,
 }: PlatformExpectationsCardProps) {
   const platformCode = normalizePlatformCode(platform)
-  const nativeRecommendations = platform === 'boss' || platform === 'gxrc'
+  const nativeRecommendations = platformCode === 'gxrc'
   const directionChannelLabel = nativeRecommendations ? '平台自选期望推荐流' : '按平台自选方向自动定向检索'
   const [overview, setOverview] = useState<ExpectationOverviewResponse | null>(null)
   const [loading, setLoading] = useState(true)

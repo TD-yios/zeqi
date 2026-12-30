@@ -131,43 +131,32 @@ class BossReadOnlyMonitorTest {
 
     @org.junit.jupiter.api.Test
     void expectationFeedAndLatestSortRunInterleavedWithoutOffThreadCallsOrStaleLeak() throws Exception {
-        String expectHtml = """
-                <div class="expect-list">
-                  <a class="expect-item active" data-expect-id="exp_default">默认期望</a>
-                  <a class="expect-item" data-expect-id="exp_ops" href="javascript:void(0)" onclick="switchExpect(this)">运维工程师 成都</a>
-                </div>
+        String searchHtml = """
                 <div class="sort-bar">
                   <a class="sort-item active" onclick="return false">推荐</a>
                   <a class="sort-item" onclick="switchLatest(this)">最新</a>
                 </div>
                 <ul class="rec-job-list" id="jobList">
-                  <li class="job-card-box" style="padding:40px" onclick="fetch('/wapi/zpgeek/job/detail.json?id=stale_job')">
-                    <a href="/job_detail/stale_job.html" onclick="event.preventDefault()">旧默认岗</a>
+                  <li class="job-card-box" style="padding:40px" onclick="fetch('/wapi/zpgeek/job/detail.json?id=search_job')">
+                    <a href="/job_detail/search_job.html" onclick="event.preventDefault()">搜索运维岗</a>
                   </li>
                 </ul>
                 <div id="footer">到底了</div>
                 <script>
-                  fetch('/wapi/zpgeek/pc/recommend/job/list.json?stage=init');
-                  function switchExpect(el) {
-                    document.querySelectorAll('.expect-item').forEach(x => x.classList.remove('active'));
-                    el.classList.add('active');
-                    document.getElementById('jobList').innerHTML =
-                      '<li class="job-card-box" style="padding:40px" onclick="fetch(\\'/wapi/zpgeek/job/detail.json?id=expect_job\\')">'
-                      + '<a href="/job_detail/expect_job.html" onclick="event.preventDefault()">期望岗</a></li>';
-                    fetch('/wapi/zpgeek/pc/recommend/job/list.json?stage=expect');
-                  }
+                  fetch('/wapi/zpgeek/search/joblist.json?stage=search');
                   function switchLatest(el) {
                     document.querySelectorAll('.sort-item').forEach(x => x.classList.remove('active'));
                     el.classList.add('active');
                     document.getElementById('jobList').innerHTML =
                       '<li class="job-card-box" style="padding:40px" onclick="fetch(\\'/wapi/zpgeek/job/detail.json?id=latest_job\\')">'
                       + '<a href="/job_detail/latest_job.html" onclick="event.preventDefault()">最新运维岗</a></li>';
-                    fetch('/wapi/zpgeek/pc/recommend/job/list.json?stage=latest');
+                    fetch('/wapi/zpgeek/search/joblist.json?stage=latest');
                   }
                 </script>
                 """;
         var coordinator = new PlatformMonitorCoordinator();
         coordinator.configureCapacity(new PlatformMonitorCoordinator.Capacity("CUSTOM", 3));
+        var visitedUrls = new java.util.concurrent.CopyOnWriteArrayList<String>();
         try (var zhilian = coordinator.tryAcquire("zhilian", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
              var job51 = coordinator.tryAcquire("job51", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
              var run = coordinator.tryAcquire("boss", PlatformMonitorCoordinator.Operation.READ_ONLY_STEP);
@@ -184,14 +173,12 @@ class BossReadOnlyMonitorTest {
                 rawPage.route("**/*", route -> {
                     String url = route.request().url();
                     if (url.contains("/web/geek/jobs")) {
-                        route.fulfill(new Route.FulfillOptions().setBody(expectHtml).setContentType("text/html;charset=utf-8"));
-                    } else if (url.contains("/recommend/job/list.json?stage=init")) {
+                        visitedUrls.add(url);
+                        route.fulfill(new Route.FulfillOptions().setBody(searchHtml).setContentType("text/html;charset=utf-8"));
+                    } else if (url.contains("/search/joblist.json?stage=search")) {
                         route.fulfill(new Route.FulfillOptions().setContentType("application/json")
-                                .setBody("{\"code\":0,\"zpData\":{\"jobList\":[{\"encryptJobId\":\"stale_job\",\"encryptBossId\":\"b0\",\"jobName\":\"旧默认岗\",\"salaryDesc\":\"5-6K\"}]}}"));
-                    } else if (url.contains("/recommend/job/list.json?stage=expect")) {
-                        route.fulfill(new Route.FulfillOptions().setContentType("application/json")
-                                .setBody("{\"code\":0,\"zpData\":{\"jobList\":[{\"encryptJobId\":\"expect_job\",\"encryptBossId\":\"b1\",\"jobName\":\"期望岗\",\"salaryDesc\":\"10-12K\"}]}}"));
-                    } else if (url.contains("/recommend/job/list.json?stage=latest")) {
+                                .setBody("{\"code\":0,\"zpData\":{\"jobList\":[{\"encryptJobId\":\"search_job\",\"encryptBossId\":\"b1\",\"jobName\":\"搜索运维岗\",\"salaryDesc\":\"10-12K\"}]}}"));
+                    } else if (url.contains("/search/joblist.json?stage=latest")) {
                         route.fulfill(new Route.FulfillOptions().setContentType("application/json")
                                 .setBody("{\"code\":0,\"zpData\":{\"jobList\":[{\"encryptJobId\":\"latest_job\",\"encryptBossId\":\"b2\",\"jobName\":\"最新运维岗\",\"salaryDesc\":\"15-20K\"}]}}"));
                     } else if (url.contains("/job/detail.json?id=latest_job")) {
@@ -229,6 +216,7 @@ class BossReadOnlyMonitorTest {
             var expectBinding = new com.zeqi.application.scoring.entity.PlatformExpectationBindingEntity();
             expectBinding.setExpectId("exp_ops");
             expectBinding.setPositionName("运维工程师");
+            expectBinding.setCityCode("101270100");
             expectBinding.setCityName("成都");
             expectBinding.setExpectLabel("运维工程师 · 成都");
 
@@ -256,10 +244,15 @@ class BossReadOnlyMonitorTest {
             assertEquals(0, listeners.get(), "所有请求与响应监听必须在退出前完整解绑");
             assertFalse(manager.hasPendingBrowserEvents());
             assertFalse(result.hitLoginExpired());
+            assertEquals(1, visitedUrls.size());
+            assertTrue(visitedUrls.get(0).contains("city=101270100") && visitedUrls.get(0).contains("query=%E8%BF%90%E7%BB%B4%E5%B7%A5%E7%A8%8B%E5%B8%88"),
+                    "Boss 自选方向应直接导航到带城市和职位词的定向搜索页: " + visitedUrls.get(0));
             assertEquals(1, detailCalls.get());
             assertEquals(1, inserted.size());
             assertEquals("latest_job", inserted.get(0).getEncryptId());
+            assertEquals(com.zeqi.application.scoring.platform.CanonicalJob.SOURCE_KEYWORD_SEARCH, inserted.get(0).getSourceType());
             assertEquals("exp_ops", inserted.get(0).getSourceExpectId());
+            assertEquals("运维工程师 · 成都", inserted.get(0).getSourceExpectLabel());
             assertEquals("15-20K", inserted.get(0).getSalary());
         } finally {
             try {

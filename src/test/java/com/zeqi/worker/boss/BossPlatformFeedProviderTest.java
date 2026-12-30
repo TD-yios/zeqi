@@ -31,6 +31,30 @@ class BossPlatformFeedProviderTest {
         var empty = detect("{\"code\": 0, \"zpData\": {\"expectList\": []}}");
         assertEquals(STATUS_EMPTY, empty.status());
         assertTrue(empty.expectations().isEmpty());
+
+        var zeroLocation = detect("""
+                {"code":0,"zpData":{"expectList":[{"encryptExpectId":"exp-zero","positionName":"运维工程师","location":0,"locationName":"全国"}]}}
+                """);
+        assertEquals(STATUS_SUCCESS, zeroLocation.status());
+        assertEquals(1, zeroLocation.expectations().size());
+        assertNull(zeroLocation.expectations().getFirst().cityCode(), "location=0 不得落库为无效 cityCode=0");
+        assertEquals("全国", zeroLocation.expectations().getFirst().cityName());
+
+        // 数字 position 编码不得遮蔽后续有效 jobName，location=0 不得遮蔽后续有效 cityCode
+        var numericFieldsFallback = detect("""
+                {"code":0,"zpData":{"expectList":[{"id":42,"position":100101,"jobName":"Java开发","location":0,"cityCode":"101020100","cityName":"上海"}]}}
+                """);
+        assertEquals(STATUS_SUCCESS, numericFieldsFallback.status());
+        var parsedItem = numericFieldsFallback.expectations().getFirst();
+        assertEquals("Java开发", parsedItem.positionName());
+        assertEquals("100101", parsedItem.positionCode());
+        assertEquals("101020100", parsedItem.cityCode());
+        assertEquals("上海", parsedItem.cityName());
+
+        // 仅有纯数字 position 编码且缺少可读名称时，必须拒绝落库
+        assertEquals(STATUS_ERROR, detect("""
+                {"code":0,"zpData":{"expectList":[{"id":43,"position":100101,"location":"101020100","locationName":"上海"}]}}
+                """).status());
     }
 
     @Test

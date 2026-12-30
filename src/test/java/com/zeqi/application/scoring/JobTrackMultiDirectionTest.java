@@ -1793,4 +1793,28 @@ class JobTrackMultiDirectionTest {
             }
         }
     }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void groundedSkillsRejectsFabricatedVersionsToolsAndCertificatesWhileKeepingStrictSynonyms() {
+        org.json.JSONArray vue3 = new org.json.JSONArray(List.of("Vue3"));
+        assertEquals(List.of(), org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                JobTrackService.class, "groundedSkills", vue3, "负责 Vue2 老项目维护", null, List.of()));
+
+        org.json.JSONArray welder = new org.json.JSONArray(List.of("焊工证"));
+        assertEquals(List.of(), org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                JobTrackService.class, "groundedSkills", welder, "负责特种作业操作证资料归档", null, List.of()));
+
+        org.json.JSONArray jmeter = new org.json.JSONArray(List.of("JMeter"));
+        assertEquals(List.of(), org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                JobTrackService.class, "groundedSkills", jmeter, "使用 Python 完成自动化测试", null, List.of()));
+
+        org.json.JSONArray langGraph = new org.json.JSONArray(List.of("LangGraph"));
+        assertEquals(List.of(), org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                JobTrackService.class, "groundedSkills", langGraph, "仅使用 LangChain 开发业务系统", null, List.of()));
+
+        org.json.JSONArray k8s = new org.json.JSONArray(List.of("K8s"));
+        assertEquals(List.of("K8s"), org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                JobTrackService.class, "groundedSkills", k8s, "维护 Kubernetes 集群", null, List.of()));
+    }
 }

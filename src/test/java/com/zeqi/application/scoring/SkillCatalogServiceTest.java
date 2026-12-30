@@ -843,4 +843,42 @@ class SkillCatalogServiceTest {
         assertEquals("LOCAL_RULE", fallbackResp.getMode());
         assertNotNull(fallbackResp.getAiFallbackReason());
     }
+
+    @Test
+    void reverseAliasMatchingSupportsStrictSynonymsWithoutFabricatingVersionsToolsOrCertificates() {
+        // 严格 1:1 等价同义词支持双向匹配（岗位匹配与简历核验均安全放行）
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟练掌握 kubernetes 集群管理", "K8s"));
+        assertTrue(CrossIndustrySkillCatalog.matchesSkillEvidence("维护 kubernetes 集群", "K8s"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟悉 golang 并发编程", "Go"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟悉 postgresql 索引调优", "Postgres"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("精通 dotnet core 服务开发", ".NET"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟练使用 power bi 看板开发", "PowerBI"));
+        assertTrue(CrossIndustrySkillCatalog.matchesProfileSkill("熟悉 site reliability 工程实践", "SRE"));
+
+        // 严禁跨版本、跨具体工具/库、跨资格证书反向推断（零编造红线 + 防岗位技能分虚高）
+        assertFalse(CrossIndustrySkillCatalog.matchesSkillEvidence("负责 vue2 老项目维护", "Vue3"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("负责 vue2 老项目维护", "Vue3"));
+        assertFalse(CrossIndustrySkillCatalog.matchesSkillEvidence("负责特种作业操作证资料归档", "焊工证"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("负责特种作业操作证资料归档", "焊工证"));
+        assertFalse(CrossIndustrySkillCatalog.matchesSkillEvidence("使用 python 完成自动化测试", "JMeter"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("使用 python 完成自动化测试", "JMeter"));
+        assertFalse(CrossIndustrySkillCatalog.matchesSkillEvidence("仅使用 langchain 开发业务系统", "LangGraph"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("仅使用 langchain 开发业务系统", "LangGraph"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("熟练使用 playwright 进行端到端测试", "JMeter"));
+        assertFalse(CrossIndustrySkillCatalog.matchesProfileSkill("熟悉华为云资源运维", "AWS"));
+        assertFalse(CrossIndustrySkillCatalog.matchesSkillEvidence("负责桌面日常运维支持", "SRE"));
+        assertFalse(CrossIndustrySkillCatalog.matchesSkillEvidence("精通 c# 后端开发", ".NET"));
+
+        // 具体经历仍可正向证明其上位标准技能（具体→上位不违背事实）
+        assertTrue(CrossIndustrySkillCatalog.matchesSkillEvidence("持有效焊工证", "特种作业操作证"));
+        assertTrue(CrossIndustrySkillCatalog.matchesSkillEvidence("负责 vue3 组件库开发", "Vue"));
+
+        // 通用办公/软技能识别：Excel/跨部门沟通为通用词；Tableau/Power BI/公文写作/Linux 为专业技能
+        assertTrue(CrossIndustrySkillCatalog.isGenericWorkplaceSkill("Excel"));
+        assertTrue(CrossIndustrySkillCatalog.isGenericWorkplaceSkill("跨部门沟通"));
+        assertFalse(CrossIndustrySkillCatalog.isGenericWorkplaceSkill("Tableau"));
+        assertFalse(CrossIndustrySkillCatalog.isGenericWorkplaceSkill("Power BI"));
+        assertFalse(CrossIndustrySkillCatalog.isGenericWorkplaceSkill("公文写作"));
+        assertFalse(CrossIndustrySkillCatalog.isGenericWorkplaceSkill("Linux"));
+    }
 }

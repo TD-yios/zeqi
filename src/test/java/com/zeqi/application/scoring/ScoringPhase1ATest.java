@@ -1931,7 +1931,7 @@ class ScoringPhase1ATest {
 
     @Test
     void blankJobDescriptionIsNotPenalizedAsBriefWhileShortNonEmptyJdIsPenalized() {
-        assertEquals("pre-v3.6", PreScreenScoringService.PRE_SCREEN_VERSION);
+        assertEquals("pre-v3.7", PreScreenScoringService.PRE_SCREEN_VERSION);
         PreScreenScoringService svc = new PreScreenScoringService(null, null);
         PreferenceProfileDto profile = PreferenceProfileDto.builder()
                 .targetRoles(List.of("解决方案工程师"))
@@ -2726,6 +2726,363 @@ class ScoringPhase1ATest {
         List<String> deliverBlocks = PreScreenScoringService.evaluateAutoDeliverBlockReasons(
                 collabJob, profile, Set.of(), Set.of(), Set.of("硬件运维"), Set.of(), true);
         assertFalse(deliverBlocks.isEmpty(), "自动投递的正文黑名单保护绝不能放宽");
+    }
+
+    @Test
+    void offTopicRoleAndSkillCapsGradeAtCWithoutDoubleRiskPenaltyOrFalsePositives() {
+        PreScreenScoringService svc = new PreScreenScoringService(null, null);
+        PreferenceProfileDto opsProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux", "Docker", "K8s", "Nginx", "Shell"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(11)
+                .hardFloorSalaryK(6)
+                .homeCity("全国")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        LocalDateTime now = LocalDateTime.of(2026, 12, 30, 22, 0);
+
+        // 1. 复现 FB-1230-05：游戏线上客服（8-10K + 新出热岗 98 + 100-499人不需要融资），0 方向且 0 技能命中必须封顶 C 级且不重复扣 riskPenalty
+        BossJobDataEntity customerService = new BossJobDataEntity();
+        customerService.setId(801L);
+        customerService.setEncryptId("offtopic-cs");
+        customerService.setCompanyName("某游戏运营公司");
+        customerService.setJobName("游戏线上客服+不打电话");
+        customerService.setSalary("8-10K");
+        customerService.setLocation("成都·龙泉驿区");
+        customerService.setExperience("经验不限");
+        customerService.setDegree("学历不限");
+        customerService.setFinancingStage("不需要融资");
+        customerService.setCompanyScale("100-499人");
+        customerService.setHrActiveStatus("刚刚活跃");
+        customerService.setHrStatusObservedAt(now);
+        customerService.setFirstSeenAt(now.minusHours(2));
+        customerService.setLastSeenAt(now);
+        customerService.setJobDescription("负责解答玩家游戏内充值、账号与活动咨询，打字沟通，无需打电话，五险一金，团队氛围融洽。");
+
+        JobEvaluationEntity csEval = svc.evaluateSingleBossJob(customerService, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        Map<String, DimensionScore> csDims = PreScreenScoringService.parseDimensions(csEval.getDimensionScoresJson());
+        assertEquals(10.0, csDims.get(ScoringModels.DIM_ROLE_SKILL_FIT).getScore(), "双零命中跨行岗应压低岗位技能分至地板 10.0");
+        assertEquals(0.0, csEval.getRiskPenalty(), "不叠加 riskPenalty 防止双重惩罚");
+        assertTrue(Set.of("C", "D").contains(csEval.getGrade()), "跨行游戏客服绝不可获评 B 级，实际=" + csEval.getGrade());
+        assertTrue(csEval.getRedFlagsJson().contains("封顶C级"));
+
+        // 0ms 权重重算必须继续维持 C 级封顶（哪怕用户调高公司稳定性与新鲜度权重）
+        var reweighted = PreScreenScoringService.reweightEvaluation(csEval, csDims, opsProfile);
+        assertTrue(Set.of("C", "D").contains(reweighted.getGrade()), "0ms 权重重算不得反弹回 B/A/S");
+
+        // 2. 高稳定性大企跨行岗（如已上市万人银行押运）同样必须封顶 C 级
+        BossJobDataEntity bankEscort = new BossJobDataEntity();
+        bankEscort.setId(802L);
+        bankEscort.setEncryptId("offtopic-escort");
+        bankEscort.setCompanyName("某国有商业银行");
+        bankEscort.setJobName("押运专员");
+        bankEscort.setSalary("8-10K");
+        bankEscort.setLocation("北京");
+        bankEscort.setFinancingStage("已上市");
+        bankEscort.setCompanyScale("10000人以上");
+        bankEscort.setHrActiveStatus("刚刚活跃");
+        bankEscort.setHrStatusObservedAt(now);
+        bankEscort.setFirstSeenAt(now.minusHours(1));
+        bankEscort.setLastSeenAt(now);
+        bankEscort.setJobDescription("负责网点现金押运、安全交接与日常安保巡查，双休五险一金带薪年假。");
+
+        JobEvaluationEntity escortEval = svc.evaluateSingleBossJob(bankEscort, opsProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertTrue(Set.of("C", "D").contains(escortEval.getGrade()), "大厂/上市跨行押运岗不得靠公司稳定性混成 B 级，实际=" + escortEval.getGrade());
+
+        // 3. 防误杀：仅填 targetRoles 未填 coreSkills 时，「运维工程师」词干「运维」应命中「IT运维专员」，不得误封顶
+        PreferenceProfileDto roleOnlyProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(11)
+                .homeCity("全国")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity opsSpecialist = new BossJobDataEntity();
+        opsSpecialist.setId(803L);
+        opsSpecialist.setEncryptId("ops-stem-hit");
+        opsSpecialist.setCompanyName("某科技公司");
+        opsSpecialist.setJobName("IT运维专员");
+        opsSpecialist.setSalary("9-11K");
+        opsSpecialist.setLocation("成都");
+        opsSpecialist.setFinancingStage("不需要融资");
+        opsSpecialist.setCompanyScale("500-999人");
+        opsSpecialist.setHrActiveStatus("刚刚活跃");
+        opsSpecialist.setHrStatusObservedAt(now);
+        opsSpecialist.setFirstSeenAt(now.minusHours(1));
+        opsSpecialist.setLastSeenAt(now);
+        opsSpecialist.setJobDescription("负责公司日常桌面支持、网络维护与服务器日常运维巡检，周末双休五险一金。");
+
+        JobEvaluationEntity stemEval = svc.evaluateSingleBossJob(opsSpecialist, roleOnlyProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(stemEval.getRedFlagsJson().contains("封顶C级"), "命中去职级词干「运维」的同类岗不应被误判为跨行封顶");
+        assertTrue(Set.of("S", "A", "B").contains(stemEval.getGrade()), "对口同类岗应保持正常评级，实际=" + stemEval.getGrade());
+
+        // 4. 防误杀：尚未抓到 JD（正文为空）或央国企公告汇总（NOTICE）不得误封顶
+        BossJobDataEntity noJdJob = new BossJobDataEntity();
+        noJdJob.setId(804L);
+        noJdJob.setEncryptId("no-jd");
+        noJdJob.setJobName("技术岗");
+        noJdJob.setJobDescription("");
+        assertFalse(PreScreenScoringService.isCompletelyOffTopicRoleAndSkill(noJdJob, List.of(), opsProfile, false));
+        assertFalse(PreScreenScoringService.isCompletelyOffTopicRoleAndSkill(noJdJob, List.of(), opsProfile, true));
+
+        BossJobDataEntity soeNotice = new BossJobDataEntity();
+        soeNotice.setId(805L);
+        soeNotice.setEncryptId("soe-notice");
+        soeNotice.setEntryType("NOTICE");
+        soeNotice.setJobName("某央企 2026 年度社会招聘公告");
+        soeNotice.setJobDescription("本次公开招聘涵盖多个职能及技术岗位，具体岗位表详见官网附件说明。");
+        assertFalse(PreScreenScoringService.isCompletelyOffTopicRoleAndSkill(soeNotice, List.of(), opsProfile, true));
+
+        // 5. 简历含通用办公技能（如 Excel / 跨部门沟通）时，跨行客服仅命中通用词不得绕过 C 级封顶
+        PreferenceProfileDto opsWithGeneralSkills = PreferenceProfileDto.builder()
+                .targetRoles(List.of("运维工程师"))
+                .coreSkills(List.of("Linux", "Docker", "K8s", "Excel", "跨部门沟通"))
+                .expectedSalaryMinK(8)
+                .expectedSalaryMaxK(11)
+                .hardFloorSalaryK(6)
+                .homeCity("全国")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity csWithExcel = new BossJobDataEntity();
+        csWithExcel.setId(806L);
+        csWithExcel.setEncryptId("offtopic-cs-excel");
+        csWithExcel.setCompanyName("某游戏运营公司");
+        csWithExcel.setJobName("游戏线上客服+不打电话");
+        csWithExcel.setSalary("8-10K");
+        csWithExcel.setLocation("成都·高新区");
+        csWithExcel.setFinancingStage("不需要融资");
+        csWithExcel.setCompanyScale("500-999人");
+        csWithExcel.setHrActiveStatus("刚刚活跃");
+        csWithExcel.setHrStatusObservedAt(now);
+        csWithExcel.setFirstSeenAt(now.minusHours(1));
+        csWithExcel.setLastSeenAt(now);
+        csWithExcel.setJobDescription("负责解答玩家游戏内问题，打字沟通不打电话，熟练使用Excel/Office办公软件，具备良好的跨部门沟通能力。");
+
+        JobEvaluationEntity csExcelEval = svc.evaluateSingleBossJob(csWithExcel, opsWithGeneralSkills, Set.of(), Set.of(), Set.of(), null, now);
+        Map<String, DimensionScore> csExcelDims = PreScreenScoringService.parseDimensions(csExcelEval.getDimensionScoresJson());
+        assertEquals(10.0, csExcelDims.get(ScoringModels.DIM_ROLE_SKILL_FIT).getScore());
+        assertTrue(csExcelDims.get(ScoringModels.DIM_ROLE_SKILL_FIT).getReason().contains("仅命中通用基础能力"));
+        assertEquals(0.0, csExcelEval.getRiskPenalty());
+        assertTrue(Set.of("C", "D").contains(csExcelEval.getGrade()), "仅命中通用办公技能的跨行客服仍必须封顶 C 级，实际=" + csExcelEval.getGrade());
+        assertTrue(Set.of("C", "D").contains(PreScreenScoringService.reweightEvaluation(csExcelEval, csExcelDims, opsWithGeneralSkills).getGrade()));
+
+        // 6. 防误杀非技术通用岗位：用户技能全属通用办公类时，正常命中核心技能不得误封顶
+        PreferenceProfileDto adminProfile = PreferenceProfileDto.builder()
+                .targetRoles(List.of("行政专员"))
+                .coreSkills(List.of("Excel/Office办公", "公文/宣传与汇报材料"))
+                .expectedSalaryMinK(6)
+                .expectedSalaryMaxK(9)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity secretaryJob = new BossJobDataEntity();
+        secretaryJob.setId(807L);
+        secretaryJob.setEncryptId("admin-secretary");
+        secretaryJob.setCompanyName("某集团公司");
+        secretaryJob.setJobName("总经理秘书");
+        secretaryJob.setSalary("7-9K");
+        secretaryJob.setLocation("成都");
+        secretaryJob.setFinancingStage("不需要融资");
+        secretaryJob.setCompanyScale("500-999人");
+        secretaryJob.setHrActiveStatus("刚刚活跃");
+        secretaryJob.setHrStatusObservedAt(now);
+        secretaryJob.setFirstSeenAt(now.minusHours(1));
+        secretaryJob.setLastSeenAt(now);
+        secretaryJob.setJobDescription("负责高管日程协调、公文写作、会议纪要及日常Excel报表汇总，双休五险一金。");
+
+        JobEvaluationEntity adminEval = svc.evaluateSingleBossJob(secretaryJob, adminProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(adminEval.getRedFlagsJson().contains("封顶C级"), "纯通用技能用户命中对口技能不得误封顶");
+        assertTrue(Set.of("S", "A", "B").contains(adminEval.getGrade()), "非技术通用岗应维持正常评级，实际=" + adminEval.getGrade());
+
+        // 7. 升级迁移验收：旧版 pre-v3.6 存量跨行 B 级记录升级到 pre-v3.7 后被识别为过期并自动整库重算降档，同时保住真运维高分
+        BossJobDataEntity realOps = new BossJobDataEntity();
+        realOps.setId(808L);
+        realOps.setEncryptId("real-ops-job");
+        realOps.setCompanyName("某云计算公司");
+        realOps.setJobName("应用系统运维工程师");
+        realOps.setSalary("9-12K");
+        realOps.setLocation("成都·高新区");
+        realOps.setFinancingStage("已上市");
+        realOps.setCompanyScale("1000-9999人");
+        realOps.setHrActiveStatus("刚刚活跃");
+        realOps.setHrStatusObservedAt(now);
+        realOps.setFirstSeenAt(now.minusHours(1));
+        realOps.setLastSeenAt(now);
+        realOps.setJobDescription("负责核心应用系统高可用部署与自动化运维，熟练掌握Linux、Docker、Kubernetes、Nginx及Shell脚本，周末双休六险一金。");
+
+        BossJobDataEntity gameCompanion = new BossJobDataEntity();
+        gameCompanion.setId(809L);
+        gameCompanion.setEncryptId("offtopic-companion");
+        gameCompanion.setCompanyName("某电竞俱乐部");
+        gameCompanion.setJobName("王者荣耀陪玩线上游戏体验官");
+        gameCompanion.setSalary("8-11K");
+        gameCompanion.setLocation("成都");
+        gameCompanion.setFinancingStage("不需要融资");
+        gameCompanion.setCompanyScale("100-499人");
+        gameCompanion.setHrActiveStatus("刚刚活跃");
+        gameCompanion.setHrStatusObservedAt(now);
+        gameCompanion.setFirstSeenAt(now.minusHours(1));
+        gameCompanion.setLastSeenAt(now);
+        gameCompanion.setJobDescription("线上语音陪玩带飞王者荣耀，时间自由，性格开朗，熟练使用常用办公聊天软件。");
+
+        Map<String, JobEvaluationEntity> evalStore = new LinkedHashMap<>();
+        AtomicLong evalIdGen = new AtomicLong(1L);
+        String profileHash = PreferenceProfileService.computeInputHash(opsWithGeneralSkills);
+        opsWithGeneralSkills.setScoringRevision(5L);
+        opsWithGeneralSkills.setProfileInputHash(profileHash);
+        List<BossJobDataEntity> upgradeBatch = List.of(csWithExcel, bankEscort, gameCompanion, realOps);
+        for (BossJobDataEntity job : upgradeBatch) {
+            JobEvaluationEntity legacy = new JobEvaluationEntity();
+            legacy.setId(evalIdGen.getAndIncrement());
+            legacy.setPlatform(ScoringModels.PLATFORM_BOSS);
+            legacy.setJobKey(BossService.buildBossJobKey(job));
+            legacy.setEvalStage(ScoringModels.STAGE_PRE_SCREEN);
+            legacy.setPromptVersion("pre-v3.6");
+            legacy.setScoringRevision(5L);
+            legacy.setProfileInputHash(profileHash);
+            legacy.setTotalScore(job == realOps ? 88.7 : 65.0);
+            legacy.setGrade(job == realOps ? "S" : "B");
+            legacy.setStaleFlag(0);
+            legacy.setAnalyzedAt(LocalDateTime.now());
+            evalStore.put(legacy.getJobKey(), legacy);
+            assertFalse(PreScreenScoringService.isEvaluationCurrent(legacy, opsWithGeneralSkills),
+                    "旧版 pre-v3.6 记录必须触发自动重算");
+        }
+
+        BossService mockBossSvc = mock(BossService.class);
+        when(mockBossSvc.listAllBossJobs()).thenReturn(upgradeBatch);
+        PreScreenScoringService rescoreSvc = new PreScreenScoringService(mockBossSvc, createInMemoryEvaluationMapper(evalStore, evalIdGen));
+        PreScreenScoringService.RescoreSummary summary = rescoreSvc.rescoreBossJobsConsistent(opsWithGeneralSkills);
+        assertEquals(4, summary.syncedNow());
+        for (BossJobDataEntity job : upgradeBatch) {
+            JobEvaluationEntity updated = evalStore.get(BossService.buildBossJobKey(job));
+            assertEquals(PreScreenScoringService.PRE_SCREEN_VERSION, updated.getPromptVersion());
+            assertTrue(PreScreenScoringService.isEvaluationCurrent(updated, opsWithGeneralSkills));
+        }
+        assertTrue(Set.of("C", "D").contains(evalStore.get("offtopic-cs-excel").getGrade()));
+        assertTrue(Set.of("C", "D").contains(evalStore.get("offtopic-escort").getGrade()));
+        assertTrue(Set.of("C", "D").contains(evalStore.get("offtopic-companion").getGrade()));
+        assertTrue(Set.of("S", "A").contains(evalStore.get("real-ops-job").getGrade()),
+                "真实对口运维岗升级后必须维持 S/A，实际=" + evalStore.get("real-ops-job").getGrade());
+
+        // 8. P1 回归：加分技能严格保持单调正向，不得反向否定已命中的核心技能（复现 BI Developer: Tableau + Power BI + 加分 SQL）
+        BossJobDataEntity biJob = new BossJobDataEntity();
+        biJob.setId(810L);
+        biJob.setEncryptId("bi-dev-job");
+        biJob.setCompanyName("某互联网科技公司");
+        biJob.setJobName("BI Developer");
+        biJob.setSalary("18-24K");
+        biJob.setLocation("上海");
+        biJob.setFinancingStage("已上市");
+        biJob.setCompanyScale("1000-9999人");
+        biJob.setHrActiveStatus("刚刚活跃");
+        biJob.setHrStatusObservedAt(now);
+        biJob.setFirstSeenAt(now.minusHours(1));
+        biJob.setLastSeenAt(now);
+        biJob.setJobDescription("负责企业级商业智能看板建设与指标体系维护，熟练掌握 Tableau 与 Power BI 可视化开发，双休五险一金。");
+
+        PreferenceProfileDto biWithoutBonus = PreferenceProfileDto.builder()
+                .coreSkills(List.of("Tableau", "Power BI"))
+                .expectedSalaryMinK(15)
+                .expectedSalaryMaxK(25)
+                .homeCity("上海")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        PreferenceProfileDto biWithSqlBonus = PreferenceProfileDto.builder()
+                .coreSkills(List.of("Tableau", "Power BI"))
+                .bonusSkills(List.of("SQL"))
+                .expectedSalaryMinK(15)
+                .expectedSalaryMaxK(25)
+                .homeCity("上海")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        PreferenceProfileDto biWithSqlCore = PreferenceProfileDto.builder()
+                .coreSkills(List.of("Tableau", "Power BI", "SQL"))
+                .expectedSalaryMinK(15)
+                .expectedSalaryMaxK(25)
+                .homeCity("上海")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        JobEvaluationEntity biBaseEval = svc.evaluateSingleBossJob(biJob, biWithoutBonus, Set.of(), Set.of(), Set.of(), null, now);
+        JobEvaluationEntity biBonusEval = svc.evaluateSingleBossJob(biJob, biWithSqlBonus, Set.of(), Set.of(), Set.of(), null, now);
+        JobEvaluationEntity biCoreSqlEval = svc.evaluateSingleBossJob(biJob, biWithSqlCore, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(biBonusEval.getRedFlagsJson().contains("封顶C级"), "添加加分技能 SQL 绝不可把双核心命中的 BI 岗误判跨行");
+        assertEquals(biBaseEval.getGrade(), biBonusEval.getGrade(), "加分技能未命中时应保持与无加分技能完全同档评级");
+        assertTrue(Set.of("S", "A").contains(biBonusEval.getGrade()), "BI 对口岗应获 S/A，实际=" + biBonusEval.getGrade());
+        assertFalse(biCoreSqlEval.getRedFlagsJson().contains("封顶C级"), "Tableau/Power BI 属专业 BI 工具，核心含 SQL 时命中 BI 看板亦不得误封顶");
+
+        // 即便核心技能全为纯通用办公技能，额外配置技术加分技能也不得反向触发封顶
+        PreferenceProfileDto officeCoreWithTechBonus = PreferenceProfileDto.builder()
+                .coreSkills(List.of("Excel/Office办公", "跨部门沟通"))
+                .bonusSkills(List.of("Python"))
+                .expectedSalaryMinK(6)
+                .expectedSalaryMaxK(9)
+                .homeCity("成都")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        BossJobDataEntity officeAssist = new BossJobDataEntity();
+        officeAssist.setId(811L);
+        officeAssist.setEncryptId("office-assist");
+        officeAssist.setCompanyName("某集团公司");
+        officeAssist.setJobName("综合业务助理");
+        officeAssist.setSalary("7-9K");
+        officeAssist.setLocation("成都");
+        officeAssist.setFinancingStage("不需要融资");
+        officeAssist.setCompanyScale("500-999人");
+        officeAssist.setHrActiveStatus("刚刚活跃");
+        officeAssist.setHrStatusObservedAt(now);
+        officeAssist.setFirstSeenAt(now.minusHours(1));
+        officeAssist.setLastSeenAt(now);
+        officeAssist.setJobDescription("负责团队日常数据台账维护、Excel 报表制作与跨部门沟通协调，双休五险一金。");
+        JobEvaluationEntity officeBonusEval = svc.evaluateSingleBossJob(officeAssist, officeCoreWithTechBonus, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(officeBonusEval.getRedFlagsJson().contains("封顶C级"), "加分技能 Python 不得反向屏蔽纯通用核心技能的命中");
+
+        // 9. P2 回归：技能别名反向映射（用户填 K8s，JD 写 Kubernetes，必须与填 Kubernetes 同级，不得误判跨行）
+        BossJobDataEntity k8sJdJob = new BossJobDataEntity();
+        k8sJdJob.setId(812L);
+        k8sJdJob.setEncryptId("k8s-alias-job");
+        k8sJdJob.setCompanyName("某云计算大厂");
+        k8sJdJob.setJobName("Platform Engineer");
+        k8sJdJob.setSalary("22-30K");
+        k8sJdJob.setLocation("上海");
+        k8sJdJob.setFinancingStage("已上市");
+        k8sJdJob.setCompanyScale("1000-9999人");
+        k8sJdJob.setHrActiveStatus("刚刚活跃");
+        k8sJdJob.setHrStatusObservedAt(now);
+        k8sJdJob.setFirstSeenAt(now.minusHours(1));
+        k8sJdJob.setLastSeenAt(now);
+        k8sJdJob.setJobDescription("Responsible for production Kubernetes cluster management, CI pipelines, and high availability.");
+
+        PreferenceProfileDto k8sAliasProfile = PreferenceProfileDto.builder()
+                .coreSkills(List.of("K8s"))
+                .expectedSalaryMinK(20)
+                .expectedSalaryMaxK(30)
+                .homeCity("上海")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        PreferenceProfileDto k8sCanonProfile = PreferenceProfileDto.builder()
+                .coreSkills(List.of("Kubernetes"))
+                .expectedSalaryMinK(20)
+                .expectedSalaryMaxK(30)
+                .homeCity("上海")
+                .weights(ScoringModels.defaultPresets().get(0).getWeights())
+                .hardVetoRules(new HardVetoRules())
+                .build();
+        JobEvaluationEntity aliasEval = svc.evaluateSingleBossJob(k8sJdJob, k8sAliasProfile, Set.of(), Set.of(), Set.of(), null, now);
+        JobEvaluationEntity canonEval = svc.evaluateSingleBossJob(k8sJdJob, k8sCanonProfile, Set.of(), Set.of(), Set.of(), null, now);
+        assertFalse(aliasEval.getRedFlagsJson().contains("封顶C级"), "核心技能 K8s 必须通过反向别名命中 Kubernetes JD");
+        assertEquals(canonEval.getGrade(), aliasEval.getGrade(), "K8s 与 Kubernetes 应对同一 Kubernetes 岗位评出相同等级");
+        assertTrue(Set.of("S", "A").contains(aliasEval.getGrade()), "Kubernetes 对口岗应获 S/A，实际=" + aliasEval.getGrade());
     }
 
     private JobEvaluationMapper createInMemoryEvaluationMapper(

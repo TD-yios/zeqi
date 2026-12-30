@@ -3142,8 +3142,8 @@ public class JobTrackService {
         List<String> core = draft.getCoreSkills() != null ? cleanKeywords(draft.getCoreSkills()) : List.of();
         List<String> bonus = draft.getBonusSkills() != null ? cleanKeywords(draft.getBonusSkills()) : List.of();
         if (!useOriginalEvidence) {
-            core = core.stream().filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(currentText, skill)).toList();
-            bonus = bonus.stream().filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(currentText, skill)).toList();
+            core = core.stream().filter(skill -> CrossIndustrySkillCatalog.matchesSkillEvidence(currentText, skill)).toList();
+            bonus = bonus.stream().filter(skill -> CrossIndustrySkillCatalog.matchesSkillEvidence(currentText, skill)).toList();
         }
         List<String> levels = draft.getSuggestedTargetLevels() != null
                 ? draft.getSuggestedTargetLevels().stream().filter(ResumeParserService.ALLOWED_TARGET_LEVELS::contains).distinct().toList()
@@ -3164,8 +3164,8 @@ public class JobTrackService {
         String lower = resume != null ? resume.toLowerCase(Locale.ROOT) : "";
         String lowerRaw = rawSanitizedResume != null ? rawSanitizedResume.toLowerCase(Locale.ROOT) : "";
         return cleanKeywords(jsonArrayToList(skills)).stream()
-                .filter(skill -> CrossIndustrySkillCatalog.matchesProfileSkill(lower, skill)
-                        || (!lowerRaw.isEmpty() && CrossIndustrySkillCatalog.matchesProfileSkill(lowerRaw, skill))
+                .filter(skill -> CrossIndustrySkillCatalog.matchesSkillEvidence(lower, skill)
+                        || (!lowerRaw.isEmpty() && CrossIndustrySkillCatalog.matchesSkillEvidence(lowerRaw, skill))
                         || (extracted != null && extracted.stream().anyMatch(skill::equalsIgnoreCase)))
                 .toList();
     }

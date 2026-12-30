@@ -53,7 +53,7 @@ import java.util.stream.Collectors;
 public class PreScreenScoringService {
 
     private static final ObjectMapper MAPPER = new ObjectMapper();
-    public static final String PRE_SCREEN_VERSION = "pre-v3.6";
+    public static final String PRE_SCREEN_VERSION = "pre-v3.7";
     /** 同步整库原子重算上限；超出时交由单一后台串行线程整库原子完成，杜绝半新半旧混排 */
     public static final int SYNC_RESCORE_LIMIT = 2000;
     private static final int MAX_SQLITE_RETRY_ATTEMPTS = 5;
@@ -1589,6 +1589,73 @@ public class PreScreenScoringService {
 
     // ==================== 9 维本地规则打分 ====================
 
+    private static final Pattern ROLE_LEADING_SENIORITY_PATTERN = Pattern.compile(
+            "^(?:高级|资深|中级|初级|实习|全职|兼职)+");
+    private static final Pattern ROLE_TRAILING_TITLE_PATTERN = Pattern.compile(
+            "(?:高级|资深|中级|初级|助理|实习)?(?:工程师|专员|主管|经理|总监|专家|顾问|负责人|实习生|人员|岗位|岗|师)+$");
+
+    private static String buildRoleSkillBodyLower(BossJobDataEntity job, List<String> labels) {
+        String labelsStr = labels != null && !labels.isEmpty() ? String.join(" ", labels) : "";
+        return (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " "
+                + safe(job.getMajorRequirements()) + " " + labelsStr)
+                .toLowerCase(Locale.ROOT);
+    }
+
+    public static String extractRoleCoreStem(String rawRole) {
+        if (rawRole == null || rawRole.isBlank()) return null;
+        String trimmed = rawRole.trim();
+        String stripped = ROLE_TRAILING_TITLE_PATTERN.matcher(trimmed).replaceFirst("").trim();
+        stripped = ROLE_LEADING_SENIORITY_PATTERN.matcher(stripped).replaceFirst("").trim();
+        if (stripped.isEmpty() || stripped.equals(trimmed) || stripped.length() < 2) {
+            return null;
+        }
+        return stripped;
+    }
+
+    /**
+     * 判断岗位在已获取完整正文时是否与当前方向的目标岗位和专业技能均无交集（明显跨行/不对口岗位）。
+     * - 未配置目标岗位与核心技能、尚未拿到完整 JD 正文或央国企汇总公告条目均返回 false，避免误杀；
+     * - 目标岗位额外做轻量去职级词干校验（如「运维工程师」→「运维」），防止未填 coreSkills 时误伤「Linux运维」「IT运维专员」；
+     * - 若用户配置了具体专业技能（非纯通用办公能力），仅命中 Excel/Office/跨部门沟通 等通用词条不视作对口；
+     *   若用户技能全部为通用办公类（如行政/综合岗位），仍按全部核心/加分技能正常判定，绝不误伤非技术人群。
+     */
+    public static boolean isCompletelyOffTopicRoleAndSkill(
+            BossJobDataEntity job,
+            List<String> labels,
+            PreferenceProfileDto profile,
+            boolean fullDescriptionAvailable
+    ) {
+        if (job == null || profile == null || !fullDescriptionAvailable) return false;
+        if ("NOTICE".equalsIgnoreCase(job.getEntryType())) return false;
+        if (safe(job.getJobDescription()).isBlank()) return false;
+
+        List<String> targetRoles = PreferenceProfileService.splitAndCleanTagList(profile.getTargetRoles());
+        List<String> coreSkills = PreferenceProfileService.splitAndCleanTagList(profile.getCoreSkills());
+        if (targetRoles.isEmpty() && coreSkills.isEmpty()) return false;
+
+        List<String> bonusSkills = PreferenceProfileService.splitAndCleanTagList(profile.getBonusSkills());
+        String bodyLower = buildRoleSkillBodyLower(job, labels);
+        if (bodyLower.isBlank()) return false;
+
+        for (String role : targetRoles) {
+            if (matchesTerm(bodyLower, role)) return false;
+            String stem = extractRoleCoreStem(role);
+            if (stem != null && matchesTerm(bodyLower, stem)) return false;
+        }
+        // 仅依据核心技能判断是否包含专业技能，严禁让加分技能反向屏蔽已命中的核心技能（保持加分项严格单调正向）
+        boolean hasSpecializedCoreSkills = coreSkills.stream()
+                .anyMatch(s -> !CrossIndustrySkillCatalog.isGenericWorkplaceSkill(s));
+        for (String skill : coreSkills) {
+            if (hasSpecializedCoreSkills && CrossIndustrySkillCatalog.isGenericWorkplaceSkill(skill)) continue;
+            if (CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, skill)) return false;
+        }
+        for (String bonus : bonusSkills) {
+            if (hasSpecializedCoreSkills && CrossIndustrySkillCatalog.isGenericWorkplaceSkill(bonus)) continue;
+            if (CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, bonus)) return false;
+        }
+        return true;
+    }
+
     private DimensionScore scoreRoleSkillFit(
             BossJobDataEntity job,
             List<String> labels,
@@ -1601,15 +1668,14 @@ public class PreScreenScoringService {
         List<String> bonusSkills = PreferenceProfileService.splitAndCleanTagList(profile.getBonusSkills());
 
         String titleLower = safe(job.getJobName()).toLowerCase(Locale.ROOT);
-        String bodyLower = (safe(job.getJobName()) + " " + safe(job.getJobDescription()) + " "
-                + safe(job.getMajorRequirements()) + " " + String.join(" ", labels))
-                .toLowerCase(Locale.ROOT);
+        String bodyLower = buildRoleSkillBodyLower(job, labels);
 
         if (targetRoles.isEmpty() && coreSkills.isEmpty() && bodyLower.isBlank()) {
             return unknownDimension(ScoringModels.DIM_ROLE_SKILL_FIT, "尚未填写目标岗位或核心技能，无法计算技能匹配度");
         }
 
-        double score = 30.0;
+        boolean offTopic = isCompletelyOffTopicRoleAndSkill(job, labels, profile, fullDescriptionAvailable);
+        double score = offTopic ? 10.0 : 30.0;
         List<String> notes = new ArrayList<>();
 
         // 1. 目标岗位方向匹配（最多 +32 分，ASCII 词采用边界匹配防子串误命中）
@@ -1628,7 +1694,8 @@ public class PreScreenScoringService {
             score += rolePts;
             if (titleHit) notes.add("标题直中目标方向");
             else if (roleHits > 0) notes.add("JD关联目标方向");
-        } else {
+            else if (offTopic) notes.add("未命中目标岗位方向");
+        } else if (!offTopic) {
             score += 16.0;
         }
 
@@ -1642,26 +1709,30 @@ public class PreScreenScoringService {
                     if (hitNames.size() < 3) hitNames.add(skill);
                 }
             }
-            double ratio = (double) hit / Math.min(coreSkills.size(), 6);
-            double skillPts = Math.min(32.0, ratio * 32.0);
-            score += skillPts;
-            if (hit > 0) {
-                notes.add("核心技能命中 " + hit + "/" + coreSkills.size() + "(" + String.join("/", hitNames) + ")");
-                topReasons.add("技能命中 " + hit + "/" + coreSkills.size());
+            if (offTopic) {
+                notes.add(hit > 0 ? "仅命中通用基础能力，未命中专业核心技能" : "未命中设定核心技能");
             } else {
-                notes.add("未命中设定核心技能");
+                double ratio = (double) hit / Math.min(coreSkills.size(), 6);
+                double skillPts = Math.min(32.0, ratio * 32.0);
+                score += skillPts;
+                if (hit > 0) {
+                    notes.add("核心技能命中 " + hit + "/" + coreSkills.size() + "(" + String.join("/", hitNames) + ")");
+                    topReasons.add("技能命中 " + hit + "/" + coreSkills.size());
+                } else {
+                    notes.add("未命中设定核心技能");
+                }
             }
-        } else {
+        } else if (!offTopic) {
             score += 14.0;
         }
 
-        // 3. 加分技能（最多 +6 分）
-        if (!bonusSkills.isEmpty()) {
+        // 3. 加分技能（最多 +6 分；完全跨行岗位不再因通用加分项抬高岗位技能分）
+        if (!offTopic && !bonusSkills.isEmpty()) {
             long bHit = bonusSkills.stream().filter(s -> CrossIndustrySkillCatalog.matchesProfileSkill(bodyLower, s)).count();
             score += Math.min(6.0, bHit * 3.0);
         }
 
-        // 4. 经验/职级兼容度微调（仅在用户设定了期望职级时参与加减分，未设定期望职级不默认按 SENIOR 扣分）
+        // 4. 经验/职级兼容度微调（仅在用户设定了期望职级时参与加减分，未设定期望职级不默认按 SENIOR 扣分；完全跨行岗位不再加分）
         List<String> targetLevels = profile.getTargetLevels() != null && !profile.getTargetLevels().isEmpty()
                 ? profile.getTargetLevels()
                 : (profile.getTargetLevel() != null && !profile.getTargetLevel().isBlank()
@@ -1669,7 +1740,7 @@ public class PreScreenScoringService {
                         : Collections.emptyList());
         if (!targetLevels.isEmpty()) {
             int minAbsDelta = compareExperienceToTargetLevels(job.getExperience(), targetLevels);
-            if (minAbsDelta == 0) {
+            if (minAbsDelta == 0 && !offTopic) {
                 score += 4.0;
             } else if (minAbsDelta >= 2) {
                 score -= 8.0;
@@ -1677,10 +1748,10 @@ public class PreScreenScoringService {
             }
         }
 
-        // 5. 参考全局意向行业偏好（命中加分）
+        // 5. 参考全局意向行业偏好（命中加分；完全跨行岗位不靠行业拉高岗位技能匹配分）
         List<String> prefIndustries = profile.getPreferredIndustries() != null ? profile.getPreferredIndustries() : Collections.emptyList();
         String jobIndustry = safe(job.getIndustry());
-        if (!prefIndustries.isEmpty() && !jobIndustry.isBlank()) {
+        if (!offTopic && !prefIndustries.isEmpty() && !jobIndustry.isBlank()) {
             boolean indHit = prefIndustries.stream().anyMatch(ind ->
                     jobIndustry.contains(ind) || ind.contains(jobIndustry));
             if (indHit) {
@@ -2881,6 +2952,11 @@ public class PreScreenScoringService {
                 penalty += Math.min(16.0, matched.size() * 8.0);
                 riskNotes.add(0, "命中排雷词(" + String.join("/", matched.subList(0, Math.min(2, matched.size()))) + ")");
             }
+        }
+
+        // 方向与专业技能双零命中保护（已在 role_skill_fit 降地板分，此处不叠加 riskPenalty 防止双重扣分，仅复用封顶 C 级阻断明显跨行岗混进 B 级）
+        if (isCompletelyOffTopicRoleAndSkill(job, labels, profile, fullDescriptionAvailable)) {
+            riskNotes.add("岗位方向与专业技能未命中（封顶C级）");
         }
 
         return Math.min(32.0, penalty);

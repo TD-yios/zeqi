@@ -439,10 +439,10 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
     private static DetectedExpectation parseSingleExpectationNode(JsonNode node) {
         if (node == null || !node.isObject()) return null;
         String expectId = firstText(node, "encryptExpectId", "expectId", "id");
-        String positionName = firstText(node, "positionName", "expectPositionName", "position", "jobName", "name");
-        String positionCode = firstText(node, "positionCode", "position", "expectPosition");
-        String cityName = firstText(node, "locationName", "cityName", "city", "location");
-        String cityCode = firstText(node, "location", "cityCode", "locationCode");
+        String positionName = firstNonNumericText(node, "positionName", "expectPositionName", "jobName", "name", "position");
+        String positionCode = firstPositiveNumericText(node, "positionCode", "position", "expectPosition");
+        String cityName = firstNonNumericText(node, "locationName", "cityName", "city", "location");
+        String cityCode = firstPositiveNumericText(node, "location", "cityCode", "locationCode");
         String salaryDesc = firstText(node, "salaryDesc", "salary");
 
         Integer minK = parseOptionalPositiveInt(node, "lowSalary", "salaryLow", "minSalary");
@@ -466,7 +466,7 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             // 无显式 expectId 时用 positionCode/positionName + cityCode/cityName 生成稳定逻辑 ID
             expectId = "pos:" + positionName.trim() + "@" + (cityName != null ? cityName.trim() : "all");
         }
-        if (cityCode != null && !cityCode.matches("\\d+")) {
+        if (cityCode != null && (!cityCode.matches("\\d+") || "0".equals(cityCode))) {
             cityCode = null;
         }
         if (positionCode != null && !positionCode.matches("\\d+")) {
@@ -880,6 +880,30 @@ public class BossPlatformFeedProvider implements PlatformExpectationProvider, Pl
             if (v != null && !v.isNull()) {
                 String s = v.asText("").trim();
                 if (!s.isEmpty() && !"null".equalsIgnoreCase(s)) return s;
+            }
+        }
+        return null;
+    }
+
+    /** 仅取可读名称字段，跳过纯数字编码（避免 position=100101 遮蔽 jobName，或 location=101020100 误作城市名）。 */
+    private static String firstNonNumericText(JsonNode node, String... keys) {
+        for (String key : keys) {
+            JsonNode v = node.get(key);
+            if (v != null && !v.isNull()) {
+                String s = v.asText("").trim();
+                if (!s.isEmpty() && !"null".equalsIgnoreCase(s) && !s.matches("\\d+")) return s;
+            }
+        }
+        return null;
+    }
+
+    /** 仅取正整数编码字段，跳过 "0" 与非数字文本（避免 location=0 遮蔽后续有效 cityCode）。 */
+    private static String firstPositiveNumericText(JsonNode node, String... keys) {
+        for (String key : keys) {
+            JsonNode v = node.get(key);
+            if (v != null && !v.isNull()) {
+                String s = v.asText("").trim();
+                if (!s.isEmpty() && s.matches("\\d+") && !"0".equals(s)) return s;
             }
         }
         return null;
