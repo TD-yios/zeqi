@@ -13,6 +13,8 @@ import com.zeqi.application.scoring.entity.JobAnalysisTaskEntity;
 import com.zeqi.application.scoring.entity.JobEvaluationEntity;
 import com.zeqi.application.scoring.mapper.JobAnalysisTaskMapper;
 import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.service.AiChatStreamClient;
+import com.zeqi.application.service.AiService;
 import com.zeqi.application.service.BossService;
 import com.zeqi.application.util.UserFriendlyErrorTranslator;
 import jakarta.annotation.PostConstruct;
@@ -139,6 +141,8 @@ public class JobAnalysisQueueService {
     private final AtomicInteger activeWorkerLoops = new AtomicInteger(0);
     private volatile int configuredConcurrency = AiAdvisorService.DEFAULT_CONCURRENCY;
     private final Set<Long> cancelledTaskIds = ConcurrentHashMap.newKeySet();
+    private final ConcurrentHashMap<Long, AiChatStreamClient.RequestCancelScope> activeCancelScopes = new ConcurrentHashMap<>();
+    private volatile boolean shuttingDown = false;
     private final List<SseEmitter> sseEmitters = new CopyOnWriteArrayList<>();
     private final List<java.util.function.BiConsumer<String, String>> queueListeners = new CopyOnWriteArrayList<>();
     private final Object broadcastLock = new Object();
@@ -199,6 +203,8 @@ public class JobAnalysisQueueService {
 
     @PreDestroy
     public void onShutdown() {
+        shuttingDown = true;
+        activeCancelScopes.values().forEach(AiChatStreamClient.RequestCancelScope::abortForShutdown);
         workerExecutor.shutdownNow();
         closeAllEmitters();
         try {
@@ -504,6 +510,7 @@ public class JobAnalysisQueueService {
 
     private AnalysisTaskDto cancelTask(Long taskId, boolean queuedOnly) {
         if (taskId == null) return null;
+        java.util.concurrent.atomic.AtomicBoolean cancelRunningAccepted = new java.util.concurrent.atomic.AtomicBoolean(false);
         AnalysisTaskDto updated = ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
                 () -> taskMapper.update(null, new UpdateWrapper<JobAnalysisTaskEntity>()
@@ -519,10 +526,17 @@ public class JobAnalysisQueueService {
                         taskMapper.updateById(entity);
                     } else if (ACTIVE_STATUSES.contains(entity.getStatus())) {
                         cancelledTaskIds.add(taskId);
+                        cancelRunningAccepted.set(true);
                     }
                     return toDto(entity);
                 }
         );
+        if (cancelRunningAccepted.get()) {
+            AiChatStreamClient.RequestCancelScope activeScope = activeCancelScopes.get(taskId);
+            if (activeScope != null) {
+                activeScope.cancel();
+            }
+        }
         if (updated != null) {
             broadcastTaskUpdate(updated, null, null);
         }
@@ -743,8 +757,13 @@ public class JobAnalysisQueueService {
             return false;
         }
         Long taskId = task.getId();
-        try {
-            if (cancelledTaskIds.contains(taskId)) {
+        AiChatStreamClient.RequestCancelScope cancelScope = AiService.createCancelScope();
+        activeCancelScopes.put(taskId, cancelScope);
+        if (cancelledTaskIds.contains(taskId)) {
+            cancelScope.cancel();
+        }
+        try (AutoCloseable ignored = cancelScope.bindToCurrentThread()) {
+            if (cancelledTaskIds.contains(taskId) || cancelScope.isCancelled()) {
                 markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
                 return true;
             }
@@ -784,7 +803,7 @@ public class JobAnalysisQueueService {
                     : companyResearchService.getOrResearchCompany(
                             job.getCompanyName(), job.getIndustry(), job.getLocation(), false, cardHint);
 
-            if (cancelledTaskIds.contains(taskId)) {
+            if (cancelledTaskIds.contains(taskId) || cancelScope.isCancelled()) {
                 markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
                 return true;
             }
@@ -798,7 +817,7 @@ public class JobAnalysisQueueService {
                 return true;
             }
             JobEvaluationEntity eval = aiDeepAnalysisService.analyzeJob(taskPlatform, job, research, () -> {
-                if (cancelledTaskIds.contains(taskId)) {
+                if (cancelledTaskIds.contains(taskId) || cancelScope.isCancelled()) {
                     throw new CancellationException("用户已取消");
                 }
                 writeTaskTerminal(task, STATUS_DONE, null);
@@ -809,14 +828,28 @@ public class JobAnalysisQueueService {
             }
             return true;
         } catch (CancellationException e) {
+            if (shuttingDown && !cancelledTaskIds.contains(taskId) && !cancelScope.isCancelled()) {
+                return false;
+            }
             markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
             return true;
         } catch (Exception e) {
+            if ((shuttingDown || cancelScope.isShutdownAborted())
+                    && !cancelledTaskIds.contains(taskId) && !cancelScope.isCancelled()) {
+                // 应用关停中断：保留在途态交由下次启动 recoverInterruptedTasks() 恢复为可重试 FAILED，绝不误标为用户已取消
+                log.info("AI 深度分析任务因服务关停中断，任务编号 {} 将在下次启动自动恢复为可重试状态", taskId);
+                return false;
+            }
+            if (cancelScope.isCancelled() || isUserCancellation(e)) {
+                markTaskTerminal(task, STATUS_CANCELLED, "用户已取消");
+                return true;
+            }
             String safeReason = classifyFailureMessage(e);
             log.warn("AI 深度分析任务失败，任务编号 {}，错误类型 {}，脱敏原因：{}", taskId, e.getClass().getSimpleName(), safeReason);
             markTaskTerminal(task, STATUS_FAILED, safeReason);
             return true;
         } finally {
+            activeCancelScopes.remove(taskId, cancelScope);
             cancelledTaskIds.remove(taskId);
         }
     }
@@ -999,6 +1032,21 @@ public class JobAnalysisQueueService {
                 .build();
     }
 
+    private static boolean isUserCancellation(Throwable throwable) {
+        Throwable cursor = throwable;
+        int depth = 0;
+        while (cursor != null && depth++ < 8) {
+            if (cursor instanceof CancellationException) {
+                return true;
+            }
+            if (cursor instanceof AiService.AiInvocationException aie && "CANCELLED".equals(aie.getErrorCode())) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
+    }
+
     static String classifyFailureMessage(Throwable throwable) {
         if (throwable == null) {
             return DEFAULT_FAILURE_MESSAGE;
@@ -1007,9 +1055,13 @@ public class JobAnalysisQueueService {
         boolean isTimeout = false;
         boolean isNetwork = false;
         boolean isJsonError = false;
+        String structuredAiErrorCode = null;
         Throwable cursor = throwable;
         int depth = 0;
         while (cursor != null && depth++ < 8) {
+            if (structuredAiErrorCode == null && cursor instanceof AiService.AiInvocationException aie) {
+                structuredAiErrorCode = aie.getErrorCode();
+            }
             if (cursor instanceof java.net.SocketTimeoutException || cursor instanceof java.net.http.HttpTimeoutException) {
                 isTimeout = true;
             }
@@ -1028,6 +1080,27 @@ public class JobAnalysisQueueService {
                 combined.append(' ').append(cursor.getMessage());
             }
             cursor = cursor.getCause();
+        }
+        if (structuredAiErrorCode != null) {
+            switch (structuredAiErrorCode) {
+                case "CANCELLED":
+                    return "用户已取消";
+                case "OUTPUT_TRUNCATED":
+                    return "AI 输出达到模型长度上限，本次研判未完整生成。可尝试降低思考强度，或更换更大输出上限的模型后重试";
+                case "CONTENT_FILTERED":
+                    return "模型服务商触发内容审核拦截，未能完整返回研判结果，请稍后重试或更换模型";
+                case "STREAM_INTERRUPTED":
+                    return "AI 模型生成中途断流，本次研判未完成，请稍后重试（为防重复扣费已中止自动重试）";
+                case "TIMEOUT_IDLE":
+                case "TIMEOUT_TOTAL":
+                    return "AI 思考或生成时间过长，本次研判未完成。可尝试降低思考强度，或更换响应更快的模型后重试";
+                case "TIMEOUT_FIRST_TOKEN":
+                    return "AI 模型响应超时，可尝试降低思考强度或更换更快的模型，或检查网络与代理后重试";
+                case "EMPTY_RESPONSE":
+                    return "AI 模型未返回有效正文（可能思考耗尽额度），可尝试降低思考强度或更换模型后重试";
+                default:
+                    break;
+            }
         }
         String lower = combined.toString().toLowerCase(Locale.ROOT);
         if ((lower.contains("尚未配置") || lower.contains("未配置"))
@@ -1067,7 +1140,7 @@ public class JobAnalysisQueueService {
             return "模型服务商暂时异常或繁忙，请稍后重试";
         }
         if (isTimeout || lower.contains("timed out") || lower.contains("timeout") || lower.contains("超时")) {
-            return "AI 模型响应超时，请检查网络或代理后重试";
+            return "AI 模型响应超时，可尝试降低思考强度或更换更快的模型，或检查网络与代理后重试";
         }
         if (isNetwork
                 || lower.contains("connection refused")

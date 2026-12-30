@@ -106,6 +106,7 @@ public class DiagnosticLogSanitizer {
             "com.zeqi.worker.scheduler.PlatformCommAutoSyncScheduler",
             "com.zeqi.application.config.StartupRunner",
             "com.zeqi.application.controller.SystemLifecycleController",
+            "com.zeqi.application.service.AiInvocationDiagnostics",
             "com.zeqi.application.update.UpdateService",
             "org.springframework.boot.SpringApplication",
             "org.springframework.boot.web.embedded.tomcat.TomcatWebServer",

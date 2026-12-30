@@ -5,6 +5,7 @@ import com.zeqi.application.ai.AiRoutingModels.*;
 import com.zeqi.application.ai.service.AiProviderHealthTracker;
 import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.ai.service.AiTokenUsageService;
+import com.zeqi.application.diagnostics.BrowserDiagnosticsService;
 import com.zeqi.application.entity.AiEntity;
 import com.zeqi.application.mapper.AiMapper;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
@@ -44,6 +45,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
@@ -64,6 +66,9 @@ public class AiService {
     private static final Set<String> SUPPORTED_REASONING_EFFORTS = Set.of("none", "minimal", "low", "medium", "high", "xhigh");
     private static final int DEFAULT_TIMEOUT_SECONDS = 60;
     private static final int DEFAULT_DEEP_TIMEOUT_SECONDS = 120;
+    public static final int LONG_TASK_TOTAL_TIMEOUT_SECONDS = 300;
+    public static final int LONG_TASK_FIRST_TOKEN_TIMEOUT_SECONDS = 90;
+    public static final int LONG_TASK_IDLE_TIMEOUT_SECONDS = 75;
     private static final Pattern LEADING_THINK_BLOCK = Pattern.compile("(?is)^<think>.*?</think>\\s*");
     private static final Pattern API_VERSION_SEGMENT_PATTERN = Pattern.compile("(?i)(?:^|/)v\\d+(?:[a-z0-9._-]*)?(?:/|$)");
     private static final Pattern CODE_FENCE_START = Pattern.compile("(?is)^\\s*```(?:json)?\\s*");
@@ -76,6 +81,9 @@ public class AiService {
     private final AiMapper aiMapper;
     private volatile RawJsonTransport customRawJsonTransport = null;
     private volatile LongSupplier nanoClock = System::nanoTime;
+    private volatile long longTaskTotalTimeoutMs = TimeUnit.SECONDS.toMillis(LONG_TASK_TOTAL_TIMEOUT_SECONDS);
+    private volatile long longTaskFirstTokenTimeoutMs = TimeUnit.SECONDS.toMillis(LONG_TASK_FIRST_TOKEN_TIMEOUT_SECONDS);
+    private volatile long longTaskIdleTimeoutMs = TimeUnit.SECONDS.toMillis(LONG_TASK_IDLE_TIMEOUT_SECONDS);
 
     @Autowired(required = false)
     private PlatformTransactionManager transactionManager;
@@ -89,6 +97,9 @@ public class AiService {
     @Autowired(required = false)
     private AiTokenUsageService tokenUsageService;
 
+    @Autowired(required = false)
+    private BrowserDiagnosticsService diagnosticsService;
+
     /** 便于单元测试注入路由、健康冷却与账本协作者。 */
     public void setRoutingCollaboratorsForTesting(
             AiRouteResolverService routeResolverService,
@@ -98,6 +109,23 @@ public class AiService {
         this.routeResolverService = routeResolverService;
         this.healthTracker = healthTracker;
         this.tokenUsageService = tokenUsageService;
+    }
+
+    /** 便于单元测试注入诊断服务（验证 OFF 模式禁产 AI 诊断事件与脱敏导出）。 */
+    public void setDiagnosticsServiceForTesting(BrowserDiagnosticsService diagnosticsService) {
+        this.diagnosticsService = diagnosticsService;
+    }
+
+    /** 便于单元测试缩短三层长任务超时预算，无需真实等待数分钟。 */
+    public void setLongTaskTimeoutsForTesting(long totalMs, long firstTokenMs, long idleMs) {
+        this.longTaskTotalTimeoutMs = Math.max(100L, totalMs);
+        this.longTaskFirstTokenTimeoutMs = Math.max(50L, firstTokenMs);
+        this.longTaskIdleTimeoutMs = Math.max(50L, idleMs);
+    }
+
+    /** 创建按任务隔离的请求取消作用域（供队列取消在途 HTTP / SSE 读取）。 */
+    public static AiChatStreamClient.RequestCancelScope createCancelScope() {
+        return new AiChatStreamClient.RequestCancelScope();
     }
 
     /**
@@ -110,6 +138,11 @@ public class AiService {
         private final boolean quotaExhausted;
         private final String providerId;
         private final String modelName;
+        private final int promptTokens;
+        private final int completionTokens;
+        private final int totalTokens;
+        private final int cachedTokens;
+        private final boolean usageKnown;
 
         public AiInvocationException(
                 int httpStatus,
@@ -121,6 +154,25 @@ public class AiService {
                 String message,
                 Throwable cause
         ) {
+            this(httpStatus, errorCode, retryable, quotaExhausted, providerId, modelName, message, cause,
+                    -1, -1, -1, 0, false);
+        }
+
+        public AiInvocationException(
+                int httpStatus,
+                String errorCode,
+                boolean retryable,
+                boolean quotaExhausted,
+                String providerId,
+                String modelName,
+                String message,
+                Throwable cause,
+                int promptTokens,
+                int completionTokens,
+                int totalTokens,
+                int cachedTokens,
+                boolean usageKnown
+        ) {
             super(message, cause);
             this.httpStatus = httpStatus;
             this.errorCode = errorCode;
@@ -128,6 +180,11 @@ public class AiService {
             this.quotaExhausted = quotaExhausted;
             this.providerId = providerId;
             this.modelName = modelName;
+            this.promptTokens = promptTokens;
+            this.completionTokens = completionTokens;
+            this.totalTokens = totalTokens;
+            this.cachedTokens = cachedTokens;
+            this.usageKnown = usageKnown;
         }
 
         public int getHttpStatus() { return httpStatus; }
@@ -136,6 +193,11 @@ public class AiService {
         public boolean isQuotaExhausted() { return quotaExhausted; }
         public String getProviderId() { return providerId; }
         public String getModelName() { return modelName; }
+        public int getPromptTokens() { return promptTokens; }
+        public int getCompletionTokens() { return completionTokens; }
+        public int getTotalTokens() { return totalTokens; }
+        public int getCachedTokens() { return cachedTokens; }
+        public boolean isUsageKnown() { return usageKnown; }
     }
 
     public enum NativeWebSearchDialect {
@@ -554,18 +616,22 @@ public class AiService {
             int maxSeconds,
             Map<String, String> customHeaders
     ) throws Exception {
-        if (Thread.currentThread().isInterrupted()) {
+        AiChatStreamClient.RequestCancelScope cancelScope = AiChatStreamClient.RequestCancelScope.current();
+        if (cancelScope != null && cancelScope.isCancelled()) {
+            throw new CancellationException("用户已取消");
+        }
+        if ((cancelScope != null && cancelScope.isShutdownAborted()) || Thread.currentThread().isInterrupted()) {
             throw new InterruptedException("模型请求已中断");
         }
         long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoClock.getAsLong());
-        if (remainingMs < 1_000L) {
-            log.warn("模型请求剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
-            return null;
-        }
-        long maxMs = TimeUnit.SECONDS.toMillis(Math.max(1, maxSeconds));
-        long boundedMs = Math.min(maxMs, remainingMs);
         RawJsonTransport overrideTransport = this.customRawJsonTransport;
         if (overrideTransport != null) {
+            if (remainingMs < 1_000L) {
+                log.warn("模型请求剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
+                return null;
+            }
+            long maxMs = TimeUnit.SECONDS.toMillis(Math.max(1, maxSeconds));
+            long boundedMs = Math.min(maxMs, remainingMs);
             int remainingSec = (int) Math.min(maxSeconds, boundedMs / 1_000L);
             if (remainingSec <= 0) {
                 log.warn("模型请求剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
@@ -573,6 +639,12 @@ public class AiService {
             }
             return overrideTransport.send(endpoint, apiKey, overrideProxy, payload, remainingSec);
         }
+        if (remainingMs < 50L) {
+            log.warn("模型请求剩余超时预算不足，跳过本次发送: endpoint={}", endpoint);
+            return null;
+        }
+        long maxMs = TimeUnit.SECONDS.toMillis(Math.max(1, maxSeconds));
+        long boundedMs = Math.min(maxMs, remainingMs);
         HttpResponse<String> resp = sendRawJsonWithDirectiveAndBudgetMs(endpoint, apiKey, proxyDirective, payload, boundedMs, customHeaders);
         return new RawJsonResponse(resp.statusCode(), resp.body());
     }
@@ -1253,6 +1325,13 @@ public class AiService {
             long timeoutMillis,
             Map<String, String> customHeaders
     ) throws Exception {
+        AiChatStreamClient.RequestCancelScope cancelScope = AiChatStreamClient.RequestCancelScope.current();
+        if (cancelScope != null && cancelScope.isCancelled()) {
+            throw new CancellationException("用户已取消");
+        }
+        if (cancelScope != null && cancelScope.isShutdownAborted()) {
+            throw new InterruptedException("服务正在关闭");
+        }
         long effectiveMs = Math.max(1L, timeoutMillis);
         URI uri = URI.create(endpoint);
         int connectSec = (int) Math.max(1L, Math.min(30L, (effectiveMs + 999L) / 1_000L));
@@ -1269,21 +1348,46 @@ public class AiService {
                 .build();
         CompletableFuture<HttpResponse<String>> future =
                 client.sendAsync(request, HttpResponse.BodyHandlers.ofString());
+        Runnable abortAction = () -> future.cancel(true);
+        if (cancelScope != null) {
+            cancelScope.registerAbort(abortAction);
+        }
         try {
             return future.get(effectiveMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException te) {
             future.cancel(true);
             throw new HttpTimeoutException("AI 请求超时（含响应正文超过 " + effectiveMs + "ms）");
+        } catch (CancellationException ce) {
+            future.cancel(true);
+            if (cancelScope != null && cancelScope.isShutdownAborted() && !cancelScope.isCancelled()) {
+                throw new InterruptedException("服务正在关闭");
+            }
+            throw ce;
         } catch (InterruptedException ie) {
             future.cancel(true);
-            Thread.currentThread().interrupt();
+            if (cancelScope != null && cancelScope.isCancelled()) {
+                throw new CancellationException("用户已取消");
+            }
+            if (cancelScope == null || !cancelScope.isShutdownAborted()) {
+                Thread.currentThread().interrupt();
+            }
             throw ie;
         } catch (ExecutionException ee) {
+            if (cancelScope != null && cancelScope.isCancelled()) {
+                throw new CancellationException("用户已取消");
+            }
+            if (cancelScope != null && cancelScope.isShutdownAborted()) {
+                throw new InterruptedException("服务正在关闭");
+            }
             Throwable cause = ee.getCause();
             if (cause instanceof Exception ex) {
                 throw ex;
             }
             throw new RuntimeException(cause != null ? cause : ee);
+        } finally {
+            if (cancelScope != null) {
+                cancelScope.clearAbort(abortAction);
+            }
         }
     }
 
@@ -1313,6 +1417,23 @@ public class AiService {
         int effectiveTimeout = Math.max(10, timeoutSeconds > 0 ? timeoutSeconds : DEFAULT_DEEP_TIMEOUT_SECONDS);
         ResolvedAiRoute route = resolveSceneRouteOrLegacy(effectiveScene, "AI 对话调用");
         return executeChatWithSceneFallback(route, systemPrompt, userPrompt, expectJson, effectiveTimeout);
+    }
+
+    /**
+     * 长任务专用对话补全（深度研判 / 面试攻略 / 简历微调与成稿 / 复盘洞察与多 Offer 对比）：
+     * - 对 `/chat/completions` 启用后端内部 SSE 流式聚合（兼容返回 HTTP 200 普通 JSON 原地解析）；
+     * - 三层超时（首有效 Token 90s / 生成期间空闲 75s / 主备及兼容重试共享 300s 总预算）；
+     * - 吐出首个有效思考或正文后断流严禁自动兜底或进入 JSON 修复，防止重复扣费。
+     */
+    public AiChatResult sendLongChatCompletion(
+            AiScene scene,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson
+    ) {
+        AiScene effectiveScene = scene != null ? scene : AiScene.DEEP_ANALYSIS;
+        ResolvedAiRoute route = resolveSceneRouteOrLegacy(effectiveScene, "AI 长任务调用");
+        return executeLongChatWithSceneFallback(route, systemPrompt, userPrompt, expectJson);
     }
 
     /**
@@ -1711,6 +1832,33 @@ public class AiService {
             String providerId,
             Map<String, String> customHeaders
     ) {
+        return sendChatCompletionInternal(
+                null, baseUrl, apiKey, model, proxyDirective, reasoningEffort,
+                systemPrompt, userPrompt, expectJson, timeoutSeconds, deadlineNanos,
+                allowBlankKey, providerId, customHeaders, false, false, 0L, 0L
+        );
+    }
+
+    private AiChatResult sendChatCompletionInternal(
+            AiScene scene,
+            String baseUrl,
+            String apiKey,
+            String model,
+            ProxyDirective proxyDirective,
+            String reasoningEffort,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSeconds,
+            long deadlineNanos,
+            boolean allowBlankKey,
+            String providerId,
+            Map<String, String> customHeaders,
+            boolean fallbackUsed,
+            boolean preferStreaming,
+            long firstTokenTimeoutMs,
+            long idleTimeoutMs
+    ) {
         if (baseUrl == null || baseUrl.isBlank()) {
             throw new IllegalStateException("缺少必要配置: BASE_URL");
         }
@@ -1734,10 +1882,12 @@ public class AiService {
 
         boolean allowTemperature = !isRestrictedParameterModel(model);
         boolean allowResponseFormat = expectJson && !preferResponses && !isRestrictedParameterModel(model);
+        boolean canStreamPrimary = preferStreaming && !preferResponses && this.customRawJsonTransport == null;
 
         long startMs = System.currentTimeMillis();
         try {
             return executeWithFallbacks(
+                    scene,
                     primaryEndpoint,
                     fallbackEndpoint,
                     trimmedKey,
@@ -1752,18 +1902,28 @@ public class AiService {
                     startMs,
                     deadlineNanos,
                     providerId,
-                    customHeaders
+                    customHeaders,
+                    fallbackUsed,
+                    canStreamPrimary,
+                    firstTokenTimeoutMs,
+                    idleTimeoutMs
             );
         } catch (AiInvocationException e) {
             throw e;
         } catch (Exception e) {
             log.error("调用 AI 服务异常 (model={}, endpoint={}): {}", model, primaryEndpoint,
                     sanitizeDiagnosticText(e.getMessage(), trimmedKey, customHeaders, 240));
-            throw classifyExceptionToInvocation(e, trimmedKey, customHeaders, providerId, model.trim(), "AI请求失败");
+            AiInvocationException classified = classifyExceptionToInvocation(e, trimmedKey, customHeaders, providerId, model.trim(), "AI请求失败");
+            recordChatDiagnostics(scene, primaryEndpoint, canStreamPrimary, classified.getHttpStatus(),
+                    -1L, -1L, 0, Math.max(1L, System.currentTimeMillis() - startMs), "", false,
+                    fallbackUsed, AiInvocationDiagnostics.CompatFallback.NONE, normalizedEffort,
+                    classified.getErrorCode(), classified.getErrorCode());
+            throw classified;
         }
     }
 
     private AiChatResult executeWithFallbacks(
+            AiScene scene,
             String primaryEndpoint,
             String fallbackEndpoint,
             String apiKey,
@@ -1778,89 +1938,517 @@ public class AiService {
             long startMs,
             long deadlineNanos,
             String providerId,
-            Map<String, String> customHeaders
+            Map<String, String> customHeaders,
+            boolean fallbackUsed,
+            boolean preferStreaming,
+            long firstTokenTimeoutMs,
+            long idleTimeoutMs
     ) throws Exception {
-        boolean isPrimaryResponses = isResponsesEndpoint(primaryEndpoint);
-        RawJsonResponse response = invokeHttpWithDeadline(
-                primaryEndpoint, apiKey, model, proxyDirective, reasoningEffort, systemPrompt, userPrompt,
-                isPrimaryResponses, allowTemperature, allowResponseFormat, timeoutSeconds, deadlineNanos, customHeaders
-        );
-        if (response == null) {
-            throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
-                    "AI 请求超时（剩余预算不足）", null);
-        }
+        String endpoint = primaryEndpoint;
+        boolean isResponses = isResponsesEndpoint(endpoint);
+        boolean useStream = preferStreaming && !isResponses;
+        boolean includeStreamOptions = useStream;
+        boolean includeTemperature = allowTemperature;
+        boolean includeResponseFormat = allowResponseFormat && !isResponses;
+        String currentEffort = reasoningEffort;
+        boolean triedEffortMinimal = false;
+        boolean switchedEndpoint = false;
+        AiInvocationDiagnostics.CompatFallback compatFallback = AiInvocationDiagnostics.CompatFallback.NONE;
 
-        if (response.statusCode() == 200) {
-            return parseSuccessResponse(response.body(), primaryEndpoint, isPrimaryResponses, model, startMs, reasoningEffort);
-        }
+        final int maxCompatAttempts = 5;
+        int status = -1;
+        String errBody = "";
 
-        int status = response.statusCode();
-        String errBody = response.body();
-        log.warn("AI 主端点返回非 200: status={}, endpoint={}, body={}", status, primaryEndpoint,
-                sanitizeDiagnosticText(errBody, apiKey, customHeaders, 360));
+        for (int attempt = 0; attempt < maxCompatAttempts; attempt++) {
+            AiChatStreamClient.RequestCancelScope cancelScope = AiChatStreamClient.RequestCancelScope.current();
+            if (cancelScope != null && cancelScope.isCancelled()) {
+                long elapsed = Math.max(1L, System.currentTimeMillis() - startMs);
+                recordChatDiagnostics(scene, endpoint, useStream, -1, -1L, -1L, 0, elapsed, "",
+                        false, fallbackUsed, compatFallback, currentEffort, "CANCELLED", "CANCELLED");
+                throw new AiInvocationException(-1, "CANCELLED", false, false, providerId, model, "用户已取消", null);
+            }
+            if ((cancelScope != null && cancelScope.isShutdownAborted()) || Thread.currentThread().isInterrupted()) {
+                long elapsed = Math.max(1L, System.currentTimeMillis() - startMs);
+                recordChatDiagnostics(scene, endpoint, useStream, -1, -1L, -1L, 0, elapsed, "",
+                        false, fallbackUsed, compatFallback, currentEffort, "INTERRUPTED", "INTERRUPTED");
+                throw new AiInvocationException(-1, "INTERRUPTED", false, false, providerId, model, "AI请求失败：请求已中断", null);
+            }
 
-        // 遇可兜底错误（429 / 402 / 502 / 503 / 504）立即早退给外层单跳兜底，严禁在内层切换端点放大请求
-        if (isRetryableHttpStatus(status)) {
-            throw buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
-        }
-
-        // 1) 参数不兼容（如 temperature / response_format / reasoning_effort / reasoning 限制，兼容 400 与 422）先在同端点剥离可选参数重试
-        if ((status == 400 || status == 422) && (allowTemperature || allowResponseFormat || reasoningEffort != null) && isParameterCompatibilityError(errBody)) {
-            log.warn("检测到参数兼容性错误，剥离 temperature/response_format/reasoning 重试同一端点: {}", primaryEndpoint);
-            RawJsonResponse strippedResp = invokeHttpWithDeadline(
-                    primaryEndpoint, apiKey, model, proxyDirective, null, systemPrompt, userPrompt,
-                    isPrimaryResponses, false, false, timeoutSeconds, deadlineNanos, customHeaders
-            );
-            if (strippedResp == null) {
-                throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
-                        "AI 请求超时（参数降级重试预算耗尽）", null);
-            }
-            if (strippedResp.statusCode() == 200) {
-                return parseSuccessResponse(strippedResp.body(), primaryEndpoint, isPrimaryResponses, model, startMs, null);
-            }
-            status = strippedResp.statusCode();
-            errBody = strippedResp.body();
-            if (isRetryableHttpStatus(status)) {
-                throw buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
-            }
-        }
-
-        // 2) 端点协议不兼容（Chat Completions ↔ Responses API）时自动切换备用端点重试一次
-        if (!primaryEndpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
-            boolean isFallbackResponses = isResponsesEndpoint(fallbackEndpoint);
-            log.warn("自动切换兼容端点重试: {} -> {}", primaryEndpoint, fallbackEndpoint);
-            RawJsonResponse fbResp = invokeHttpWithDeadline(
-                    fallbackEndpoint, apiKey, model, proxyDirective, reasoningEffort, systemPrompt, userPrompt,
-                    isFallbackResponses, false, false, timeoutSeconds, deadlineNanos, customHeaders
-            );
-            if (fbResp == null) {
-                throw new AiInvocationException(-1, "TIMEOUT", true, false, providerId, model,
-                        "AI 请求超时（兼容端点切换预算耗尽）", null);
-            }
-            if (fbResp.statusCode() == 200) {
-                return parseSuccessResponse(fbResp.body(), fallbackEndpoint, isFallbackResponses, model, startMs, reasoningEffort);
-            }
-            if (isRetryableHttpStatus(fbResp.statusCode())) {
-                throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, customHeaders, providerId, model, "AI请求失败");
-            }
-            if ((fbResp.statusCode() == 400 || fbResp.statusCode() == 422) && reasoningEffort != null && isParameterCompatibilityError(fbResp.body())) {
-                RawJsonResponse fbPlain = invokeHttpWithDeadline(
-                        fallbackEndpoint, apiKey, model, proxyDirective, null, systemPrompt, userPrompt,
-                        isFallbackResponses, false, false, timeoutSeconds, deadlineNanos, customHeaders
+            if (useStream) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - nanoClock.getAsLong());
+                if (remainingMs <= 0L) {
+                    long elapsed = Math.max(1L, System.currentTimeMillis() - startMs);
+                    recordChatDiagnostics(scene, endpoint, true, -1, -1L, -1L, 0, elapsed, "",
+                            false, fallbackUsed, compatFallback, currentEffort, "TIMEOUT_TOTAL", "TIMEOUT_TOTAL");
+                    throw new AiInvocationException(-1, "TIMEOUT_TOTAL", false, false, providerId, model,
+                            "AI 请求超时（剩余预算不足）", null);
+                }
+                JSONObject streamPayload = buildRequestPayload(
+                        model, systemPrompt, userPrompt, false,
+                        includeTemperature, includeResponseFormat, currentEffort
                 );
-                if (fbPlain != null && fbPlain.statusCode() == 200) {
-                    return parseSuccessResponse(fbPlain.body(), fallbackEndpoint, isFallbackResponses, model, startMs, null);
+                streamPayload.put("stream", true);
+                if (includeStreamOptions) {
+                    streamPayload.put("stream_options", new JSONObject().put("include_usage", true));
                 }
-                if (fbPlain != null) {
-                    fbResp = fbPlain;
+                URI uri = URI.create(endpoint);
+                int connectSec = (int) Math.max(1L, Math.min(30L, (remainingMs + 999L) / 1_000L));
+                HttpClient client = buildHttpClient(uri, proxyDirective, connectSec);
+                AiChatStreamClient.StreamExecutionOutcome outcome = AiChatStreamClient.execute(
+                        client, endpoint, apiKey, customHeaders, streamPayload,
+                        deadlineNanos, firstTokenTimeoutMs, idleTimeoutMs, nanoClock, cancelScope
+                );
+
+                switch (outcome.kind()) {
+                    case STREAM_SUCCESS -> {
+                        String usedModel = firstNonBlank(outcome.modelUsed(), model);
+                        long totalElapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+                        log.info("AI流式响应: id={}, model={}, endpoint={}, effort={}, firstTokenMs={}, firstContentMs={}, reasoningChars={}, elapsedMs={}, tokens={}/{}/{} (cached={}, usageKnown={})",
+                                outcome.requestId(), usedModel, shortEndpointMode(endpoint),
+                                currentEffort != null ? currentEffort : "auto",
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                totalElapsedMs, outcome.promptTokens(), outcome.completionTokens(),
+                                outcome.totalTokens(), outcome.cachedTokens(), outcome.usageKnown());
+                        recordChatDiagnostics(scene, endpoint, true, 200,
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                totalElapsedMs, outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, "SUCCESS", "NONE");
+                        return new AiChatResult(
+                                outcome.content(), usedModel, endpoint,
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                totalElapsedMs, currentEffort, false, List.of(), null, outcome.cachedTokens()
+                        );
+                    }
+                    case INPLACE_JSON_SUCCESS -> {
+                        // 网关忽略 stream=true 直接返回 HTTP 200 普通 JSON：原地统一校验与解析，绝不重复发送第二次请求
+                        AiInvocationDiagnostics.CompatFallback inPlaceCompat =
+                                compatFallback == AiInvocationDiagnostics.CompatFallback.NONE
+                                        ? AiInvocationDiagnostics.CompatFallback.NON_SSE_JSON_INPLACE
+                                        : compatFallback;
+                        return handleJsonChat200Response(scene, outcome.rawBody(), endpoint, false,
+                                model, providerId, startMs, currentEffort, fallbackUsed, inPlaceCompat);
+                    }
+                    case HTTP_ERROR -> {
+                        status = outcome.httpStatus();
+                        errBody = outcome.rawBody();
+                        log.warn("AI 流式主端点返回非 200: status={}, endpoint={}, body={}", status, endpoint,
+                                sanitizeDiagnosticText(errBody, apiKey, customHeaders, 360));
+                    }
+                    case CANCELLED -> {
+                        recordChatDiagnostics(scene, endpoint, true, outcome.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, "CANCELLED", "CANCELLED");
+                        throw new AiInvocationException(-1, "CANCELLED", false, false, providerId, model,
+                                "用户已取消", outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                    case INTERRUPTED -> {
+                        recordChatDiagnostics(scene, endpoint, true, outcome.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, "INTERRUPTED", "INTERRUPTED");
+                        throw new AiInvocationException(-1, "INTERRUPTED", false, false, providerId, model,
+                                "AI请求失败：请求已中断", outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                    case TIMEOUT -> {
+                        AiChatStreamClient.TimeoutKind tk = outcome.timeoutKind() != null
+                                ? outcome.timeoutKind() : AiChatStreamClient.TimeoutKind.TOTAL;
+                        String code = switch (tk) {
+                            case FIRST_TOKEN -> "TIMEOUT_FIRST_TOKEN";
+                            case IDLE -> "TIMEOUT_IDLE";
+                            case TOTAL -> "TIMEOUT_TOTAL";
+                        };
+                        boolean retryable = (tk == AiChatStreamClient.TimeoutKind.FIRST_TOKEN)
+                                && !outcome.receivedMeaningfulDelta();
+                        recordChatDiagnostics(scene, endpoint, true, outcome.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, code, code);
+                        throw new AiInvocationException(-1, code, retryable, false, providerId, model,
+                                "AI请求失败：" + outcome.errorMessage(), outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                    case OUTPUT_TRUNCATED, CONTENT_FILTERED -> {
+                        String code = outcome.kind() == AiChatStreamClient.OutcomeKind.CONTENT_FILTERED
+                                ? "CONTENT_FILTERED" : "OUTPUT_TRUNCATED";
+                        recordChatDiagnostics(scene, endpoint, true, outcome.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, code, code);
+                        throw new AiInvocationException(200, code, false, false, providerId, model,
+                                "AI请求失败：" + outcome.errorMessage(), outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                    case STREAM_ERROR_EVENT -> {
+                        SseErrorClassification cls = classifySseErrorEvent(
+                                outcome.sseErrorStatus(), outcome.sseErrorCode(), outcome.errorMessage(),
+                                outcome.receivedMeaningfulDelta());
+                        recordChatDiagnostics(scene, endpoint, true, cls.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, "SSE_ERROR", cls.errorCode());
+                        String sanitizedMsg = sanitizeDiagnosticText(outcome.errorMessage(), apiKey, customHeaders, 220);
+                        throw new AiInvocationException(cls.httpStatus(), cls.errorCode(), cls.retryable(), cls.quotaExhausted(),
+                                providerId, model,
+                                "AI请求失败（流内错误" + (cls.httpStatus() > 0 ? " " + cls.httpStatus() : "") + "）：" + sanitizedMsg,
+                                outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                    case STREAM_INTERRUPTED, EMPTY_RESPONSE -> {
+                        boolean isEmpty = outcome.kind() == AiChatStreamClient.OutcomeKind.EMPTY_RESPONSE;
+                        String code = isEmpty ? "EMPTY_RESPONSE" : "STREAM_INTERRUPTED";
+                        boolean retryable = !outcome.receivedMeaningfulDelta() && !isEmpty;
+                        recordChatDiagnostics(scene, endpoint, true, outcome.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, code, code);
+                        String sanitizedMsg = sanitizeDiagnosticText(outcome.errorMessage(), apiKey, customHeaders, 200);
+                        throw new AiInvocationException(-1, code, retryable, false, providerId, model,
+                                "AI请求失败：" + (!sanitizedMsg.isBlank() ? sanitizedMsg : "流式生成中途断开"), outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                    case NETWORK_ERROR -> {
+                        boolean retryable = !outcome.receivedMeaningfulDelta();
+                        String code = outcome.receivedMeaningfulDelta() ? "STREAM_INTERRUPTED" : "NETWORK_ERROR";
+                        recordChatDiagnostics(scene, endpoint, true, outcome.httpStatus(),
+                                outcome.firstTokenMs(), outcome.firstContentMs(), outcome.reasoningChars(),
+                                Math.max(1L, System.currentTimeMillis() - startMs), outcome.finishReason(), outcome.usageKnown(),
+                                fallbackUsed, compatFallback, currentEffort, code, code);
+                        throw new AiInvocationException(-1, code, retryable, false, providerId, model,
+                                "AI请求失败：网络连接失败（" + sanitizeDiagnosticText(outcome.errorMessage(), apiKey, customHeaders, 180) + "）",
+                                outcome.cause(),
+                                outcome.promptTokens(), outcome.completionTokens(), outcome.totalTokens(),
+                                outcome.cachedTokens(), outcome.usageKnown());
+                    }
+                }
+            } else {
+                RawJsonResponse response = invokeHttpWithDeadline(
+                        endpoint, apiKey, model, proxyDirective, currentEffort, systemPrompt, userPrompt,
+                        isResponses, includeTemperature, includeResponseFormat, timeoutSeconds, deadlineNanos, customHeaders
+                );
+                if (response == null) {
+                    long elapsed = Math.max(1L, System.currentTimeMillis() - startMs);
+                    recordChatDiagnostics(scene, endpoint, false, -1, -1L, -1L, 0, elapsed, "",
+                            false, fallbackUsed, compatFallback, currentEffort, "TIMEOUT_TOTAL", "TIMEOUT");
+                    throw new AiInvocationException(-1, "TIMEOUT", attempt == 0, false, providerId, model,
+                            "AI 请求超时（剩余预算不足）", null);
+                }
+                if (response.statusCode() == 200) {
+                    return handleJsonChat200Response(scene, response.body(), endpoint, isResponses,
+                            model, providerId, startMs, currentEffort, fallbackUsed, compatFallback);
+                }
+                status = response.statusCode();
+                errBody = response.body();
+                log.warn("AI 端点返回非 200: status={}, endpoint={}, body={}", status, endpoint,
+                        sanitizeDiagnosticText(errBody, apiKey, customHeaders, 360));
+            }
+
+            // 遇可兜底错误（429 / 402 / 502 / 503 / 504）立即早退给外层单跳兜底，严禁在内层切换端点放大请求
+            if (isRetryableHttpStatus(status)) {
+                AiInvocationException httpEx = buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
+                recordChatDiagnostics(scene, endpoint, useStream, status, -1L, -1L, 0,
+                        Math.max(1L, System.currentTimeMillis() - startMs), "", false,
+                        fallbackUsed, compatFallback, currentEffort, "HTTP_ERROR", httpEx.getErrorCode());
+                throw httpEx;
+            }
+
+            // 1) 定向参数兼容退避（同一总 deadlineNanos 内执行，按明确错误参数优先定向降级，不误伤其他参数）
+            if (status == 400 || status == 422) {
+                if (useStream && includeStreamOptions && isStreamOptionsError(errBody)) {
+                    log.warn("检测到网关不支持 stream_options，仅移除 stream_options 继续流式重试: {}", shortEndpointMode(endpoint));
+                    includeStreamOptions = false;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.STRIP_STREAM_OPTIONS;
+                    continue;
+                }
+                if (useStream && isStreamingUnsupportedError(errBody)) {
+                    log.warn("检测到网关不支持流式参数，退回非流式重试: {}", shortEndpointMode(endpoint));
+                    useStream = false;
+                    includeStreamOptions = false;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.NON_STREAM_FALLBACK;
+                    continue;
+                }
+                if ("none".equals(currentEffort) && !triedEffortMinimal && isReasoningEffortError(errBody)) {
+                    log.warn("检测到网关不接受 reasoning_effort=none，定向降级为 minimal 重试: {}", shortEndpointMode(endpoint));
+                    currentEffort = "minimal";
+                    triedEffortMinimal = true;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.EFFORT_NONE_TO_MINIMAL;
+                    continue;
+                }
+                if (currentEffort != null && isReasoningEffortError(errBody)) {
+                    log.warn("检测到网关不支持当前思考强度参数，仅移除 reasoning_effort 重试: {}", shortEndpointMode(endpoint));
+                    currentEffort = null;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.STRIP_REASONING_EFFORT;
+                    continue;
+                }
+                if (includeResponseFormat && isResponseFormatError(errBody)) {
+                    log.warn("检测到网关不支持 response_format，仅移除 response_format 重试: {}", shortEndpointMode(endpoint));
+                    includeResponseFormat = false;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.STRIP_OPTIONAL_PARAMS;
+                    continue;
+                }
+                if (includeTemperature && isTemperatureError(errBody)) {
+                    log.warn("检测到网关不支持 temperature，仅移除 temperature 重试: {}", shortEndpointMode(endpoint));
+                    includeTemperature = false;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.STRIP_OPTIONAL_PARAMS;
+                    continue;
+                }
+                if (useStream && includeStreamOptions && isParameterCompatibilityError(errBody)) {
+                    log.warn("检测到通用参数兼容错误，优先仅移除 stream_options 继续流式重试: {}", shortEndpointMode(endpoint));
+                    includeStreamOptions = false;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.STRIP_STREAM_OPTIONS;
+                    continue;
+                }
+                if ((includeTemperature || includeResponseFormat || currentEffort != null) && isParameterCompatibilityError(errBody)) {
+                    log.warn("检测到参数兼容性错误，剥离 temperature/response_format/reasoning 重试同一端点: {}", shortEndpointMode(endpoint));
+                    includeTemperature = false;
+                    includeResponseFormat = false;
+                    currentEffort = null;
+                    compatFallback = AiInvocationDiagnostics.CompatFallback.STRIP_OPTIONAL_PARAMS;
+                    continue;
                 }
             }
-            log.error("AI 备用端点仍失败: status={}, endpoint={}, body={}", fbResp.statusCode(), fallbackEndpoint,
-                    sanitizeDiagnosticText(fbResp.body(), apiKey, customHeaders, 360));
-            throw buildHttpInvocationException(fbResp.statusCode(), fbResp.body(), apiKey, customHeaders, providerId, model, "AI请求失败");
+
+            // 2) 端点协议不兼容（Chat Completions ↔ Responses API）时自动切换备用端点重试一次
+            if (!switchedEndpoint && !endpoint.equals(fallbackEndpoint) && shouldTryFallbackEndpoint(status, errBody)) {
+                log.warn("自动切换兼容端点重试: {} -> {}", shortEndpointMode(endpoint), shortEndpointMode(fallbackEndpoint));
+                endpoint = fallbackEndpoint;
+                isResponses = isResponsesEndpoint(endpoint);
+                useStream = false;
+                includeStreamOptions = false;
+                includeTemperature = false;
+                includeResponseFormat = false;
+                switchedEndpoint = true;
+                compatFallback = AiInvocationDiagnostics.CompatFallback.SWITCH_ENDPOINT;
+                continue;
+            }
+
+            break;
         }
 
-        throw buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
+        AiInvocationException httpEx = buildHttpInvocationException(status, errBody, apiKey, customHeaders, providerId, model, "AI请求失败");
+        recordChatDiagnostics(scene, endpoint, useStream, status, -1L, -1L, 0,
+                Math.max(1L, System.currentTimeMillis() - startMs), "", false,
+                fallbackUsed, compatFallback, currentEffort, "HTTP_ERROR", httpEx.getErrorCode());
+        throw httpEx;
+    }
+
+    private void recordChatDiagnostics(
+            AiScene scene,
+            String endpoint,
+            boolean stream,
+            int httpStatus,
+            long firstTokenMs,
+            long firstContentMs,
+            int reasoningChars,
+            long elapsedMs,
+            String finishReason,
+            boolean usageKnown,
+            boolean fallbackUsed,
+            AiInvocationDiagnostics.CompatFallback compatFallback,
+            String reasoningEffortApplied,
+            String result,
+            String errorCode
+    ) {
+        AiInvocationDiagnostics.record(diagnosticsService, new AiInvocationDiagnostics.Summary(
+                AiInvocationDiagnostics.sceneName(scene),
+                AiInvocationDiagnostics.EndpointKind.fromUrl(endpoint),
+                stream,
+                httpStatus,
+                firstTokenMs,
+                firstContentMs,
+                reasoningChars,
+                elapsedMs,
+                finishReason,
+                usageKnown,
+                fallbackUsed,
+                compatFallback,
+                reasoningEffortApplied,
+                result,
+                errorCode
+        ));
+    }
+
+    private record SseErrorClassification(int httpStatus, String errorCode, boolean retryable, boolean quotaExhausted) {}
+
+    /**
+     * 对 HTTP 200 SSE 内部携带的 error 事件按 T-31 容灾红线精确分类：
+     * 鉴权/权限/模型不存在/参数错与未知错误一律禁止兜底；仅在未输出任何有效内容且命中明确可重试故障时允许兜底。
+     */
+    static SseErrorClassification classifySseErrorEvent(
+            int sseStatus,
+            String sseCode,
+            String sseMessage,
+            boolean receivedMeaningfulDelta
+    ) {
+        String codeLower = sseCode != null ? sseCode.trim().toLowerCase(Locale.ROOT) : "";
+        String msgLower = sseMessage != null ? sseMessage.trim().toLowerCase(Locale.ROOT) : "";
+        String combined = codeLower + " " + msgLower;
+
+        if (sseStatus == 401
+                || combined.contains("invalid_api_key")
+                || combined.contains("incorrect_api_key")
+                || combined.contains("invalid api key")
+                || combined.contains("authentication")
+                || combined.contains("unauthorized")) {
+            return new SseErrorClassification(sseStatus > 0 ? sseStatus : 401, "HTTP_401", false, false);
+        }
+        if (sseStatus == 403
+                || combined.contains("forbidden")
+                || combined.contains("permission")
+                || combined.contains("access_denied")) {
+            return new SseErrorClassification(sseStatus > 0 ? sseStatus : 403, "HTTP_403", false, false);
+        }
+        if (sseStatus == 404
+                || combined.contains("model_not_found")
+                || combined.contains("model not found")
+                || combined.contains("does not exist")) {
+            return new SseErrorClassification(sseStatus > 0 ? sseStatus : 404, "HTTP_404", false, false);
+        }
+        if (sseStatus == 400 || sseStatus == 422
+                || combined.contains("invalid_request")
+                || combined.contains("invalid_parameter")
+                || combined.contains("context_length")
+                || combined.contains("bad_request")) {
+            int st = sseStatus > 0 ? sseStatus : 400;
+            return new SseErrorClassification(st, "HTTP_" + st, false, false);
+        }
+
+        if (sseStatus == 402
+                || combined.contains("insufficient_quota")
+                || combined.contains("insufficient_balance")
+                || combined.contains("insufficient balance")
+                || combined.contains("payment_required")
+                || combined.contains("余额不足")
+                || combined.contains("额度不足")) {
+            return new SseErrorClassification(402, "HTTP_402", !receivedMeaningfulDelta, true);
+        }
+        if (sseStatus == 429
+                || combined.contains("rate_limit")
+                || combined.contains("rate limit")
+                || combined.contains("too_many_requests")
+                || combined.contains("too many requests")
+                || combined.contains("限流")) {
+            return new SseErrorClassification(429, "HTTP_429", !receivedMeaningfulDelta, false);
+        }
+        if (sseStatus == 502 || sseStatus == 503 || sseStatus == 504
+                || combined.contains("overloaded")
+                || combined.contains("service_unavailable")
+                || combined.contains("service unavailable")
+                || combined.contains("bad_gateway")
+                || combined.contains("bad gateway")
+                || combined.contains("gateway_timeout")
+                || combined.contains("gateway timeout")
+                || combined.contains("server_error")
+                || combined.contains("internal_error")) {
+            int st = sseStatus >= 500 ? sseStatus : 503;
+            return new SseErrorClassification(st, "HTTP_" + st, !receivedMeaningfulDelta, false);
+        }
+
+        // 未知 SSE 错误统一收敛为白名单枚举 SSE_UNKNOWN，禁止远端自由字符串进入诊断摘要
+        return new SseErrorClassification(sseStatus > 0 ? sseStatus : 200, "SSE_UNKNOWN", false, false);
+    }
+
+    /**
+     * 统一处理 HTTP 200 普通 JSON 返回（覆盖非流式主路、流式降级非流式、200 普通 JSON 原地解析）：
+     * 严格按「先提取 usage → 再校验非正常结束原因（length/content_filter）→ 最后校验正文非空」顺序执行。
+     */
+    private AiChatResult handleJsonChat200Response(
+            AiScene scene,
+            String rawBody,
+            String endpoint,
+            boolean isResponses,
+            String requestedModel,
+            String providerId,
+            long startMs,
+            String appliedEffort,
+            boolean fallbackUsed,
+            AiInvocationDiagnostics.CompatFallback compatFallback
+    ) {
+        JSONObject responseObject = new JSONObject(rawBody);
+        String requestId = responseObject.optString("id");
+        long created = responseObject.optLong("created", responseObject.optLong("created_at", 0));
+        String usedModel = firstNonBlank(responseObject.optString("model", null), requestedModel);
+
+        JSONObject usageObject = responseObject.optJSONObject("usage");
+        int promptTokens = usageObject != null
+                ? usageObject.optInt("prompt_tokens", usageObject.optInt("input_tokens", -1)) : -1;
+        int completionTokens = usageObject != null
+                ? usageObject.optInt("completion_tokens", usageObject.optInt("output_tokens", -1)) : -1;
+        int totalTokens = usageObject != null ? usageObject.optInt("total_tokens", -1) : -1;
+        if (totalTokens < 0 && promptTokens >= 0 && completionTokens >= 0) {
+            totalTokens = promptTokens + completionTokens;
+        }
+        int cachedTokens = extractCachedTokens(usageObject);
+        boolean usageKnown = totalTokens >= 0 || promptTokens >= 0 || completionTokens >= 0;
+
+        long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+        String finishReason = extractFinishReason(responseObject);
+        String lowerFr = finishReason.toLowerCase(Locale.ROOT);
+
+        if ("length".equals(lowerFr) || "max_tokens".equals(lowerFr)) {
+            recordChatDiagnostics(scene, endpoint, false, 200, -1L, -1L, 0,
+                    elapsedMs, finishReason, usageKnown,
+                    fallbackUsed, compatFallback, appliedEffort, "OUTPUT_TRUNCATED", "OUTPUT_TRUNCATED");
+            throw new AiInvocationException(200, "OUTPUT_TRUNCATED", false, false, providerId, usedModel,
+                    "AI请求失败：输出达到模型长度上限被截断", null,
+                    promptTokens, completionTokens, totalTokens, cachedTokens, usageKnown);
+        }
+        if ("content_filter".equals(lowerFr)) {
+            recordChatDiagnostics(scene, endpoint, false, 200, -1L, -1L, 0,
+                    elapsedMs, finishReason, usageKnown,
+                    fallbackUsed, compatFallback, appliedEffort, "CONTENT_FILTERED", "CONTENT_FILTERED");
+            throw new AiInvocationException(200, "CONTENT_FILTERED", false, false, providerId, usedModel,
+                    "AI请求失败：服务商内容审核拦截，未能完整返回内容", null,
+                    promptTokens, completionTokens, totalTokens, cachedTokens, usageKnown);
+        }
+
+        String responseContent = extractResponseText(responseObject, isResponses);
+        if (responseContent == null || responseContent.isBlank()) {
+            recordChatDiagnostics(scene, endpoint, false, 200, -1L, -1L, 0,
+                    elapsedMs, finishReason, usageKnown,
+                    fallbackUsed, compatFallback, appliedEffort, "EMPTY_RESPONSE", "EMPTY_RESPONSE");
+            throw new AiInvocationException(200, "EMPTY_RESPONSE", false, false, providerId, usedModel,
+                    "AI 返回内容为空（模型：" + usedModel + "）", null,
+                    promptTokens, completionTokens, totalTokens, cachedTokens, usageKnown);
+        }
+
+        LocalDateTime createdTime = created > 0
+                ? Instant.ofEpochSecond(created).atZone(ZoneId.systemDefault()).toLocalDateTime()
+                : LocalDateTime.now();
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+        log.info("AI响应: id={}, time={}, model={}, endpoint={}, effort={}, webSearch=false(0), elapsedMs={}, tokens={}/{}/{} (cached={})",
+                requestId, createdTime.format(formatter), usedModel, shortEndpointMode(endpoint),
+                appliedEffort != null ? appliedEffort : "auto",
+                elapsedMs, promptTokens, completionTokens, totalTokens, cachedTokens);
+
+        recordChatDiagnostics(scene, endpoint, false, 200, -1L, -1L, 0,
+                elapsedMs, finishReason, usageKnown,
+                fallbackUsed, compatFallback, appliedEffort, "SUCCESS", "NONE");
+
+        return new AiChatResult(responseContent, usedModel, endpoint, promptTokens, completionTokens, totalTokens,
+                elapsedMs, appliedEffort, false, List.of(), null, cachedTokens);
+    }
+
+    private static String extractFinishReason(JSONObject root) {
+        if (root == null) return "";
+        JSONArray choices = root.optJSONArray("choices");
+        if (choices != null && !choices.isEmpty()) {
+            JSONObject first = choices.optJSONObject(0);
+            if (first != null && !first.isNull("finish_reason")) {
+                String fr = first.optString("finish_reason", "").trim();
+                if (!fr.isEmpty() && !"null".equalsIgnoreCase(fr)) return fr;
+            }
+        }
+        String status = root.optString("status", "").trim();
+        return status.isEmpty() ? "" : status;
     }
 
     private RawJsonResponse invokeHttpWithDeadline(
@@ -2606,6 +3194,14 @@ public class AiService {
         return rawProxy.trim().replaceAll("://[^/@\\s]+@", "://***@");
     }
 
+    static void applyAuthHeadersForStream(HttpRequest.Builder reqBuilder, String apiKey) {
+        applyAuthHeaders(reqBuilder, apiKey);
+    }
+
+    static void applyCustomHeadersForStream(HttpRequest.Builder reqBuilder, Map<String, String> customHeaders) {
+        applyCustomHeaders(reqBuilder, customHeaders);
+    }
+
     private static void applyAuthHeaders(HttpRequest.Builder reqBuilder, String apiKey) {
         if (apiKey != null && !apiKey.isBlank()) {
             String trimmed = apiKey.trim();
@@ -2720,6 +3316,117 @@ public class AiService {
         }
     }
 
+    private AiChatResult executeLongChatWithSceneFallback(
+            ResolvedAiRoute route,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson
+    ) {
+        ResolvedAiTarget primary = route.primary();
+        ResolvedAiTarget fallback = route.fallback();
+        boolean hasFallback = fallback != null;
+
+        long totalBudgetMs = Math.max(100L, longTaskTotalTimeoutMs);
+        long firstTokenMs = Math.min(Math.max(50L, longTaskFirstTokenTimeoutMs), totalBudgetMs);
+        long idleMs = Math.min(Math.max(50L, longTaskIdleTimeoutMs), totalBudgetMs);
+        long totalDeadlineNanos = nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(totalBudgetMs);
+        int totalBudgetSec = (int) Math.max(5L, (totalBudgetMs + 999L) / 1_000L);
+
+        if (route.skipPrimaryToFallback() && hasFallback) {
+            log.info("主模型 {} 处于短时冷却，长任务场景 {} 直接切换健康兜底模型 {}",
+                    primary.providerId(), route.scene(), fallback.providerId());
+            return invokeAndTrackLongChat(route.scene(), fallback, systemPrompt, userPrompt, expectJson,
+                    totalBudgetSec, totalDeadlineNanos, firstTokenMs, idleMs, true);
+        }
+
+        boolean primaryCanStream = shouldUseStreamingForTarget(primary);
+        // 流式主路通过首个有效 Token 超时（90s）快速失败并留足剩余总预算，收到首字后禁止兜底且吃满剩余 300s 总预算；
+        // 非流式主路在有备用模型时按 70% 切分主路预算，确保主备共享同一个 300s 总截止时间不重置。
+        long primaryDeadlineNanos = (!primaryCanStream && hasFallback)
+                ? (nanoClock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(Math.max(100L, Math.round(totalBudgetMs * 0.7))))
+                : totalDeadlineNanos;
+        int primaryBudgetSec = (int) Math.max(5L, (TimeUnit.NANOSECONDS.toMillis(primaryDeadlineNanos - nanoClock.getAsLong()) + 999L) / 1_000L);
+
+        try {
+            return invokeAndTrackLongChat(route.scene(), primary, systemPrompt, userPrompt, expectJson,
+                    primaryBudgetSec, primaryDeadlineNanos, firstTokenMs, idleMs, false);
+        } catch (AiInvocationException firstErr) {
+            AiChatStreamClient.RequestCancelScope cancelScope = AiChatStreamClient.RequestCancelScope.current();
+            if (!hasFallback || !firstErr.isRetryable()
+                    || (cancelScope != null && (cancelScope.isCancelled() || cancelScope.isShutdownAborted()))
+                    || Thread.currentThread().isInterrupted()) {
+                throw firstErr;
+            }
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(totalDeadlineNanos - nanoClock.getAsLong());
+            long minFallbackMs = Math.min(5_000L, Math.max(100L, firstTokenMs / 2L));
+            if (remainingMs < minFallbackMs) {
+                log.warn("长任务场景 {} 主路失败({})但剩余总超时预算不足({}ms)，跳过兜底",
+                        route.scene(), firstErr.getErrorCode(), remainingMs);
+                throw firstErr;
+            }
+            int remainingSec = (int) Math.max(1L, remainingMs / 1_000L);
+            log.warn("长任务场景 {} 主模型 {} 失败({})，触发单跳兜底 -> {} (model={}, 剩余总预算={}ms)",
+                    route.scene(), primary.providerId(), firstErr.getErrorCode(), fallback.providerId(), fallback.model(), remainingMs);
+            return invokeAndTrackLongChat(route.scene(), fallback, systemPrompt, userPrompt, expectJson,
+                    remainingSec, totalDeadlineNanos,
+                    Math.min(firstTokenMs, remainingMs),
+                    Math.min(idleMs, remainingMs),
+                    true);
+        }
+    }
+
+    private boolean shouldUseStreamingForTarget(ResolvedAiTarget target) {
+        if (target == null || this.customRawJsonTransport != null) {
+            return false;
+        }
+        if (shouldPreferResponsesEndpoint(target.baseUrl(), target.model())) {
+            return false;
+        }
+        ProviderCapabilities caps = target.capabilities();
+        return caps == null || !Boolean.FALSE.equals(caps.getSupportsStreaming());
+    }
+
+    private AiChatResult invokeAndTrackLongChat(
+            AiScene scene,
+            ResolvedAiTarget target,
+            String systemPrompt,
+            String userPrompt,
+            boolean expectJson,
+            int timeoutSec,
+            long totalDeadlineNanos,
+            long firstTokenTimeoutMs,
+            long idleTimeoutMs,
+            boolean fallbackUsed
+    ) {
+        long startMs = System.currentTimeMillis();
+        boolean preferStream = shouldUseStreamingForTarget(target);
+        try {
+            AiChatResult res = sendChatCompletionInternal(
+                    scene,
+                    target.baseUrl(), target.apiKey(), target.model(), target.proxyDirective(),
+                    target.reasoningEffort(), systemPrompt, userPrompt, expectJson,
+                    timeoutSec, totalDeadlineNanos,
+                    target.allowsBlankKey() || AiRouteResolverService.isBlankKeyAllowedByUrl(target.baseUrl()),
+                    target.providerId(),
+                    target.customHeaders(),
+                    fallbackUsed,
+                    preferStream,
+                    firstTokenTimeoutMs,
+                    idleTimeoutMs
+            );
+            recordHealthSuccess(target.providerId());
+            recordUsageSuccess(scene, target, res, fallbackUsed);
+            return res;
+        } catch (AiInvocationException err) {
+            long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
+            if (!"CANCELLED".equals(err.getErrorCode()) && !"INTERRUPTED".equals(err.getErrorCode())) {
+                recordHealthFailure(target.providerId(), err.isQuotaExhausted(), err.isRetryable(), err.getErrorCode());
+            }
+            recordUsageFailure(scene, target, elapsedMs, fallbackUsed, err);
+            throw err;
+        }
+    }
+
     private AiChatResult invokeAndTrackChat(
             AiScene scene,
             ResolvedAiTarget target,
@@ -2732,21 +3439,28 @@ public class AiService {
     ) {
         long startMs = System.currentTimeMillis();
         try {
-            AiChatResult res = sendChatCompletionWithDirective(
+            AiChatResult res = sendChatCompletionInternal(
+                    scene,
                     target.baseUrl(), target.apiKey(), target.model(), target.proxyDirective(),
                     target.reasoningEffort(), systemPrompt, userPrompt, expectJson,
                     timeoutSec, deadlineNanos,
                     target.allowsBlankKey() || AiRouteResolverService.isBlankKeyAllowedByUrl(target.baseUrl()),
                     target.providerId(),
-                    target.customHeaders()
+                    target.customHeaders(),
+                    fallbackUsed,
+                    false,
+                    0L,
+                    0L
             );
             recordHealthSuccess(target.providerId());
             recordUsageSuccess(scene, target, res, fallbackUsed);
             return res;
         } catch (AiInvocationException err) {
             long elapsedMs = Math.max(1L, System.currentTimeMillis() - startMs);
-            recordHealthFailure(target.providerId(), err.isQuotaExhausted(), err.isRetryable(), err.getErrorCode());
-            recordUsageFailure(scene, target, elapsedMs, fallbackUsed, err.getErrorCode());
+            if (!"CANCELLED".equals(err.getErrorCode()) && !"INTERRUPTED".equals(err.getErrorCode())) {
+                recordHealthFailure(target.providerId(), err.isQuotaExhausted(), err.isRetryable(), err.getErrorCode());
+            }
+            recordUsageFailure(scene, target, elapsedMs, fallbackUsed, err);
             throw err;
         }
     }
@@ -2917,6 +3631,36 @@ public class AiService {
         ));
     }
 
+    private void recordUsageFailure(AiScene scene, ResolvedAiTarget target, long elapsedMs, boolean fallbackUsed, AiInvocationException err) {
+        if (tokenUsageService == null) return;
+        boolean known = err != null && err.isUsageKnown();
+        int prompt = known ? err.getPromptTokens() : 0;
+        int completion = known ? err.getCompletionTokens() : 0;
+        int cached = known ? err.getCachedTokens() : 0;
+        int total = known ? err.getTotalTokens() : 0;
+        String errorCode = err != null ? err.getErrorCode() : "ERROR";
+        tokenUsageService.record(new UsageRecordEvent(
+                scene,
+                target.providerId(),
+                target.providerName(),
+                target.model(),
+                prompt,
+                completion,
+                cached,
+                total,
+                known,
+                target.inputPricePer1m(),
+                target.outputPricePer1m(),
+                target.isFreeOrLocal(),
+                target.currency(),
+                elapsedMs,
+                false,
+                fallbackUsed,
+                errorCode,
+                null
+        ));
+    }
+
     private void recordUsageFailure(AiScene scene, ResolvedAiTarget target, long elapsedMs, boolean fallbackUsed, String errorCode) {
         if (tokenUsageService == null) return;
         tokenUsageService.record(new UsageRecordEvent(
@@ -3017,6 +3761,15 @@ public class AiService {
     ) {
         if (e instanceof AiInvocationException aie) {
             return aie;
+        }
+        AiChatStreamClient.RequestCancelScope cancelScope = AiChatStreamClient.RequestCancelScope.current();
+        if (cancelScope != null && cancelScope.isShutdownAborted() && !cancelScope.isCancelled()) {
+            return new AiInvocationException(-1, "INTERRUPTED", false, false, providerId, model,
+                    prefix + "：服务正在关闭，请求已中断", e);
+        }
+        if (e instanceof CancellationException || (cancelScope != null && cancelScope.isCancelled())) {
+            return new AiInvocationException(-1, "CANCELLED", false, false, providerId, model,
+                    "用户已取消", e);
         }
         boolean interrupted = (e instanceof InterruptedException) || Thread.currentThread().isInterrupted();
         if (interrupted) {
@@ -3256,6 +4009,8 @@ public class AiService {
                 || s.contains("reasoning_effort")
                 || s.contains("reasoning")
                 || s.contains("effort")
+                || s.contains("stream_options")
+                || s.contains("include_usage")
                 || s.contains("unsupported")
                 || s.contains("unknown parameter")
                 || s.contains("invalid parameter")
@@ -3272,6 +4027,45 @@ public class AiService {
                 || s.contains("未知参数")
                 || s.contains("不允许的参数")
                 || ZHIPU_PARAM_ERROR_CODE_PATTERN.matcher(body).find();
+    }
+
+    static boolean isStreamOptionsError(String body) {
+        if (body == null) return false;
+        String s = body.toLowerCase(Locale.ROOT);
+        return s.contains("stream_options") || s.contains("include_usage");
+    }
+
+    static boolean isStreamingUnsupportedError(String body) {
+        if (body == null) return false;
+        String s = body.toLowerCase(Locale.ROOT);
+        if (isStreamOptionsError(body)) return false;
+        return s.contains("stream")
+                && (s.contains("unsupported") || s.contains("not support") || s.contains("invalid")
+                || s.contains("must be false") || s.contains("not allowed")
+                || s.contains("不支持") || s.contains("不允许") || s.contains("无效"));
+    }
+
+    static boolean isReasoningEffortError(String body) {
+        if (body == null) return false;
+        String s = body.toLowerCase(Locale.ROOT);
+        return s.contains("reasoning_effort")
+                || s.contains("reasoning.effort")
+                || ((s.contains("reasoning") || s.contains("effort"))
+                && (s.contains("invalid") || s.contains("unsupported") || s.contains("not support")
+                || s.contains("unknown") || s.contains("not permitted") || s.contains("must be one of")
+                || s.contains("minimal") || s.contains("none")
+                || s.contains("不支持") || s.contains("无效") || s.contains("非法") || s.contains("不允许")));
+    }
+
+    static boolean isResponseFormatError(String body) {
+        if (body == null) return false;
+        String s = body.toLowerCase(Locale.ROOT);
+        return s.contains("response_format") || s.contains("json_object");
+    }
+
+    static boolean isTemperatureError(String body) {
+        if (body == null) return false;
+        return body.toLowerCase(Locale.ROOT).contains("temperature");
     }
 
     private static boolean shouldTryFallbackEndpoint(int status, String body) {

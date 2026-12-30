@@ -122,6 +122,14 @@ public class OfferDecisionService {
     }
 
     private AiService.AiChatResult callLlm(String systemPrompt, String userPrompt, boolean expectJson) {
+        return callLlmInternal(systemPrompt, userPrompt, expectJson, false);
+    }
+
+    private AiService.AiChatResult callLongLlm(String systemPrompt, String userPrompt, boolean expectJson) {
+        return callLlmInternal(systemPrompt, userPrompt, expectJson, true);
+    }
+
+    private AiService.AiChatResult callLlmInternal(String systemPrompt, String userPrompt, boolean expectJson, boolean longTask) {
         String safeUserPrompt = ResumeSanitizer.sanitizeForExternalAi(userPrompt);
         if (llmCallerOverride != null) {
             return llmCallerOverride.call(systemPrompt, safeUserPrompt, expectJson, 90);
@@ -129,7 +137,9 @@ public class OfferDecisionService {
         if (aiService == null) {
             throw new IllegalStateException("AI 服务未配置，请先在「设置 → 模型与服务」中接入模型");
         }
-        return aiService.sendChatCompletion(AiScene.OFFER_DECISION, systemPrompt, safeUserPrompt, expectJson, 90);
+        return longTask
+                ? aiService.sendLongChatCompletion(AiScene.OFFER_DECISION, systemPrompt, safeUserPrompt, expectJson)
+                : aiService.sendChatCompletion(AiScene.OFFER_DECISION, systemPrompt, safeUserPrompt, expectJson, 90);
     }
 
     // ==================== 1. 「面试与 Offer」跨平台统一跟进工作台 ====================
@@ -503,7 +513,7 @@ public class OfferDecisionService {
                 }
                 """;
 
-        AiService.AiChatResult res = callLlm(sysPrompt, userPrompt.toString(), true);
+        AiService.AiChatResult res = callLongLlm(sysPrompt, userPrompt.toString(), true);
         JSONObject root = parseJsonLenient(res != null ? res.content() : "");
         return AiRejectionInsightDto.builder()
                 .sampleCount(rejectedItems.size())
@@ -1227,7 +1237,7 @@ public class OfferDecisionService {
             user.append("\n");
         }
 
-        AiService.AiChatResult res = callLlm(systemPrompt, ResumeSanitizer.sanitizeForExternalAi(user.toString()), false);
+        AiService.AiChatResult res = callLongLlm(systemPrompt, ResumeSanitizer.sanitizeForExternalAi(user.toString()), false);
         summary.setAiExecutiveReport(res.content() != null ? res.content().trim() : "");
         summary.setModelUsed(res.modelUsed());
         summary.setGeneratedAt(LocalDateTime.now().format(TS_FMT));

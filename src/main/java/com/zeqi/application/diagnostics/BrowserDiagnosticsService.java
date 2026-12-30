@@ -49,6 +49,7 @@ public class BrowserDiagnosticsService {
     public static final String CAT_DELIVER_DIAG = "DELIVER_DIAG";
     public static final String CAT_COMM_SYNC_DIAG = "COMM_SYNC_DIAG";
     public static final String CAT_COLLECT_DIAG = "COLLECT_DIAG";
+    public static final String CAT_AI_DIAG = "AI_DIAG";
 
     private static final DateTimeFormatter TS_FMT =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss").withZone(ZoneId.systemDefault());

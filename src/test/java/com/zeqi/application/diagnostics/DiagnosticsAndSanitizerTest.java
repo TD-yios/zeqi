@@ -209,6 +209,8 @@ class DiagnosticsAndSanitizerTest {
                 2026-12-10T09:00:01.000+08:00 WARN 2344 --- [zeqi] [main] c.z.w.m.PlaywrightManager : Cookie: wt2=topsecret123; 手机号：13987654321; sk-secretkey999999999999
                 2026-12-10T09:00:02.000+08:00 INFO 2344 --- [zeqi] [main] c.z.w.m.PlaywrightManager : company=机密甲方有限公司, job=岗位标记, title=标题标记
                 2026-12-10T09:00:03.000+08:00 INFO 2344 --- [zeqi] [main] c.z.a.s.s.UserResumeService : fileName=个人简历标记.pdf
+                2026-12-10T09:00:03.500+08:00 WARN 2344 --- [zeqi] [main] c.z.a.s.AiService : AI 端点返回非 200: status=400, endpoint=https://private-relay.internal/v1/chat/completions, body=sk-relaysecret888888 私密响应正文
+                2026-12-10T09:00:03.600+08:00 INFO 2344 --- [zeqi] [main] c.z.a.s.AiInvocationDiagnostics : scene=DEEP_ANALYSIS endpoint=CHAT_COMPLETIONS stream=true httpStatus=200 firstTokenMs=1200 firstContentMs=4800 reasoningChars=980 elapsedMs=9500 finishReason=stop usageKnown=true fallbackUsed=false compatFallback=NONE reasoningEffortApplied=low result=SUCCESS errorCode=NONE
                 2026-12-10T09:00:04.000+08:00 INFO 2344 --- [zeqi] [main] c.z.a.s.s.AiDeepAnalysisService : 私密业务整行标记
                   私密多行正文标记
                 """,
@@ -271,6 +273,8 @@ class DiagnosticsAndSanitizerTest {
         assertTrue(entries.get("zeqi-sanitized-tail.log").contains("浏览器正在运行"));
         assertTrue(entries.get("zeqi-sanitized-tail.log").contains("[offers-auto-sync]"));
         assertTrue(entries.get("zeqi-sanitized-tail.log").contains("DEFERRED_BROWSER_BUSY_INIT"));
+        assertTrue(entries.get("zeqi-sanitized-tail.log").contains("scene=DEEP_ANALYSIS"));
+        assertTrue(entries.get("zeqi-sanitized-tail.log").contains("reasoningEffortApplied=low"));
         assertTrue(entries.get("launcher-sanitized-tail.log").contains("启动器已收到后端日志"));
         assertTrue(new ObjectMapper().readTree(entries.get("diagnostics-report.json")).path("checks").isArray());
         for (String forbidden : List.of(
@@ -279,6 +283,9 @@ class DiagnosticsAndSanitizerTest {
                 "topsecret123",
                 "13987654321",
                 "sk-secretkey999999999999",
+                "private-relay.internal",
+                "sk-relaysecret888888",
+                "私密响应正文",
                 "机密甲方有限公司",
                 "岗位标记",
                 "标题标记",

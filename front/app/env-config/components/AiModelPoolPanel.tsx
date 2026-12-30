@@ -1842,6 +1842,7 @@ export default function AiModelPoolPanel({ onPoolConfiguredChange }: AiModelPool
                     >
                       <option value="auto">自动（沿用模型/网关默认）</option>
                       <option value="none">关闭 none（最快响应）</option>
+                      <option value="minimal">极简 minimal（关闭/极轻思考）</option>
                       <option value="low">低 low（快速/省额）</option>
                       <option value="medium">中 medium（均衡）</option>
                       <option value="high">高 high（深度研判）</option>

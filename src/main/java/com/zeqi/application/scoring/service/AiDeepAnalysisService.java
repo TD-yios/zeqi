@@ -285,8 +285,10 @@ public class AiDeepAnalysisService {
         String systemPrompt = buildSystemPrompt(research.webSearchEnabled(), scoringStyle, customStage1, hasFirstHandIntel);
         String userPrompt = buildUserPrompt(job, profile, localCtx, research, intelCtx);
 
-        // 发起大模型调用 + 1 次 JSON 修复重试
-        AiService.AiChatResult chatResult = llmCaller.call(systemPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
+        // 发起大模型调用 + 1 次 JSON 修复重试（Stage 1 走长任务流式聚合与 300s 共享总预算；JSON 修复保持 60s）
+        AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
+                ? aiService.sendLongChatCompletion(AiScene.DEEP_ANALYSIS, systemPrompt, userPrompt, true)
+                : llmCaller.call(systemPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
         JSONObject parsed = parseOrRepairJson(chatResult.content(), "AI 深度研判",
                 root -> validateStageOne(root, research.webSearchEnabled(), intelCtx.supportedExternalDims()));
 
@@ -574,7 +576,9 @@ public class AiDeepAnalysisService {
         String sysPrompt = buildInterviewPrepSystemPrompt(customStage2);
         String userPrompt = buildInterviewPrepUserPrompt(job, profile, localCtx, eval, stage1Signals, snapshot, redFlags, stage1Questions, companyUserNotes);
 
-        AiService.AiChatResult chatResult = llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
+        AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
+                ? aiService.sendLongChatCompletion(AiScene.DEEP_ANALYSIS, sysPrompt, userPrompt, true)
+                : llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
         JSONObject root = parseOrRepairJson(chatResult.content(), "面试攻略", AiDeepAnalysisService::validateStageTwo);
 
         LocalDateTime now = LocalDateTime.now();
@@ -727,7 +731,7 @@ public class AiDeepAnalysisService {
                 useStageOneDetails ? stage1Signals : null, useStageOneDetails ? redFlags : List.of());
 
         AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
-                ? aiService.sendChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS)
+                ? aiService.sendLongChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, true)
                 : llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
         JSONObject root = parseOrRepairJson(chatResult.content(), "简历微调方案",
                 AiDeepAnalysisService::validateResumeTailor, AiScene.RESUME_OPTIMIZE);

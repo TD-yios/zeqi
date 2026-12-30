@@ -234,6 +234,7 @@ export default function AiSceneRoutingTab({ providers, routes, onSaved }: AiScen
                     <option value="">继承渠道默认</option>
                     <option value="auto">auto（模型默认）</option>
                     <option value="none">none（关闭思考）</option>
+                    <option value="minimal">minimal（极简思考）</option>
                     <option value="low">low（快速/省额）</option>
                     <option value="medium">medium（均衡）</option>
                     <option value="high">high（深度推理）</option>

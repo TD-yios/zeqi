@@ -91,6 +91,7 @@ public class ResumeTailorService {
     }
 
     private volatile LlmCaller llmCaller;
+    private volatile boolean customCallerInjected;
 
     @Autowired(required = false)
     private JobTrackService jobTrackService;
@@ -119,6 +120,7 @@ public class ResumeTailorService {
 
     public void setLlmCaller(LlmCaller llmCaller) {
         this.llmCaller = llmCaller;
+        this.customCallerInjected = (llmCaller != null);
     }
 
     public boolean isAiConfigured() {
@@ -481,7 +483,9 @@ public class ResumeTailorService {
                 focusNote
         );
 
-        AiService.AiChatResult chatResult = llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
+        AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
+                ? aiService.sendLongChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, true)
+                : llmCaller.call(sysPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
         JSONObject root = parseOrRepairJson(chatResult.content());
 
         String targetPositioning = ResumeSanitizer.sanitizeForExternalAi(cleanStr(root.optString("targetPositioning", ""), 140));
@@ -882,7 +886,9 @@ public class ResumeTailorService {
         String sysPrompt = buildComposeSystemPrompt();
         String userPrompt = buildComposeUserPrompt(report, sourceDraft, sanitizedSourceMd, selectedRewrites, userInstruction);
 
-        AiService.AiChatResult chatResult = llmCaller.call(sysPrompt, userPrompt, false, LLM_TIMEOUT_SECONDS);
+        AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
+                ? aiService.sendLongChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, false)
+                : llmCaller.call(sysPrompt, userPrompt, false, LLM_TIMEOUT_SECONDS);
         String composed = cleanComposedResumeMarkdown(chatResult != null ? chatResult.content() : "");
         composed = truncate(ResumeSanitizer.sanitizeForExternalAi(composed), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
         if (composed.length() < 60) {

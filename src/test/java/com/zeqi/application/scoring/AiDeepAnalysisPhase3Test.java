@@ -2550,8 +2550,9 @@ class AiDeepAnalysisPhase3Test {
             assertTrue(firstReq.has("reasoning_effort"));
             JSONObject secondReq = new JSONObject(capturedBodies.get(1));
             assertFalse(secondReq.has("response_format"));
-            assertFalse(secondReq.has("temperature"));
-            assertFalse(secondReq.has("reasoning_effort"));
+            // 报错仅指明不支持 response_format 时应定向移除该参数，保留用户所选推理强度与温度
+            assertTrue(secondReq.has("temperature"));
+            assertEquals("medium", secondReq.optString("reasoning_effort"));
             assertEquals("您好，我对贵司岗位很感兴趣", res.content());
         } finally {
             server.stop(0);
