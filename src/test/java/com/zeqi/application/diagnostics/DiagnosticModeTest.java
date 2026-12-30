@@ -97,6 +97,30 @@ class DiagnosticModeTest {
     }
 
     @Test
+    void bossTextReceiptDiagnosticsHonorBasicAndDetailedBoundaries() throws Exception {
+        var stable = start("1.2.10");
+        assertEquals(BASIC, stable.mode());
+        stable.record("boss", "DELIVER_DIAG", "INFO", "BOSS_TEXT_RECEIPT", "greeting detail",
+                Map.of("outcome", "DELIVERED", "chatUi", "startchat_dialog", "elapsedMs", 250));
+        stable.record("boss", "DELIVER_DIAG", "WARN", "BOSS_TEXT_UNCONFIRMED", "greeting detail",
+                Map.of("elapsedMs", 3100, "beforeTextCount", 0, "afterTextCount", 1, "rootFound", 1,
+                        "statusDelivered", 0, "rawLeak", "should-be-dropped"));
+        assertEquals(1, stable.getEventCount(), "基础模式仅允许记录 BOSS_TEXT_UNCONFIRMED，不得记录 BOSS_TEXT_RECEIPT");
+        var ev = stable.getRecentEvents(1).getFirst();
+        assertEquals("BOSS_TEXT_UNCONFIRMED", ev.code());
+        assertFalse(ev.summary().contains("greeting"));
+        assertEquals(Map.of(
+                "elapsedMs", 3100L,
+                "beforeTextCount", 0L,
+                "afterTextCount", 1L,
+                "rootFound", 1L,
+                "statusDelivered", 0L
+        ), ev.meta());
+        stable.flushHistory();
+        assertEquals(1, start("1.2.10").getEventCount());
+    }
+
+    @Test
     void releaseDiagnosticsCheckerBlocksDbSidecarsSqliteAndNestedTemplatePaths() throws Exception {
         Path script = Path.of("scripts/CheckReleaseDiagnostics.java").toAbsolutePath();
         assertTrue(Files.isRegularFile(script), "CheckReleaseDiagnostics.java 应存在");

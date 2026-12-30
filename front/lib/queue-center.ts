@@ -111,12 +111,44 @@ export type QueueSnapshot = {
 export const isPending = (item: { status: string }) => item.status === 'PENDING' || item.status === 'SENDING'
 export const imageWarning = (item: { imageResumeStatus?: string | null }) =>
   item.imageResumeStatus === 'UNCONFIRMED' || item.imageResumeStatus === 'FAILED'
+export const isStoppedSkip = (item: Pick<DeliveryRecord, 'status' | 'resultCode'>) =>
+  item.status === 'SKIPPED' && (item.resultCode === 'STOPPED' || item.resultCode === 'INTERRUPTED')
+
+export function noticePriority(item: Pick<DeliveryRecord, 'status' | 'imageResumeStatus' | 'resultCode'>): number {
+  if (item.status === 'UNCONFIRMED' || item.status === 'FAILED' || imageWarning(item)) return 3
+  if (item.status === 'SUCCESS') return 2
+  if (isStoppedSkip(item)) return 0
+  return 1
+}
+
+export function summarizeInterruptedBatch(run: Pick<BatchDeliverSnapshot, 'items'>): string[] {
+  let sent = 0
+  let unconfirmed = 0
+  let failed = 0
+  let skipped = 0
+  let unexecuted = 0
+  for (const item of run.items) {
+    if (item.status === 'SUCCESS') sent++
+    else if (item.status === 'UNCONFIRMED') unconfirmed++
+    else if (item.status === 'FAILED') failed++
+    else if (isStoppedSkip(item)) unexecuted++
+    else if (item.status === 'SKIPPED') skipped++
+  }
+  const parts: string[] = []
+  if (sent > 0) parts.push(`已发送 ${sent}`)
+  if (unconfirmed > 0) parts.push(`待核对 ${unconfirmed}（请勿重发）`)
+  if (failed > 0) parts.push(`未成功 ${failed}`)
+  if (skipped > 0) parts.push(`已跳过 ${skipped}`)
+  if (unexecuted > 0) parts.push(`后续未执行 ${unexecuted}`)
+  return parts
+}
 
 export function outcomeLabel(item: Pick<DeliveryRecord, 'status' | 'imageResumeStatus' | 'resultCode'>) {
   if (item.status === 'SUCCESS' && imageWarning(item)) return item.imageResumeStatus === 'FAILED' ? '文字已发送，图简失败' : '文字已发送，图简待核对'
   if (item.status === 'UNCONFIRMED') return '结果待核对'
   if (item.resultCode === 'CANCELLED') return '已移出'
   if (item.resultCode === 'RESTART') return '服务重启，未发送'
+  if (isStoppedSkip(item)) return '已暂停，未执行'
   if (item.resultCode === 'LOGIN') return '需要登录'
   if (item.resultCode === 'RISK') return '需要验证'
   return { PENDING: '排队中', SENDING: '处理中', SUCCESS: '已发送', FAILED: '未成功', SKIPPED: '未发送' }[item.status]

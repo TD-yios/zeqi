@@ -1286,4 +1286,58 @@ class BossDeliveryAndGreetingTest {
         verify(origin, times(1)).close();
         verify(unrelatedPopup, times(1)).close();
     }
+
+    @Test
+    void bossTextReceiptUrlSessionAndAutoGreetGuards() {
+        // 1. 仅放行 /web/geek/chat 单向 clearRouteQuery（带参 -> 无参），严禁放行 ?id=A -> ?id=B 或其他参数变更
+        assertTrue(Boss.isSameBossChatReceiptUrl(
+                "https://www.zhipin.com/web/geek/chat?id=bossA",
+                "https://www.zhipin.com/web/geek/chat"));
+        assertTrue(Boss.isSameBossChatReceiptUrl(
+                "https://www.zhipin.com/job_detail/abc.html",
+                "https://www.zhipin.com/job_detail/abc.html"));
+        assertFalse(Boss.isSameBossChatReceiptUrl(
+                "https://www.zhipin.com/web/geek/chat?id=bossA",
+                "https://www.zhipin.com/web/geek/chat?id=bossB"));
+        assertFalse(Boss.isSameBossChatReceiptUrl(
+                "https://www.zhipin.com/web/geek/chat",
+                "https://www.zhipin.com/web/geek/chat?id=bossB"));
+        assertFalse(Boss.isSameBossChatReceiptUrl(
+                "https://www.zhipin.com/job_detail/abc.html?ka=1",
+                "https://www.zhipin.com/job_detail/abc.html"));
+        assertFalse(Boss.isSameBossChatReceiptUrl(
+                "https://www.zhipin.com/web/geek/chat",
+                "https://www.zhipin.com/web/user/"));
+
+        // 2. 会话头匿名哈希变更时必须拒绝确认
+        assertTrue(Boss.isSameBossChatSession("a1b2c3d4", "a1b2c3d4"));
+        assertTrue(Boss.isSameBossChatSession("", "a1b2c3d4"));
+        assertFalse(Boss.isSameBossChatSession("a1b2c3d4", "deadbeef"));
+
+        // 3. 方案 A 同文案自动问候去重判定（严格限定仅在 startchat_dialog 轻聊弹窗生效；full_chat 绝不可凭已有同文跳过发送）
+        assertTrue(Boss.isPlatformAutoGreetSameText(new Boss.TextReceipt(
+                "https://www.zhipin.com/job_detail/a.html", 1, 1, true, true, false, false, "startchat_dialog", "sent", "11111111")));
+        assertFalse(Boss.isPlatformAutoGreetSameText(new Boss.TextReceipt(
+                "https://www.zhipin.com/web/geek/chat", 1, 1, true, true, false, false, "full_chat", "read", "11111111")));
+        assertFalse(Boss.isPlatformAutoGreetSameText(new Boss.TextReceipt(
+                "https://www.zhipin.com/job_detail/a.html", 0, 1, true, false, false, false, "startchat_dialog", "empty", "11111111")));
+        assertFalse(Boss.isPlatformAutoGreetSameText(new Boss.TextReceipt(
+                "https://www.zhipin.com/job_detail/a.html", 1, 1, true, false, true, false, "startchat_dialog", "sending", "11111111")));
+        assertTrue(Boss.isPlatformAutoGreetSameTextSending(new Boss.TextReceipt(
+                "https://www.zhipin.com/job_detail/a.html", 1, 1, true, false, true, false, "startchat_dialog", "sending", "11111111")));
+        assertFalse(Boss.isPlatformAutoGreetSameTextSending(new Boss.TextReceipt(
+                "https://www.zhipin.com/web/geek/chat", 1, 1, true, false, true, false, "full_chat", "sending", "11111111")));
+        assertFalse(Boss.isPlatformAutoGreetSameText(new Boss.TextReceipt(
+                "https://www.zhipin.com/job_detail/a.html", 1, 1, true, true, false, false, "unknown", "delivered", "")));
+
+        // 4. 末条消息 ID 未变时，即使顶部补载导致 count 增加，也绝不能判为新增尾部消息
+        var baseTail = new Boss.TextReceipt(
+                "https://www.zhipin.com/web/geek/chat", 1, 1, true, true, false, false, "full_chat", "delivered", "a1b2c3d4", "mid00002");
+        var prependedSameTail = new Boss.TextReceipt(
+                "https://www.zhipin.com/web/geek/chat", 2, 2, true, true, false, false, "full_chat", "delivered", "a1b2c3d4", "mid00002");
+        var appendedNewTail = new Boss.TextReceipt(
+                "https://www.zhipin.com/web/geek/chat", 2, 2, true, true, false, false, "full_chat", "delivered", "a1b2c3d4", "mid00003");
+        assertFalse(Boss.isNewTailTextMessage(baseTail, prependedSameTail), "末条消息 ID 未变时绝不能误判新增");
+        assertTrue(Boss.isNewTailTextMessage(baseTail, appendedNewTail), "末条消息 ID 更新且计数增加应判为新增");
+    }
 }

@@ -59,6 +59,8 @@ import static com.zeqi.worker.boss.Locators.*;
 
 /**
  * Boss直聘自动投递与采集执行器。
+ * 2026-12-30 轻聊弹窗文字回执基线：`/job_detail/` 轻聊弹窗为 `.startchat-dialog .startchat-content .message > ul.message-list`，
+ * 本人行 `li.message-item` 无 `.item-myself`，状态由 `span.status(.sending/.success/.error)` 驱动（[PIT-14]）。
  * 2026-12-21 只读适配：手动及定时关键词纯采集共用分步派发，官网结构沿用下述实测基线。
  * <p>
  * 现网 DOM 实测基线：2026-12-15（登录前/登录后 4 卡 + 期望 Tab + 2 独立详情页交叉核验：
@@ -3865,22 +3867,11 @@ public class Boss {
                     || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))) {
                 return NOT_SENT;
             }
-            if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
-            // 6. 输入打招呼语
-            Locator input = inputLocator.first();
-            input.click();
-            Object tagObj = input.evaluate("el => el.tagName.toLowerCase()");
-            if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
-            if (tagObj instanceof String && ((String) tagObj).equals("textarea")) {
-                input.fill(message);
-            } else {
-                input.evaluate("(el, msg) => { el.innerText = msg; el.dispatchEvent(new Event('input')); }", message);
-            }
-
-            // 7. 点击发送按钮（div.send-message 或 button.btn-send）
+            // 6. 检查发送前基线：首次建会话若 Boss 已自动发送与本次完全一致的招呼语，跳过重复输入与点击（方案 A：仅同文案去重）
             Locator sendText = detailPage.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
             boolean sendSuccess = false;
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return NOT_SENT;
+            if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
             if (sendText.count() > 0) {
                 block = detectDeliveryBlock(detailPage);
                 if (block != DeliveryBlock.NONE) return blockedDelivery(block, false, navigator, detailPage);
@@ -3891,45 +3882,121 @@ public class Boss {
                     return new SingleDeliverResult(false, false, DeliveryBlock.NONE,
                             "聊天页面暂时无法核对，未发送", true, false, ImageResumeOutcome.NOT_REQUESTED);
                 }
-                if (guardCandidate != null) {
-                    if (enforceAutoGreetGuard) {
-                        List<String> finalBlocks = recheckAutoGreetBlocksBeforeClick(guardCandidate);
-                        if (!finalBlocks.isEmpty()) {
-                            log.info("Boss 自动打招呼发送前跳过（{}） | 公司：{} | 岗位：{}",
-                                    String.join("；", finalBlocks), job.getCompanyName(), job.getJobName());
-                            return NOT_SENT;
-                        }
-                    } else if (enforceBatchBlacklistGuard) {
-                        SingleDeliverResult preSendBlocked = checkBatchGlobalBlacklistBeforeDeliver(guardCandidate);
-                        if (preSendBlocked != null) {
-                            log.info("Boss 批量打招呼发送前黑名单变更跳过（{}） | 公司：{} | 岗位：{}",
-                                    preSendBlocked.message(), job.getCompanyName(), job.getJobName());
-                            return preSendBlocked;
+                if (repeatChat) {
+                    baseline = awaitFullChatHistoryBaselineIfEmpty(detailPage, message, baseline);
+                }
+                long autoGreetWaitStartNs = System.nanoTime();
+                if (!repeatChat && isPlatformAutoGreetSameTextSending(baseline)) {
+                    baseline = awaitPlatformAutoGreetIfSending(detailPage, message, baseline);
+                }
+                if (!repeatChat && isPlatformAutoGreetSameText(baseline)) {
+                    log.info("Boss 建会话已自动发送同文案招呼语，跳过重复发送 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
+                    recordBossTextReceiptDiag(
+                            new TextReceiptWaitResult(true, "platform_auto_greet_same_text", baseline, 0),
+                            baseline, autoGreetWaitStartNs, detailPage);
+                    sendSuccess = true;
+                } else if (!repeatChat && isPlatformAutoGreetSameTextSending(baseline)) {
+                    preservePageForUserAction(navigator, detailPage);
+                    recordBossTextReceiptDiag(
+                            new TextReceiptWaitResult(false, "platform_auto_greet_still_sending", baseline, AUTO_GREET_SENDING_MAX_POLLS),
+                            baseline, autoGreetWaitStartNs, detailPage);
+                    return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
+                            "Boss 平台默认同文案招呼语仍在发送中，请到原会话核对，避免重复发送");
+                } else {
+                    if (guardCandidate != null) {
+                        if (enforceAutoGreetGuard) {
+                            List<String> finalBlocks = recheckAutoGreetBlocksBeforeClick(guardCandidate);
+                            if (!finalBlocks.isEmpty()) {
+                                log.info("Boss 自动打招呼发送前跳过（{}） | 公司：{} | 岗位：{}",
+                                        String.join("；", finalBlocks), job.getCompanyName(), job.getJobName());
+                                return NOT_SENT;
+                            }
+                        } else if (enforceBatchBlacklistGuard) {
+                            SingleDeliverResult preSendBlocked = checkBatchGlobalBlacklistBeforeDeliver(guardCandidate);
+                            if (preSendBlocked != null) {
+                                log.info("Boss 批量打招呼发送前黑名单变更跳过（{}） | 公司：{} | 岗位：{}",
+                                        preSendBlocked.message(), job.getCompanyName(), job.getJobName());
+                                return preSendBlocked;
+                            }
                         }
                     }
+                    // 输入打招呼语并点击发送（div.send-message 或 button.btn-send）
+                    Locator input = inputLocator.first();
+                    input.click();
+                    Object tagObj = input.evaluate("el => el.tagName.toLowerCase()");
+                    if (hitLoginExpired) return blockedDelivery(DeliveryBlock.LOGIN_REQUIRED, false);
+                    if (tagObj instanceof String && ((String) tagObj).equals("textarea")) {
+                        input.fill(message);
+                    } else {
+                        input.evaluate("(el, msg) => { el.innerText = msg; el.dispatchEvent(new Event('input')); }", message);
+                    }
+                    if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) return NOT_SENT;
+                    boolean skippedByLateAutoGreet = false;
+                    if (!repeatChat && "startchat_dialog".equals(baseline.chatUi())) {
+                        var preClick = ownTextReceipt(detailPage, message);
+                        if (preClick != null) {
+                            long preClickAutoGreetStartNs = System.nanoTime();
+                            if (isPlatformAutoGreetSameTextSending(preClick)) {
+                                preClick = awaitPlatformAutoGreetIfSending(detailPage, message, preClick);
+                            }
+                            if (isPlatformAutoGreetSameText(preClick)) {
+                                try {
+                                    if (tagObj instanceof String && ((String) tagObj).equals("textarea")) {
+                                        input.fill("");
+                                    }
+                                } catch (RuntimeException ignored) {}
+                                log.info("Boss 轻聊弹窗发送前复检已存在同文案自动招呼语，跳过重复发送 | 公司：{} | 岗位：{}",
+                                        job.getCompanyName(), job.getJobName());
+                                recordBossTextReceiptDiag(
+                                        new TextReceiptWaitResult(true, "platform_auto_greet_same_text", preClick, 0),
+                                        baseline, preClickAutoGreetStartNs, detailPage);
+                                sendSuccess = true;
+                                skippedByLateAutoGreet = true;
+                            } else if (isPlatformAutoGreetSameTextSending(preClick)) {
+                                try {
+                                    if (tagObj instanceof String && ((String) tagObj).equals("textarea")) {
+                                        input.fill("");
+                                    }
+                                } catch (RuntimeException ignored) {}
+                                preservePageForUserAction(navigator, detailPage);
+                                recordBossTextReceiptDiag(
+                                        new TextReceiptWaitResult(false, "platform_auto_greet_still_sending", preClick, AUTO_GREET_SENDING_MAX_POLLS),
+                                        baseline, preClickAutoGreetStartNs, detailPage);
+                                return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
+                                        "Boss 平台默认同文案招呼语仍在发送中，请到原会话核对，避免重复发送");
+                            } else {
+                                baseline = preClick;
+                            }
+                        }
+                    }
+                    if (!skippedByLateAutoGreet) {
+                        long textSendStartNs = System.nanoTime();
+                        try {
+                            if (DeliveryAttempt.submissionFrozen()) return NOT_SENT;
+                            DeliveryAttempt.submit("正在发送招呼语");
+                            sendText.first().click();
+                            DeliveryAttempt.receipt();
+                            detailPage.waitForTimeout(1_000);
+                        } catch (PlaywrightException error) {
+                            block = detectDeliveryBlock(detailPage);
+                            if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
+                            preservePageForUserAction(navigator, detailPage);
+                            return new SingleDeliverResult(false, true, DeliveryBlock.NONE, "发送后页面未能完成检查，请到 Boss 原页核对");
+                        }
+                        block = detectDeliveryBlock(detailPage);
+                        if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
+                        TextReceiptWaitResult receiptResult = awaitTextReceiptWithDiag(detailPage, message, baseline);
+                        recordBossTextReceiptDiag(receiptResult, baseline, textSendStartNs, detailPage);
+                        if (!receiptResult.delivered()) {
+                            block = detectDeliveryBlock(detailPage);
+                            if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
+                            preservePageForUserAction(navigator, detailPage);
+                            return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
+                                    "未取得本次招呼语的送达回执，请在原会话核对，未继续发送图简");
+                        }
+                        sendSuccess = true;
+                    }
                 }
-                try {
-                    if (DeliveryAttempt.submissionFrozen()) return NOT_SENT;
-                    DeliveryAttempt.submit("正在发送招呼语");
-                    sendText.first().click();
-                    DeliveryAttempt.receipt();
-                    detailPage.waitForTimeout(1_000);
-                } catch (PlaywrightException error) {
-                    block = detectDeliveryBlock(detailPage);
-                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
-                    preservePageForUserAction(navigator, detailPage);
-                    return new SingleDeliverResult(false, true, DeliveryBlock.NONE, "发送后页面未能完成检查，请到 Boss 原页核对");
-                }
-                block = detectDeliveryBlock(detailPage);
-                if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
-                if (!awaitTextReceipt(detailPage, message, baseline)) {
-                    block = detectDeliveryBlock(detailPage);
-                    if (block != DeliveryBlock.NONE) return blockedDelivery(block, true, navigator, detailPage);
-                    preservePageForUserAction(navigator, detailPage);
-                    return new SingleDeliverResult(false, true, DeliveryBlock.NONE,
-                            "未取得本次招呼语的送达回执，请在原会话核对，未继续发送图简");
-                }
-                sendSuccess = true;
             } else {
                 log.warn("未找到发送按钮，自动跳过！岗位：{}", job.getJobName());
             }
@@ -3949,7 +4016,8 @@ public class Boss {
                 case NO_IMAGE_CONFIGURED -> "未配置图片";
                 case NOT_REQUESTED -> "未启用";
             };
-            log.info("投递完成 | 公司：{} | 岗位：{} | 薪资：{} | 招呼语：{} | 图片简历：{}", job.getCompanyName(), job.getJobName(), job.getSalary(), message, imgLogLabel);
+            log.info("投递完成 | 公司：{} | 岗位：{} | 薪资：{} | 招呼语长度：{} | 图片简历：{}",
+                    job.getCompanyName(), job.getJobName(), job.getSalary(), message != null ? message.length() : 0, imgLogLabel);
 
             // 9. 关闭新打开的详情页
             try { detailPage.close(); } catch (Exception ignore) {}
@@ -3988,50 +4056,536 @@ public class Boss {
         }
     }
 
-    /** 只比较当前会话内本人消息的数量和状态；正文不回传、不写入日志。 */
-    private record TextReceipt(String url, int count, boolean delivered) {}
+    /** 只比较当前会话内本人消息的数量、窗口形态、匿名会话哈希、末条匿名 ID 与脱敏状态；正文不回传、不写入日志。 */
+    record TextReceipt(
+            String url,
+            int count,
+            int ownCount,
+            boolean rootFound,
+            boolean delivered,
+            boolean sending,
+            boolean failed,
+            String chatUi,
+            String statusBucket,
+            String sessionHash,
+            String lastMsgId
+    ) {
+        TextReceipt(String url, int count, boolean delivered) {
+            this(url, count, count, true, delivered, false, false, "unknown", delivered ? "delivered" : "empty", "", "");
+        }
 
-    private static TextReceipt ownTextReceipt(Page page, String text) {
-        try {
-            Object raw = page.evaluate("""
-                    message => {
-                      const normalize = value => (value || '').replace(/\\s+/g, ' ').trim();
-                      const root = document.querySelector('.chat-message .im-list, .chat-record, .chat-message');
-                      if (!root) return {count: 0, delivered: false};
-                      const own = [...root.querySelectorAll('li.message-item.item-myself')];
-                      const contentOf = row => row.querySelector('.message-content, .message-text, .text');
-                      const matched = own.filter(row => {
-                        const node = contentOf(row);
-                        if (!node) return false;
-                        const copy = node.cloneNode(true);
-                        copy.querySelectorAll('.message-status,.status-delivery,.read-status,.status,.message-time,.time').forEach(el => el.remove());
-                        return normalize(copy.textContent) === normalize(message);
-                      });
-                      const last = matched.at(-1);
-                      const delivered = last && last === own.at(-1) && last.getClientRects().length > 0
-                        && !last.querySelector('.sending,.send-fail,.send-failed,.failed,.retry')
-                        && [...last.querySelectorAll('.message-status,.status-delivery,.read-status,.status')]
-                          .some(el => el.getClientRects().length > 0 && /^(已?送达|已读|已发送)$/.test(normalize(el.textContent)));
-                      return {count: matched.length, delivered: !!delivered};
-                    }
-                    """, text);
-            if (raw instanceof Map<?, ?> state && state.get("count") instanceof Number count) {
-                return new TextReceipt(page.url(), count.intValue(), Boolean.TRUE.equals(state.get("delivered")));
+        TextReceipt(String url, int count, int ownCount, boolean rootFound, boolean delivered, boolean sending,
+                    boolean failed, String chatUi, String statusBucket, String sessionHash) {
+            this(url, count, ownCount, rootFound, delivered, sending, failed, chatUi, statusBucket, sessionHash, "");
+        }
+    }
+
+    record TextReceiptWaitResult(boolean delivered, String reason, TextReceipt lastReceipt, int polls) {}
+
+    private static final int TEXT_RECEIPT_MAX_POLLS = 24;
+    private static final String TEXT_RECEIPT_PROBE_JS = """
+            message => {
+              const normalize = value => (value || '').replace(/\\s+/g, ' ').trim();
+              const hashText = str => {
+                if (!str) return '';
+                let h = 0x811c9dc5;
+                for (let i = 0; i < str.length; i++) {
+                  h = Math.imul(h ^ str.charCodeAt(i), 16777619);
+                }
+                return (h >>> 0).toString(16).padStart(8, '0');
+              };
+              const isVisibleNode = el => {
+                if (!el || !el.isConnected) return false;
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                  if (cur.hidden) return false;
+                  const cs = window.getComputedStyle ? window.getComputedStyle(cur) : null;
+                  if (cs) {
+                    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
+                    const op = parseFloat(cs.opacity);
+                    if (!Number.isNaN(op) && op <= 0.01) return false;
+                  }
+                  cur = cur.parentElement;
+                }
+                return el.getClientRects().length > 0;
+              };
+              const isContainerVisible = el => {
+                if (!el || !el.isConnected) return false;
+                if (isVisibleNode(el)) return true;
+                const host = el.closest('.startchat-dialog, .startchat-content');
+                return Boolean(host && isVisibleNode(host));
+              };
+              const startChatCandidates = [
+                ...document.querySelectorAll('.startchat-dialog .startchat-content .message > .message-list, .startchat-content .message > .message-list, .startchat-dialog .message-list')
+              ];
+              let root = startChatCandidates.find(isContainerVisible) || null;
+              let chatUi = root ? 'startchat_dialog' : 'none';
+              if (!root) {
+                const fullCandidates = [...document.querySelectorAll('.chat-message .im-list, .chat-record, .chat-message')];
+                root = fullCandidates.find(isVisibleNode) || fullCandidates[0] || null;
+                if (root) chatUi = 'full_chat';
+              }
+              if (!root) {
+                return {count: 0, ownCount: 0, rootFound: false, delivered: false, sending: false, failed: false, chatUi: 'none', statusBucket: 'empty', sessionHash: '', lastMsgId: ''};
+              }
+              const extractStableIdentity = (node, allowSidebarSubfields) => {
+                if (!node) return '';
+                const idAttr = node.getAttribute('data-uid')
+                  || node.getAttribute('data-boss-id')
+                  || node.getAttribute('data-encrypt-boss-id')
+                  || node.getAttribute('data-id')
+                  || '';
+                if (idAttr) return 'id:' + idAttr.trim();
+                const hostWithId = node.closest('[data-uid], [data-boss-id], [data-encrypt-boss-id]');
+                if (hostWithId) {
+                  const hostId = hostWithId.getAttribute('data-uid')
+                    || hostWithId.getAttribute('data-boss-id')
+                    || hostWithId.getAttribute('data-encrypt-boss-id')
+                    || '';
+                  if (hostId) return 'id:' + hostId.trim();
+                }
+                if (allowSidebarSubfields) {
+                  const stableParts = [...node.querySelectorAll('.name, .name-text, .boss-name, .company, .company-name, .title, .position, .job-name')]
+                    .filter(el => isVisibleNode(el) && !el.closest('.last-msg-text, [class*="last-msg"], .time, .msg-time, .message-time'))
+                    .map(el => normalize(el.textContent))
+                    .filter(Boolean);
+                  if (stableParts.length) return 'sf:' + stableParts.join('|');
+                }
+                const copy = node.cloneNode(true);
+                copy.querySelectorAll(
+                  '.time,.msg-time,.message-time,.last-msg-text,.last-msg,.msg-text,.last-message,'
+                  + '[class*="last-msg"],[class*="preview"],[class*="unread"],[class*="badge"],'
+                  + '[class*="status"],[class*="active"],[class*="online"],[class*="time"]'
+                ).forEach(el => el.remove());
+                const cleaned = normalize(copy.textContent);
+                return cleaned ? 'tx:' + cleaned : '';
+              };
+              const readSessionHash = () => {
+                if (chatUi === 'startchat_dialog') {
+                  for (const sel of ['.startchat-dialog .startchat-title', '.startchat-title']) {
+                    const node = [...document.querySelectorAll(sel)].find(isVisibleNode);
+                    const id = extractStableIdentity(node, false);
+                    if (id) return hashText(id);
+                  }
+                  return '';
+                }
+                // [PIT-14] 仅使用右侧当前会话头稳定身份字段，绝不把左侧 .friend-content.selected 的消息预览与时间纳入哈希
+                for (const sel of ['.chat-conversation .base-info', '.chat-conversation .top-info', '.chat-record .top-info']) {
+                  const node = [...document.querySelectorAll(sel)].find(isVisibleNode);
+                  const id = extractStableIdentity(node, false);
+                  if (id) return hashText(id);
+                }
+                for (const sel of ['.friend-content.selected', '.friend-item.selected', '.geek-item.selected']) {
+                  const node = [...document.querySelectorAll(sel)].find(isVisibleNode);
+                  const id = extractStableIdentity(node, true);
+                  if (id) return hashText(id);
+                }
+                return '';
+              };
+              const sessionHash = readSessionHash();
+              const own = chatUi === 'startchat_dialog'
+                ? [...root.querySelectorAll('li.message-item')].filter(li => !li.classList.contains('item-friend'))
+                : [...root.querySelectorAll('li.message-item.item-myself')];
+              const contentOf = row => row.querySelector('.message-content, .message-text, .text');
+              const extractText = node => {
+                if (!node) return '';
+                const copy = node.cloneNode(true);
+                copy.querySelectorAll(
+                  '.message-status,.msg-status,.status-delivery,.status-read,.read-status,.status,[class*="status"],.message-time,.time,.msg-time'
+                ).forEach(el => el.remove());
+                copy.querySelectorAll('br').forEach(br => br.replaceWith('\\n'));
+                copy.querySelectorAll('p,div,li').forEach(block => {
+                  block.insertAdjacentText('beforebegin', '\\n');
+                  block.insertAdjacentText('afterend', '\\n');
+                });
+                return normalize(copy.textContent);
+              };
+              const isHistoricalRow = row => {
+                const attrHist = (row.getAttribute('data-history') || '').toLowerCase();
+                if (attrHist === 'true' || attrHist === '1') return true;
+                const cls = typeof row.className === 'string' ? row.className.toLowerCase() : '';
+                if (/\\bhistory\\b|msg-history|old-message/.test(cls)) return true;
+                const timeEl = row.querySelector('.time, .message-time, .msg-time');
+                const timeTxt = timeEl ? (timeEl.textContent || '').trim() : '';
+                return Boolean(timeTxt && /(昨天|前天|星期|周[一二三四五六日天]|\\d{4}[-/.年]\\d{1,2}|\\d{1,2}[月\\/-]\\d{1,2})/.test(timeTxt));
+              };
+              const readMsgIdHash = row => {
+                if (!row) return '';
+                const raw = row.getAttribute('data-mid')
+                  || row.getAttribute('data-msg-id')
+                  || row.getAttribute('data-id')
+                  || (row.dataset ? (row.dataset.mid || row.dataset.msgId || row.dataset.id) : '')
+                  || row.id
+                  || '';
+                const trimmed = String(raw).trim();
+                return trimmed ? hashText(trimmed) : '';
+              };
+              const targetText = normalize(message);
+              const matched = own.filter(row => {
+                if (isHistoricalRow(row)) return false;
+                const node = contentOf(row);
+                if (!node) return false;
+                return extractText(node) === targetText;
+              });
+              const STATUS_TEXT_RE = /^(送达|已送达|已读|未读|已发送|发送中|上传中|失败|发送失败|上传失败|重新发送|点击重试|重试)$/;
+              const DELIVERED_TEXT_RE = /^(已?送达|已读|已发送)$/;
+              const SENDING_TEXT_RE = /^(发送中|上传中)$/;
+              const FAILED_TEXT_RE = /^(失败|发送失败|上传失败|重新发送|点击重试|重试)$/;
+              const visibleTextOf = el => {
+                if (!isVisibleNode(el)) return '';
+                let out = '';
+                for (const child of Array.from(el.childNodes || [])) {
+                  if (child.nodeType === 3) out += child.nodeValue || '';
+                  else if (child.nodeType === 1) out += visibleTextOf(child);
+                }
+                return normalize(out);
+              };
+              const readPseudoStatus = el => {
+                if (!isVisibleNode(el) || !window.getComputedStyle) return '';
+                for (const pseudo of ['::before', '::after']) {
+                  try {
+                    const raw = window.getComputedStyle(el, pseudo).content || '';
+                    const cleaned = raw.replace(/^['"]|['"]$/g, '').trim();
+                    if (cleaned && STATUS_TEXT_RE.test(cleaned)) return cleaned;
+                  } catch (_) {}
+                }
+                return '';
+              };
+              const readStatusText = (row, contentEl) => {
+                const directNodes = Array.from(row.querySelectorAll(
+                  '.message-status,.msg-status,.read-status,.status-delivery,.status-read,.status,[class*="status"]'
+                ));
+                for (const direct of directNodes) {
+                  if (contentEl && (direct === contentEl || direct.contains(contentEl))) continue;
+                  const t = visibleTextOf(direct) || readPseudoStatus(direct);
+                  if (t && STATUS_TEXT_RE.test(t)) return t;
+                }
+                const leafNodes = Array.from(row.querySelectorAll('span,div,em,i,p'));
+                for (const el of leafNodes) {
+                  if (contentEl && (el === contentEl || el.contains(contentEl) || contentEl.contains(el))) continue;
+                  if (el.children && el.children.length > 0) continue;
+                  if (!isVisibleNode(el)) continue;
+                  const t = normalize(el.textContent) || readPseudoStatus(el);
+                  if (STATUS_TEXT_RE.test(t)) return t;
+                }
+                return '';
+              };
+              const last = matched.at(-1);
+              const lastMsgId = last && last === own.at(-1) ? readMsgIdHash(last) : '';
+              let sending = false;
+              let failed = false;
+              let delivered = false;
+              let statusBucket = 'empty';
+              if (last && last === own.at(-1) && isVisibleNode(last)) {
+                const contentEl = contentOf(last);
+                const statusText = readStatusText(last, contentEl);
+                const indicatorNodes = [last, ...Array.from(last.querySelectorAll('*'))].filter(el => {
+                  if (!isVisibleNode(el)) return false;
+                  if (contentEl && (el === contentEl || contentEl.contains(el))) {
+                    const c = typeof el.className === 'string' ? el.className : '';
+                    return /status|sending|loading|fail|error|retry/i.test(c);
+                  }
+                  return true;
+                });
+                const indicatorClasses = indicatorNodes
+                  .map(el => typeof el.className === 'string' ? el.className : '')
+                  .join(' ')
+                  .toLowerCase();
+                sending = /\\b(sending|uploading|msg-loading|status-loading|send-progress|upload-progress)\\b/.test(indicatorClasses)
+                  || SENDING_TEXT_RE.test(statusText);
+                failed = /\\b(error|send-fail|send-failed|failed|retry|icon-fail|fail-icon|status-fail|message-fail|msg-fail|icon-error|error-icon|resend)\\b/.test(indicatorClasses)
+                  || FAILED_TEXT_RE.test(statusText);
+                delivered = !sending && !failed && DELIVERED_TEXT_RE.test(statusText);
+                if (failed) statusBucket = 'failed';
+                else if (sending) statusBucket = 'sending';
+                else if (/^(已?送达)$/.test(statusText)) statusBucket = 'delivered';
+                else if (statusText === '已读') statusBucket = 'read';
+                else if (statusText === '已发送') statusBucket = 'sent';
+                else if (statusText === '未读') statusBucket = 'unread';
+              }
+              return {count: matched.length, ownCount: own.length, rootFound: true, delivered: !!delivered, sending: !!sending, failed: !!failed, chatUi, statusBucket, sessionHash, lastMsgId};
             }
+            """;
+
+    private static final int AUTO_GREET_SENDING_MAX_POLLS = 12;
+    private static final int FULL_CHAT_HISTORY_MAX_POLLS = 4;
+
+    /** 仅在「继续沟通」进入完整聊天页且列表仍为空时短等历史加载，避免把延迟到达的旧同文当成本次新增。 */
+    static TextReceipt awaitFullChatHistoryBaselineIfEmpty(Page page, String message, TextReceipt initial) {
+        if (page == null || initial == null || !initial.rootFound()
+                || !"full_chat".equals(initial.chatUi()) || initial.ownCount() > 0) {
+            return initial;
+        }
+        TextReceipt latest = initial;
+        for (int i = 0; i < FULL_CHAT_HISTORY_MAX_POLLS; i++) {
+            try {
+                page.waitForTimeout(250);
+            } catch (RuntimeException closed) {
+                return latest;
+            }
+            TextReceipt current = ownTextReceipt(page, message);
+            if (current == null || !isSameBossChatReceiptUrl(initial.url(), current.url())
+                    || !isSameBossChatSession(initial.sessionHash(), current.sessionHash())) {
+                return latest;
+            }
+            latest = current;
+            if (current.ownCount() > 0) {
+                return current;
+            }
+        }
+        return latest;
+    }
+
+    /** 仅在有可靠首次建会话证据的轻聊弹窗（startchat_dialog）中复用平台自动发出的同文案问候；完整聊天页不可仅凭已有同文跳过发送。 */
+    static boolean isPlatformAutoGreetSameText(TextReceipt baseline) {
+        if (baseline == null || !baseline.rootFound() || !baseline.delivered() || baseline.count() <= 0) {
+            return false;
+        }
+        return "startchat_dialog".equals(baseline.chatUi());
+    }
+
+    static boolean isPlatformAutoGreetSameTextSending(TextReceipt receipt) {
+        if (receipt == null || !receipt.rootFound() || receipt.count() <= 0) {
+            return false;
+        }
+        return "startchat_dialog".equals(receipt.chatUi()) && receipt.sending() && !receipt.failed();
+    }
+
+    static TextReceipt awaitPlatformAutoGreetIfSending(Page page, String message, TextReceipt initial) {
+        if (page == null || !isPlatformAutoGreetSameTextSending(initial)) {
+            return initial;
+        }
+        TextReceipt latest = initial;
+        for (int i = 0; i < AUTO_GREET_SENDING_MAX_POLLS; i++) {
+            try {
+                page.waitForTimeout(250);
+            } catch (RuntimeException closed) {
+                return latest;
+            }
+            TextReceipt current = ownTextReceipt(page, message);
+            if (current == null || !isSameBossChatReceiptUrl(initial.url(), current.url())
+                    || !isSameBossChatSession(initial.sessionHash(), current.sessionHash())) {
+                return latest;
+            }
+            latest = current;
+            if (!isPlatformAutoGreetSameTextSending(current)) {
+                return current;
+            }
+        }
+        return latest;
+    }
+
+    // [PIT-14] Boss 详情页轻聊弹窗为 .startchat-dialog .startchat-content .message > ul.message-list，行节点 li.message-item 无 .item-myself 且状态为 span.status(.sending/.success/.error)（2026-12-30 真机视频与线上 main.js v5519 实证）
+    static TextReceipt ownTextReceipt(Page page, String text) {
+        if (page == null) return null;
+        try {
+            String url = page.url();
+            TextReceipt mainReceipt = parseTextReceiptRaw(url, page.evaluate(TEXT_RECEIPT_PROBE_JS, text));
+            if (mainReceipt == null) return null;
+            if (mainReceipt.rootFound()) return mainReceipt;
+            List<Frame> frames = page.frames();
+            if (frames != null && frames.size() > 1) {
+                Frame mainFrame = null;
+                try { mainFrame = page.mainFrame(); } catch (RuntimeException ignored) {}
+                for (Frame frame : frames) {
+                    if (frame == null || frame == mainFrame || frame.isDetached()) continue;
+                    try {
+                        TextReceipt frameReceipt = parseTextReceiptRaw(url, frame.evaluate(TEXT_RECEIPT_PROBE_JS, text));
+                        if (frameReceipt != null && frameReceipt.rootFound()) {
+                            return frameReceipt;
+                        }
+                    } catch (RuntimeException ignored) {}
+                }
+            }
+            return mainReceipt;
         } catch (RuntimeException ignored) { /* 页面已关闭或切换，不能推断送达。 */ }
         return null;
     }
 
+    private static TextReceipt parseTextReceiptRaw(String url, Object raw) {
+        if (!(raw instanceof Map<?, ?> state) || !(state.get("count") instanceof Number count)) {
+            return null;
+        }
+        int matchedCount = count.intValue();
+        boolean delivered = Boolean.TRUE.equals(state.get("delivered"));
+        boolean rootFound = !state.containsKey("rootFound") || Boolean.TRUE.equals(state.get("rootFound"));
+        int ownCount = state.get("ownCount") instanceof Number n ? n.intValue() : matchedCount;
+        boolean sending = Boolean.TRUE.equals(state.get("sending"));
+        boolean failed = Boolean.TRUE.equals(state.get("failed"));
+        String chatUi = state.get("chatUi") instanceof String s && !s.isBlank() ? s : "unknown";
+        String statusBucket = state.get("statusBucket") instanceof String s && !s.isBlank()
+                ? s : (delivered ? "delivered" : "empty");
+        String sessionHash = state.get("sessionHash") instanceof String s ? s.trim() : "";
+        String lastMsgId = state.get("lastMsgId") instanceof String s ? s.trim() : "";
+        return new TextReceipt(url, matchedCount, ownCount, rootFound, delivered, sending, failed, chatUi, statusBucket, sessionHash, lastMsgId);
+    }
+
+    static boolean isNewTailTextMessage(TextReceipt baseline, TextReceipt current) {
+        if (baseline == null || current == null || current.count() <= baseline.count()) {
+            return false;
+        }
+        if (baseline.lastMsgId() != null && !baseline.lastMsgId().isBlank()
+                && current.lastMsgId() != null && !current.lastMsgId().isBlank()
+                && baseline.lastMsgId().equals(current.lastMsgId())) {
+            return false;
+        }
+        return true;
+    }
+
+    static boolean isSameBossChatReceiptUrl(String baselineUrl, String currentUrl) {
+        if (Objects.equals(baselineUrl, currentUrl)) return true;
+        if (baselineUrl == null || currentUrl == null) return false;
+        // [PIT-10] 仅放行 /web/geek/chat 单向 clearRouteQuery() 清参（带参 -> 无参），严禁放行 ?id=A -> ?id=B 切会话。
+        String baseNorm = normalizeReceiptUrlPath(baselineUrl);
+        String curNorm = normalizeReceiptUrlPath(currentUrl);
+        if (baseNorm == null || !baseNorm.equals(curNorm)) return false;
+        return baseNorm.endsWith("/web/geek/chat")
+                && hasQueryString(baselineUrl)
+                && !hasQueryString(currentUrl);
+    }
+
+    static boolean isSameBossChatSession(String baselineHash, String currentHash) {
+        if (baselineHash == null || baselineHash.isBlank() || currentHash == null || currentHash.isBlank()) {
+            return true;
+        }
+        return baselineHash.equals(currentHash);
+    }
+
+    private static boolean hasQueryString(String url) {
+        if (url == null) return false;
+        int qIdx = url.indexOf('?');
+        if (qIdx < 0) return false;
+        int hashIdx = url.indexOf('#');
+        int end = hashIdx >= 0 && hashIdx > qIdx ? hashIdx : url.length();
+        return end > qIdx + 1;
+    }
+
+    private static String normalizeReceiptUrlPath(String url) {
+        if (url == null || url.isBlank()) return null;
+        String stripped = url.split("[?#]", 2)[0].trim();
+        if (stripped.isEmpty()) return null;
+        try {
+            java.net.URI uri = java.net.URI.create(stripped);
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            String authority = uri.getRawAuthority() == null ? "" : uri.getRawAuthority().toLowerCase(Locale.ROOT);
+            String path = uri.getRawPath() == null ? "" : uri.getRawPath();
+            while (path.length() > 1 && path.endsWith("/")) {
+                path = path.substring(0, path.length() - 1);
+            }
+            return scheme + "://" + authority + path;
+        } catch (IllegalArgumentException ignored) {
+            return stripped;
+        }
+    }
+
     static boolean awaitTextReceipt(Page page, String message, TextReceipt baseline) {
-        for (int check = 0; check < 12; check++) {
+        return awaitTextReceiptWithDiag(page, message, baseline).delivered();
+    }
+
+    static TextReceiptWaitResult awaitTextReceiptWithDiag(Page page, String message, TextReceipt baseline) {
+        if (page == null || baseline == null) {
+            return new TextReceiptWaitResult(false, "page_unavailable", null, 0);
+        }
+        TextReceipt last = null;
+        for (int check = 0; check < TEXT_RECEIPT_MAX_POLLS; check++) {
             var current = ownTextReceipt(page, message);
-            if (current == null || !Objects.equals(current.url(), baseline.url())) return false;
-            if (current.count() > baseline.count() && current.delivered()) return true;
-            if (check < 11) {
-                try { page.waitForTimeout(250); } catch (RuntimeException closed) { return false; }
+            if (current == null) {
+                return new TextReceiptWaitResult(false, "page_unavailable", last, check + 1);
+            }
+            last = current;
+            if (!isSameBossChatReceiptUrl(baseline.url(), current.url())) {
+                return new TextReceiptWaitResult(false, "url_changed", current, check + 1);
+            }
+            if (!isSameBossChatSession(baseline.sessionHash(), current.sessionHash())) {
+                return new TextReceiptWaitResult(false, "session_changed", current, check + 1);
+            }
+            if (isNewTailTextMessage(baseline, current) && current.delivered()) {
+                return new TextReceiptWaitResult(true, "delivered", current, check + 1);
+            }
+            if (isNewTailTextMessage(baseline, current) && current.failed() && !current.sending()) {
+                return new TextReceiptWaitResult(false, "explicit_failed", current, check + 1);
+            }
+            if (check < TEXT_RECEIPT_MAX_POLLS - 1) {
+                try { page.waitForTimeout(250); } catch (RuntimeException closed) {
+                    return new TextReceiptWaitResult(false, "page_unavailable", last, check + 1);
+                }
             }
         }
-        return false;
+        String reason;
+        if (last == null) reason = "page_unavailable";
+        else if (!last.rootFound()) reason = "root_missing";
+        else if (!isNewTailTextMessage(baseline, last)) reason = "bubble_not_matched";
+        else if (last.failed()) reason = "explicit_failed";
+        else if (last.sending()) reason = "still_sending";
+        else reason = "status_missing";
+        return new TextReceiptWaitResult(false, reason, last, TEXT_RECEIPT_MAX_POLLS);
+    }
+
+    private void recordBossTextReceiptDiag(
+            TextReceiptWaitResult result,
+            TextReceipt baseline,
+            long startNs,
+            Page targetPage
+    ) {
+        if (diagnosticsService == null || !diagnosticsService.isEnabled() || result == null) {
+            return;
+        }
+        try {
+            long elapsedMs = Math.max(0L, (System.nanoTime() - startNs) / 1_000_000L);
+            TextReceipt last = result.lastReceipt();
+            int beforeCount = baseline != null ? Math.max(0, baseline.count()) : 0;
+            int afterCount = last != null ? Math.max(0, last.count()) : 0;
+            boolean rootFound = last != null && last.rootFound();
+            boolean delivered = result.delivered();
+            if (!diagnosticsService.isDetailedEnabled()) {
+                if (delivered) {
+                    return;
+                }
+                Map<String, Object> basicMeta = new LinkedHashMap<>();
+                basicMeta.put("elapsedMs", elapsedMs);
+                basicMeta.put("beforeTextCount", beforeCount);
+                basicMeta.put("afterTextCount", afterCount);
+                basicMeta.put("rootFound", rootFound ? 1 : 0);
+                basicMeta.put("statusDelivered", 0);
+                diagnosticsService.record(
+                        "boss",
+                        com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                        "WARN",
+                        "BOSS_TEXT_UNCONFIRMED",
+                        "操作记录 · BOSS_TEXT_UNCONFIRMED",
+                        basicMeta
+                );
+                return;
+            }
+            Map<String, Object> meta = new LinkedHashMap<>();
+            meta.put("outcome", delivered ? "DELIVERED" : "UNCONFIRMED");
+            meta.put("reason", result.reason() != null ? result.reason() : "unknown");
+            meta.put("chatUi", last != null && last.chatUi() != null ? last.chatUi() : "none");
+            meta.put("rootFound", rootFound);
+            meta.put("beforeTextCount", beforeCount);
+            meta.put("afterTextCount", afterCount);
+            meta.put("ownCount", last != null ? Math.max(0, last.ownCount()) : 0);
+            meta.put("delivered", delivered);
+            meta.put("sending", last != null && last.sending());
+            meta.put("failed", last != null && last.failed());
+            meta.put("statusBucket", last != null && last.statusBucket() != null ? last.statusBucket() : "empty");
+            meta.put("polls", result.polls());
+            meta.put("elapsedMs", elapsedMs);
+            meta.put("pageUrlPath", sanitizePagePathForDiag(targetPage));
+            String summary = String.format(
+                    "Boss 招呼语回执=%s（ui=%s, reason=%s, root=%s, cnt=%d->%d, status=%s, elapsed=%dms）",
+                    meta.get("outcome"), meta.get("chatUi"), meta.get("reason"),
+                    rootFound, beforeCount, afterCount, meta.get("statusBucket"), elapsedMs
+            );
+            diagnosticsService.record(
+                    "boss",
+                    com.zeqi.application.diagnostics.BrowserDiagnosticsService.CAT_DELIVER_DIAG,
+                    delivered ? "INFO" : "WARN",
+                    "BOSS_TEXT_RECEIPT",
+                    summary,
+                    meta
+            );
+        } catch (Throwable ignored) {}
     }
 
     private void recordBossPreChatFailureDiag(

@@ -11,7 +11,8 @@ import type { PlatformId } from '@/lib/platforms'
 import { isActiveAnalysisTask, mergeAnalysisTasks } from '@/lib/analysis-tasks'
 import {
   DELIVER_ITEM_FINISHED, QUEUE_API, QUEUE_CHANGED, QUEUE_STREAM,
-  batchApi, enqueue, imageWarning, isPending, outcomeLabel, postQueueAction, queuePlatform, queueRequest,
+  batchApi, enqueue, imageWarning, isPending, isStoppedSkip, noticePriority, outcomeLabel, postQueueAction, queuePlatform, queueRequest,
+  summarizeInterruptedBatch,
   type Activity, type DeliveryRecord, type QueueConfirmDialog, type QueueSnapshot,
 } from '@/lib/queue-center'
 import type { AnalysisTask } from '@/app/boss/analysis/AiDeepReportPanel'
@@ -138,6 +139,7 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
         })
       }
     }
+    let bestNotice: DeliveryRecord | null = null
     for (const row of Array.from(rows.values()).reverse()) {
       const previous = seen.get(row.itemId)
       const state = row.status + '/' + (row.imageResumeStatus || '') + '/' + row.resultCode
@@ -149,7 +151,15 @@ export function SingleDeliverProvider({ children }: { children: ReactNode }) {
           prior.latestDeliveries.some(r => r.sequence >= row.sequence) && prior.instanceId === next.instanceId) continue
       emitResult(row)
       if (row.status === 'SUCCESS') changed = true
-      if (row.resultCode !== 'REVIEWED') setNotice(row)
+      if (row.resultCode !== 'REVIEWED') {
+        if (!bestNotice || noticePriority(row) >= noticePriority(bestNotice)) {
+          bestNotice = row
+        }
+      }
+    }
+    if (bestNotice) {
+      const candidate = bestNotice
+      setNotice(prev => (prev && prev.runId === candidate.runId && isStoppedSkip(candidate) && noticePriority(prev) > 0) ? prev : candidate)
     }
     for (const id of seen.keys()) if (!rows.has(id) && !accepted.current.has(id)) seen.delete(id)
     if (changed) notifyOffersBadgeRefresh()
@@ -462,6 +472,16 @@ function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dism
     : manualAi.length ? '正在研判 ' + manualAi.length + ' 个岗位'
     : notice ? outcomeLabel(notice) : ''
   const Icon = showIssue || warning ? AlertTriangle : active ? Loader2 : CheckCircle2
+  const issueRunIds = new Set(snapshot.issues.map(item => item.runId).filter(Boolean))
+  const interruptedRuns = snapshot.deliveries.filter(d => {
+    if (d.snapshot.state !== 'CIRCUIT_BROKEN' || !d.snapshot.runId) return false
+    const matchesIssue = showIssue && issueRunIds.has(d.snapshot.runId)
+    const matchesNotice = !!notice && notice.runId === d.snapshot.runId
+    return matchesIssue || matchesNotice
+  })
+  const interruptedRunIds = new Set(interruptedRuns.map(d => d.snapshot.runId).filter(Boolean))
+  const showStandaloneIssue = showIssue && !!issue && (!issue.runId || !interruptedRunIds.has(issue.runId))
+  const showStandaloneNotice = !!notice && (!notice.runId || !interruptedRunIds.has(notice.runId)) && !showStandaloneIssue
   return <aside aria-label="后台任务" className="fixed bottom-20 right-4 z-[9980] max-w-[calc(100vw-2rem)] rounded-2xl border bg-card text-card-foreground shadow-xl"
     onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
     onFocus={() => setHovered(true)} onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setHovered(false) }}>
@@ -476,6 +496,14 @@ function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dism
     </div>
     {open && <div className="max-h-[55vh] w-[370px] max-w-full space-y-3 overflow-auto border-t px-4 py-3">
       {running.map(({ platform, snapshot }) => <DeliveryList key={snapshot.runId} platform={platform} run={snapshot} />)}
+      {interruptedRuns.map(({ platform, snapshot: run }) => {
+        const parts = summarizeInterruptedBatch(run)
+        return <div key={run.runId} className="space-y-1">
+          <div className="text-sm font-medium">{queuePlatform(platform)?.shortLabel ?? platform} · 批量投递已暂停</div>
+          {parts.length > 0 && <p className="text-xs text-muted-foreground">{parts.join(' · ')}</p>}
+          {run.circuitBreakReason && <p className="privacy-mask break-words text-xs text-amber-700 dark:text-amber-300">{run.circuitBreakReason}</p>}
+        </div>
+      })}
       {scans.map(({ platform, snapshot: status }) => <div key={platform} className="space-y-1">
         <div className="flex flex-wrap items-center gap-x-2 text-sm font-medium">
           <span>{queuePlatform(platform)?.shortLabel ?? platform} · 采集</span>
@@ -483,7 +511,13 @@ function QueueCapsule({ notice, dismiss }: { notice: DeliveryRecord | null; dism
         </div>
         <p className="privacy-mask break-words text-xs text-muted-foreground">{status.currentProgressMessage || '正在采集'}</p>
       </div>)}
-      {notice && <p className="text-xs">{queuePlatform(notice.platform)?.shortLabel ?? notice.platform} · {outcomeLabel(notice)}</p>}
+      {showStandaloneIssue && <div className="space-y-1">
+        <p className="text-xs font-medium text-amber-700 dark:text-amber-300">
+          {queuePlatform(issue.platform)?.shortLabel ?? issue.platform} · {outcomeLabel(issue)}
+          {issue.status === 'UNCONFIRMED' ? '（请先核对原平台，勿重复发送）' : ''}
+        </p>
+      </div>}
+      {showStandaloneNotice && <p className="text-xs">{queuePlatform(notice.platform)?.shortLabel ?? notice.platform} · {outcomeLabel(notice)}</p>}
       <Link className="block text-sm font-medium text-primary hover:underline" href="/queues" onClick={() => setOpen(false)}>
         {showIssue ? '前往核对结果' : '查看全部任务'}
       </Link>

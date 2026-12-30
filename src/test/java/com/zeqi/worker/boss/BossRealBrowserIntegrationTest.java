@@ -1380,6 +1380,686 @@ class BossRealBrowserIntegrationTest {
         }
     }
 
+    /**
+     * [PIT-14] 真实 Chromium 回归：
+     * 1) Boss 详情页真实轻聊弹窗 startchat-dialog（.startchat-content .message > ul.message-list，li.message-item 无 .item-myself，
+     *    span.status.sending「发送中」→ span.status.success「已发送」/ span.status.error「失败」）；
+     * 2) 完整聊天页 /web/geek/chat 的 CSS ::after 伪元素「送达」、气泡内 .status-read「已读」、多行 <br> 招呼语、
+     *    clearRouteQuery() 清参 URL 兼容、隐藏状态防伪造与跨页跳转拦截。
+     */
+    @Test
+    void bossStartchatDialogAndFullChatTextReceiptCoverage(@TempDir Path tempDir) throws Exception {
+        BrowserContext context = launchRealPersistentContext(tempDir.resolve("profile-text-receipt"), true);
+        try {
+            context.route("https://www.zhipin.com/**", route -> {
+                String url = route.request().url();
+                if (url.contains("/job_detail/startchat-real.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><head><style>
+                                      .startchat-dialog .startchat-content { display:flex; width:700px; height:450px; }
+                                      .startchat-dialog .startchat-content .message { height:328px; }
+                                      .startchat-dialog .startchat-content .message-list { height:100%; }
+                                    </style></head><body>
+                                      <div class="dialog-wrap startchat-dialog">
+                                        <div class="dialog-container">
+                                          <div class="dialog-title"><i class="icon-close"></i></div>
+                                          <div class="startchat-content">
+                                            <div class="left">
+                                              <div class="message"><ul class="message-list"></ul></div>
+                                              <div class="edit-area">
+                                                <textarea class="input-area" placeholder="请简短描述您的问题"></textarea>
+                                                <div class="send-message disable">发送</div>
+                                              </div>
+                                            </div>
+                                            <div class="right"><div class="title">订阅回复消息</div></div>
+                                          </div>
+                                        </div>
+                                      </div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat-sidebar-only")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="friend-list">
+                                        <div class="friend-content selected">
+                                          <span class="name-text">王女士</span>
+                                          <span class="company-name">某科技</span>
+                                          <span class="time">14:20</span>
+                                          <span class="last-msg-text">旧消息预览</span>
+                                        </div>
+                                      </div>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat-existing-old")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="chat-conversation"><div class="base-info"><span class="name-text">李先生</span><span class="company-name">旧企</span></div></div>
+                                      <div class="chat-message"><ul class="im-list">
+                                        <li class="message-item item-myself">
+                                          <div class="message-content"><p class="text">您好，我对贵司这个岗位非常感兴趣，期待进一步沟通！</p></div>
+                                          <span class="status-read">已读</span>
+                                        </li>
+                                      </ul></div>
+                                      <div id="chat-input" class="chat-input" contenteditable="true"></div>
+                                      <button type="send" class="btn-send">发送</button>
+                                      <script>
+                                        document.querySelector('.btn-send').addEventListener('click', () => {
+                                          fetch('https://www.zhipin.com/__test_send_click?page=full-existing-old').catch(() => {});
+                                          const text = document.getElementById('chat-input').innerText.trim();
+                                          const li = document.createElement('li');
+                                          li.className = 'message-item item-myself';
+                                          li.innerHTML = '<div class="message-content"><p class="text"></p></div><span class="status-delivery">送达</span>';
+                                          li.querySelector('p.text').textContent = text;
+                                          document.querySelector('.chat-message .im-list').appendChild(li);
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/job_detail/full-existing-old.html")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><body>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="https://www.zhipin.com/web/geek/chat-existing-old">立即沟通</a></div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/web/geek/chat")) {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><head><style>
+                                      .pseudo-del::after { content: "送达"; display: inline-block; }
+                                    </style></head><body>
+                                      <div class="friend-list">
+                                        <div class="friend-content selected">
+                                          <span class="name-text">招聘者A</span>
+                                          <span class="time">14:20</span>
+                                          <span class="last-msg-text">上一条预览</span>
+                                        </div>
+                                      </div>
+                                      <div class="chat-conversation"><div class="base-info"><span class="name-text">招聘者A</span><span class="company-name">公司A</span><span class="active-time">刚刚活跃</span></div></div>
+                                      <div class="chat-message"><ul class="im-list"></ul></div>
+                                    </body></html>
+                                    """));
+                } else if (url.contains("/job_detail/autogreet-sending.html") || url.contains("/job_detail/autogreet-onfocus.html") || url.contains("/job_detail/autogreet-slow-timeout.html")) {
+                    boolean onFocusMode = url.contains("autogreet-onfocus");
+                    boolean slowTimeoutMode = url.contains("autogreet-slow-timeout");
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><head><style>
+                                      .startchat-dialog .startchat-content { display:flex; width:700px; height:450px; }
+                                      .startchat-dialog .startchat-content .message { height:328px; }
+                                      .startchat-dialog .startchat-content .message-list { height:100%; }
+                                    </style></head><body>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="javascript:;">立即沟通</a></div>
+                                      <div id="mount"></div>
+                                      <script>
+                                        const greeting = '您好，我对贵司这个岗位非常感兴趣，期待进一步沟通！';
+                                        const onFocusMode = __ON_FOCUS__;
+                                        const slowTimeoutMode = __SLOW_TIMEOUT__;
+                                        document.getElementById('chatBtn').addEventListener('click', () => {
+                                          document.getElementById('chatBtn').textContent = '继续沟通';
+                                          document.getElementById('mount').innerHTML = `
+                                            <div class="dialog-wrap startchat-dialog">
+                                              <div class="dialog-container">
+                                                <div class="dialog-title"><div class="startchat-title">陈女士 · 某企</div><i class="icon-close"></i></div>
+                                                <div class="startchat-content">
+                                                  <div class="left">
+                                                    <div class="message"><ul class="message-list"></ul></div>
+                                                    <div class="edit-area">
+                                                      <textarea class="input-area" placeholder="请简短描述您的问题"></textarea>
+                                                      <div class="send-message disable">发送</div>
+                                                    </div>
+                                                  </div>
+                                                  <div class="right"><div class="title">订阅回复消息</div></div>
+                                                </div>
+                                              </div>
+                                            </div>`;
+                                          const list = document.querySelector('.startchat-content .message > .message-list');
+                                          const ta = document.querySelector('.input-area');
+                                          const btn = document.querySelector('.send-message');
+                                          const appendAuto = (delaySuccessMs) => {
+                                            if (list.children.length > 0) return;
+                                            const li = document.createElement('li');
+                                            li.className = 'message-item';
+                                            li.innerHTML = '<span class="status sending">发送中</span><p class="text"></p>';
+                                            li.querySelector('p.text').textContent = greeting;
+                                            list.appendChild(li);
+                                            if (delaySuccessMs > 0) {
+                                              setTimeout(() => {
+                                                const st = li.querySelector('.status');
+                                                st.classList.remove('sending');
+                                                st.classList.add('success');
+                                                st.textContent = '已发送';
+                                              }, delaySuccessMs);
+                                            }
+                                          };
+                                          if (slowTimeoutMode) {
+                                            appendAuto(0); // 保持 sending 超过 3s 等待窗，模拟慢网/超时
+                                          } else if (!onFocusMode) {
+                                            appendAuto(450);
+                                          } else {
+                                            ta.addEventListener('focus', () => appendAuto(100), { once: true });
+                                          }
+                                          ta.addEventListener('input', () => {
+                                            if (ta.value.trim()) btn.classList.remove('disable');
+                                            else btn.classList.add('disable');
+                                          });
+                                          btn.addEventListener('click', () => {
+                                            fetch('https://www.zhipin.com/__test_send_click?page=' + encodeURIComponent(location.pathname)).catch(() => {});
+                                          });
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """.replace("__ON_FOCUS__", String.valueOf(onFocusMode))
+                                    .replace("__SLOW_TIMEOUT__", String.valueOf(slowTimeoutMode))));
+                } else if (url.contains("/job_detail/autogreet-same.html") || url.contains("/job_detail/autogreet-diff.html")) {
+                    String autoText = url.contains("autogreet-same")
+                            ? "您好，我对贵司这个岗位非常感兴趣，期待进一步沟通！"
+                            : "您好，方便聊聊这个岗位吗？";
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("""
+                                    <html><head><style>
+                                      .startchat-dialog .startchat-content { display:flex; width:700px; height:450px; }
+                                      .startchat-dialog .startchat-content .message { height:328px; }
+                                      .startchat-dialog .startchat-content .message-list { height:100%; }
+                                    </style></head><body>
+                                      <div class="job-op"><a id="chatBtn" class="btn-startchat" href="javascript:;">立即沟通</a></div>
+                                      <div id="mount"></div>
+                                      <script>
+                                        window.__sendClicks = 0;
+                                        document.getElementById('chatBtn').addEventListener('click', () => {
+                                          document.getElementById('chatBtn').textContent = '继续沟通';
+                                          document.getElementById('mount').innerHTML = `
+                                            <div class="dialog-wrap startchat-dialog">
+                                              <div class="dialog-container">
+                                                <div class="dialog-title"><div class="startchat-title">张先生 · 某科技</div><i class="icon-close"></i></div>
+                                                <div class="startchat-content">
+                                                  <div class="left">
+                                                    <div class="message"><ul class="message-list">
+                                                      <li class="message-item"><span class="status success">已发送</span><p class="text">__AUTO_TEXT__</p></li>
+                                                    </ul></div>
+                                                    <div class="edit-area">
+                                                      <textarea class="input-area" placeholder="请简短描述您的问题"></textarea>
+                                                      <div class="send-message disable">发送</div>
+                                                    </div>
+                                                  </div>
+                                                  <div class="right"><div class="title">订阅回复消息</div></div>
+                                                </div>
+                                              </div>
+                                            </div>`;
+                                          const ta = document.querySelector('.input-area');
+                                          const btn = document.querySelector('.send-message');
+                                          ta.addEventListener('input', () => {
+                                            if (ta.value.trim()) btn.classList.remove('disable');
+                                            else btn.classList.add('disable');
+                                          });
+                                          btn.addEventListener('click', () => {
+                                            window.__sendClicks++;
+                                            fetch('https://www.zhipin.com/__test_send_click?page=' + encodeURIComponent(location.pathname)).catch(() => {});
+                                            const val = ta.value.trim();
+                                            if (!val) return;
+                                            const li = document.createElement('li');
+                                            li.className = 'message-item';
+                                            li.innerHTML = '<span class="status success">已发送</span><p class="text"></p>';
+                                            li.querySelector('p.text').textContent = val;
+                                            document.querySelector('.startchat-content .message > .message-list').appendChild(li);
+                                            ta.value = '';
+                                          });
+                                        });
+                                      </script>
+                                    </body></html>
+                                    """.replace("__AUTO_TEXT__", autoText)));
+                } else {
+                    route.fulfill(new Route.FulfillOptions()
+                            .setContentType("text/html; charset=utf-8")
+                            .setBody("<html><body><div>other</div></body></html>"));
+                }
+            });
+
+            // 1. 详情页真实 startchat-dialog：发送中 -> 已发送（无 .item-myself）
+            Page dialogPage = context.newPage();
+            try {
+                dialogPage.navigate("https://www.zhipin.com/job_detail/startchat-real.html");
+                String greeting = "您好，我对贵司这个岗位非常感兴趣，期待进一步沟通！";
+                Boss.TextReceipt baseline = Boss.ownTextReceipt(dialogPage, greeting);
+                assertNotNull(baseline);
+                assertTrue(baseline.rootFound(), "startchat-dialog 空列表必须命中容器");
+                assertEquals("startchat_dialog", baseline.chatUi());
+                assertEquals(0, baseline.count());
+
+                // 模拟 Boss main.js: 先插入 status.sending，150ms 后在 CHAT_SEND_TEXT 回调切为 status.success
+                dialogPage.evaluate("""
+                        msg => {
+                          const list = document.querySelector('.startchat-content .message > .message-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item';
+                          li.innerHTML = '<span class="status sending">发送中</span><p class="text"></p>';
+                          li.querySelector('p.text').textContent = msg;
+                          list.appendChild(li);
+                          setTimeout(() => {
+                            li.id = 'mid-1001';
+                            const st = li.querySelector('.status');
+                            st.classList.remove('sending');
+                            st.classList.add('success');
+                            st.textContent = '已发送';
+                          }, 150);
+                        }
+                        """, greeting);
+                Boss.TextReceipt midSending = Boss.ownTextReceipt(dialogPage, greeting);
+                assertNotNull(midSending);
+                assertFalse(midSending.delivered(), "发送中阶段绝不能提前判已发送");
+                assertTrue(midSending.sending());
+
+                Boss.TextReceiptWaitResult ok = Boss.awaitTextReceiptWithDiag(dialogPage, greeting, baseline);
+                assertTrue(ok.delivered(), "startchat-dialog 切为 span.status.success「已发送」后必须识别成功");
+                assertEquals("delivered", ok.reason());
+                assertEquals("startchat_dialog", ok.lastReceipt().chatUi());
+                assertEquals("sent", ok.lastReceipt().statusBucket());
+                assertEquals(1, ok.lastReceipt().count());
+
+                // 2. 已有同文案自动打招呼（count=1）时，再发一条显式失败（span.status.error「失败」）-> 提前中止且保持未确认
+                Boss.TextReceipt baseline2 = Boss.ownTextReceipt(dialogPage, greeting);
+                assertEquals(1, baseline2.count());
+                dialogPage.evaluate("""
+                        msg => {
+                          const list = document.querySelector('.startchat-content .message > .message-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item';
+                          li.innerHTML = '<span class="status sending">发送中</span><p class="text"></p>';
+                          li.querySelector('p.text').textContent = msg;
+                          list.appendChild(li);
+                          setTimeout(() => {
+                            const st = li.querySelector('.status');
+                            st.classList.remove('sending');
+                            st.classList.add('error');
+                            st.textContent = '失败';
+                          }, 120);
+                        }
+                        """, greeting);
+                long failStartNs = System.nanoTime();
+                Boss.TextReceiptWaitResult errRes = Boss.awaitTextReceiptWithDiag(dialogPage, greeting, baseline2);
+                long failElapsedMs = (System.nanoTime() - failStartNs) / 1_000_000L;
+                assertFalse(errRes.delivered(), "startchat-dialog 显式 error 失败态绝不能误判成功");
+                assertEquals("explicit_failed", errRes.reason());
+                assertEquals("failed", errRes.lastReceipt().statusBucket());
+                assertTrue(failElapsedMs < 3_000L, "命中显式失败态应提前退出轮询而非死等 6 秒，实际耗时=" + failElapsedMs + "ms");
+            } finally {
+                dialogPage.close();
+            }
+
+            // 3. 完整聊天页 /web/geek/chat：多行 <br> + 伪元素 ::after「送达」+ clearRouteQuery 清参 + 气泡内 .status-read「已读」+ 隐藏节点过滤
+            Page fullPage = context.newPage();
+            try {
+                fullPage.navigate("https://www.zhipin.com/web/geek/chat?id=encBoss123");
+                String multiLine = "您好！\n看到贵司在招岗位，过往经历很匹配。";
+                Boss.TextReceipt baseFull = Boss.ownTextReceipt(fullPage, multiLine);
+                assertNotNull(baseFull);
+                assertEquals("full_chat", baseFull.chatUi());
+                assertEquals(0, baseFull.count());
+
+                fullPage.evaluate("""
+                        () => {
+                          window.history.replaceState(null, '', '/web/geek/chat');
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">您好！<br>看到贵司在招岗位，过往经历很匹配。</p><i class="status-delivery pseudo-del"></i></div>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult fullOk = Boss.awaitTextReceiptWithDiag(fullPage, multiLine, baseFull);
+                assertTrue(fullOk.delivered(), "多行 <br> + 伪元素「送达」+ clearRouteQuery 清参必须识别成功");
+                assertEquals("delivered", fullOk.lastReceipt().statusBucket());
+
+                // 气泡内 .status-read「已读」（不能污染正文比对，且必须识别已读）
+                Boss.TextReceipt baseRead = Boss.ownTextReceipt(fullPage, "简历已发您参考");
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><i class="status-read">已读</i><p class="text">简历已发您参考</p></div>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult readOk = Boss.awaitTextReceiptWithDiag(fullPage, "简历已发您参考", baseRead);
+                assertTrue(readOk.delivered(), "气泡内 .status-read「已读」必须先从正文剥离并识别为已读回执");
+                assertEquals("read", readOk.lastReceipt().statusBucket());
+
+                // 隐藏的送达节点不得伪造成功
+                Boss.TextReceipt baseHidden = Boss.ownTextReceipt(fullPage, "隐藏状态测试");
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">隐藏状态测试</p></div><span class="status-delivery" style="display:none">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceipt hiddenState = Boss.ownTextReceipt(fullPage, "隐藏状态测试");
+                assertNotNull(hiddenState);
+                assertFalse(hiddenState.delivered(), "display:none 的隐藏送达节点绝不能判为已送达");
+
+                // 独立验收 P1 反例：正文 .message-content 内含纯 <span>已发送</span> 且无平台状态节点 -> 绝不能误判已发送
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><span>已发送</span></div>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceipt bodyWordOnly = Boss.ownTextReceipt(fullPage, "已发送");
+                assertNotNull(bodyWordOnly);
+                assertFalse(bodyWordOnly.delivered(), "正文容器内无状态类名的 <span>已发送</span> 绝不能被误认成平台送达状态");
+
+                // 独立验收 P1 反例：带历史日期时间戳的旧消息不得认成本次发送成功
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<span class="message-time">昨天 18:20</span><div class="message-content"><p class="text">历史同文招呼语</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceipt histDated = Boss.ownTextReceipt(fullPage, "历史同文招呼语");
+                assertNotNull(histDated);
+                assertFalse(histDated.delivered(), "带「昨天」历史时间戳的消息绝不能判为本次新发送成功");
+
+                // 独立验收 P0 反例 1a：?id=bossA 切到 ?id=bossB 且 B 存在同文已送达消息 -> 必须判 url_changed 拒绝确认
+                fullPage.navigate("https://www.zhipin.com/web/geek/chat?id=bossA");
+                Boss.TextReceipt baseSwitchUrl = Boss.ownTextReceipt(fullPage, "跨会话反例招呼语");
+                fullPage.evaluate("""
+                        () => {
+                          window.history.replaceState(null, '', '/web/geek/chat?id=bossB');
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">跨会话反例招呼语</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult switchUrlRes = Boss.awaitTextReceiptWithDiag(fullPage, "跨会话反例招呼语", baseSwitchUrl);
+                assertFalse(switchUrlRes.delivered(), "?id=bossA 切到 ?id=bossB 绝不能误判发送成功");
+                assertEquals("url_changed", switchUrlRes.reason());
+
+                // 独立验收二轮 P0 反例：联系人不变，但发送后左侧 .friend-content.selected 预览与时间以及右侧活跃度均刷新 -> 绝不能误判 session_changed
+                fullPage.navigate("https://www.zhipin.com/web/geek/chat");
+                Boss.TextReceipt basePreviewChange = Boss.ownTextReceipt(fullPage, "同联系人更新预览测试");
+                assertNotNull(basePreviewChange);
+                assertFalse(basePreviewChange.sessionHash().isBlank());
+                fullPage.evaluate("""
+                        () => {
+                          document.querySelector('.friend-content.selected .last-msg-text').textContent = '[送达] 同联系人更新预览测试';
+                          document.querySelector('.friend-content.selected .time').textContent = '14:21';
+                          document.querySelector('.chat-conversation .base-info .active-time').textContent = '在线';
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">同联系人更新预览测试</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult previewOk = Boss.awaitTextReceiptWithDiag(fullPage, "同联系人更新预览测试", basePreviewChange);
+                assertTrue(previewOk.delivered(), "同一联系人发送后更新左侧预览、时间或活跃状态时，sessionHash 必须保持稳定并确认送达");
+
+                // 仅存在左侧 .friend-content.selected（无右侧 base-info）时，仅更新预览与时间仍应保持哈希稳定，切联系人则拦截
+                fullPage.navigate("https://www.zhipin.com/web/geek/chat-sidebar-only");
+                Boss.TextReceipt baseSidebarOnly = Boss.ownTextReceipt(fullPage, "仅左侧选中项测试");
+                assertNotNull(baseSidebarOnly);
+                assertFalse(baseSidebarOnly.sessionHash().isBlank());
+                fullPage.evaluate("""
+                        () => {
+                          document.querySelector('.friend-content.selected .last-msg-text').textContent = '[送达] 仅左侧选中项测试';
+                          document.querySelector('.friend-content.selected .time').textContent = '14:22';
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">仅左侧选中项测试</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult sidebarOk = Boss.awaitTextReceiptWithDiag(fullPage, "仅左侧选中项测试", baseSidebarOnly);
+                assertTrue(sidebarOk.delivered(), "兜底仅读左侧选中项时，剥离预览与时间后仍必须放行同联系人发送");
+
+                Boss.TextReceipt baseSidebarSwitch = Boss.ownTextReceipt(fullPage, "仅左侧切人测试");
+                fullPage.evaluate("""
+                        () => {
+                          document.querySelector('.friend-content.selected .name-text').textContent = '刘先生';
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">仅左侧切人测试</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult sidebarSwitched = Boss.awaitTextReceiptWithDiag(fullPage, "仅左侧切人测试", baseSidebarSwitch);
+                assertFalse(sidebarSwitched.delivered(), "兜底左侧选中项真正切换招聘者姓名时必须判 session_changed");
+                assertEquals("session_changed", sidebarSwitched.reason());
+
+                // 独立验收 P0 反例 1b：URL 停在 /web/geek/chat（清参或同无参路径）但会话头由招聘者 A 切到招聘者 B -> 必须判 session_changed 拒绝确认
+                fullPage.navigate("https://www.zhipin.com/web/geek/chat?id=bossA");
+                Boss.TextReceipt baseSwitchSession = Boss.ownTextReceipt(fullPage, "同路径切人反例");
+                fullPage.evaluate("""
+                        () => {
+                          window.history.replaceState(null, '', '/web/geek/chat');
+                          document.querySelector('.chat-conversation .base-info .name-text').textContent = '招聘者B';
+                          document.querySelector('.chat-conversation .base-info .company-name').textContent = '公司B';
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.innerHTML = '<div class="message-content"><p class="text">同路径切人反例</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceiptWaitResult switchSessRes = Boss.awaitTextReceiptWithDiag(fullPage, "同路径切人反例", baseSwitchSession);
+                assertFalse(switchSessRes.delivered(), "清参同时切换聊天对象（base-info 变更）绝不能误判发送成功");
+                assertEquals("session_changed", switchSessRes.reason());
+
+                // 独立验收三轮反例：保留原有末条消息及 data-mid 不变，仅顶部插入「昨天」历史同文消息 -> 不得增加有效计数，也不得误判新增成功
+                fullPage.navigate("https://www.zhipin.com/web/geek/chat");
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const li = document.createElement('li');
+                          li.className = 'message-item item-myself';
+                          li.setAttribute('data-mid', 'tail-mid-200');
+                          li.innerHTML = '<div class="message-content"><p class="text">顶部补载历史反例</p></div><span class="status-delivery">送达</span>';
+                          ul.appendChild(li);
+                        }
+                        """);
+                Boss.TextReceipt basePrepend = Boss.ownTextReceipt(fullPage, "顶部补载历史反例");
+                assertNotNull(basePrepend);
+                assertEquals(1, basePrepend.count());
+                assertFalse(basePrepend.lastMsgId().isBlank());
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const hist = document.createElement('li');
+                          hist.className = 'message-item item-myself';
+                          hist.setAttribute('data-mid', 'hist-mid-100');
+                          hist.innerHTML = '<span class="message-time">昨天 10:00</span><div class="message-content"><p class="text">顶部补载历史反例</p></div><span class="status-read">已读</span>';
+                          ul.insertBefore(hist, ul.firstChild);
+                        }
+                        """);
+                Boss.TextReceipt afterHistPrepend = Boss.ownTextReceipt(fullPage, "顶部补载历史反例");
+                assertNotNull(afterHistPrepend);
+                assertEquals(1, afterHistPrepend.count(), "顶部补载的「昨天」历史同文消息绝不能计入有效匹配数");
+                assertFalse(Boss.isNewTailTextMessage(basePrepend, afterHistPrepend));
+                // 即使顶部插入一条无日期标记的同文旧消息，只要末条 data-mid 仍是 tail-mid-200，也必须拦截
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          const oldUndated = document.createElement('li');
+                          oldUndated.className = 'message-item item-myself';
+                          oldUndated.setAttribute('data-mid', 'old-mid-150');
+                          oldUndated.innerHTML = '<div class="message-content"><p class="text">顶部补载历史反例</p></div><span class="status-read">已读</span>';
+                          ul.insertBefore(oldUndated, ul.firstChild);
+                        }
+                        """);
+                Boss.TextReceipt afterUndatedPrepend = Boss.ownTextReceipt(fullPage, "顶部补载历史反例");
+                assertNotNull(afterUndatedPrepend);
+                assertEquals(basePrepend.lastMsgId(), afterUndatedPrepend.lastMsgId());
+                assertFalse(Boss.isNewTailTextMessage(basePrepend, afterUndatedPrepend), "末条 data-mid 未变化时，顶部补载任何同文消息都绝不能误判新增");
+
+                // 独立验收四轮轻量补口：「继续沟通」完整聊天页初始为空、320ms 后才加载出同日旧同文 -> 发送前短等应将其吸收进基线
+                fullPage.evaluate("""
+                        () => {
+                          const ul = document.querySelector('.chat-message .im-list');
+                          ul.innerHTML = '';
+                          setTimeout(() => {
+                            const li = document.createElement('li');
+                            li.className = 'message-item item-myself';
+                            li.setAttribute('data-mid', 'hist-late-320');
+                            li.innerHTML = '<div class="message-content"><p class="text">空列表晚到旧同文</p></div><span class="status-delivery">送达</span>';
+                            ul.appendChild(li);
+                          }, 320);
+                        }
+                        """);
+                Boss.TextReceipt emptyBase = Boss.ownTextReceipt(fullPage, "空列表晚到旧同文");
+                assertNotNull(emptyBase);
+                assertEquals(0, emptyBase.ownCount());
+                Boss.TextReceipt waitedBase = Boss.awaitFullChatHistoryBaselineIfEmpty(fullPage, "空列表晚到旧同文", emptyBase);
+                assertEquals(1, waitedBase.ownCount(), "继续沟通空列表等待 1s 内应吸收 320ms 晚到的历史记录");
+                assertEquals(1, waitedBase.count());
+                assertFalse(waitedBase.lastMsgId().isBlank());
+                assertFalse(Boss.isNewTailTextMessage(waitedBase, Boss.ownTextReceipt(fullPage, "空列表晚到旧同文")),
+                        "历史消息吸收进基线后，无新增气泡不得判为本次发送成功");
+
+                // 跨路径跳往登录页必须立刻判 url_changed 中止
+                Boss.TextReceipt baseNav = Boss.ownTextReceipt(fullPage, "跳页测试");
+                fullPage.navigate("https://www.zhipin.com/web/user/");
+                Boss.TextReceiptWaitResult navRes = Boss.awaitTextReceiptWithDiag(fullPage, "跳页测试", baseNav);
+                assertFalse(navRes.delivered());
+                assertEquals("url_changed", navRes.reason());
+            } finally {
+                fullPage.close();
+            }
+
+            // 4. 独立验收 P0（方案 A）：Boss 建会话自动发同文案问候时跳过二次发送；文案不同时仍补发择栖开场白
+            Page hostPage = context.newPage();
+            try {
+                BossService bossSvc = mock(BossService.class);
+                Boss boss = new Boss(bossSvc, null, null);
+                BossConfig cfg = new BossConfig();
+                cfg.setSayHi("您好，我对贵司这个岗位非常感兴趣，期待进一步沟通！");
+                cfg.setSendImgResume(false);
+                cfg.setAllowRepeatChat(false);
+                boss.setConfig(cfg);
+                boss.setPage(hostPage);
+
+                BossJobDataEntity sameJob = new BossJobDataEntity();
+                sameJob.setId(501L);
+                sameJob.setEncryptId("sameAuto1");
+                sameJob.setCompanyName("测试企A");
+                sameJob.setJobName("后端实习生");
+                sameJob.setJobUrl("https://www.zhipin.com/job_detail/autogreet-same.html");
+                java.util.concurrent.atomic.AtomicInteger sameClickCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                java.util.concurrent.atomic.AtomicInteger diffClickCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                java.util.concurrent.atomic.AtomicInteger sendingClickCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                java.util.concurrent.atomic.AtomicInteger onFocusClickCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                java.util.concurrent.atomic.AtomicInteger slowTimeoutClickCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                java.util.concurrent.atomic.AtomicInteger fullOldClickCount = new java.util.concurrent.atomic.AtomicInteger(0);
+                context.route("https://www.zhipin.com/__test_send_click**", r -> {
+                    String u = r.request().url();
+                    if (u.contains("autogreet-same")) sameClickCount.incrementAndGet();
+                    if (u.contains("autogreet-diff")) diffClickCount.incrementAndGet();
+                    if (u.contains("autogreet-sending")) sendingClickCount.incrementAndGet();
+                    if (u.contains("autogreet-onfocus")) onFocusClickCount.incrementAndGet();
+                    if (u.contains("autogreet-slow-timeout")) slowTimeoutClickCount.incrementAndGet();
+                    if (u.contains("full-existing-old")) fullOldClickCount.incrementAndGet();
+                    r.fulfill(new Route.FulfillOptions().setStatus(200).setBody("ok"));
+                });
+                Boss.SingleDeliverResult sameRes = boss.deliverSingleJobWithResult(
+                        sameJob, cfg.getSayHi(), false, false, null, null, null);
+                assertTrue(sameRes.success(), "平台已自动发同文案问候时应直接判成功，不再重复发送");
+                assertFalse(sameRes.unconfirmed());
+                assertEquals(0, sameClickCount.get(), "平台已自动发同文案问候时，发送按钮必须被点击 0 次");
+                verify(bossSvc).updateDeliveryStatus(eq("sameAuto1"), isNull(), eq("已投递"));
+
+                // 独立验收二轮 P1：轻聊同文问候处于发送中（450ms 后变为已发送）-> 等待后直接去重，0 次额外点击
+                BossJobDataEntity sendingJob = new BossJobDataEntity();
+                sendingJob.setId(503L);
+                sendingJob.setEncryptId("sendingAuto3");
+                sendingJob.setCompanyName("测试企C");
+                sendingJob.setJobName("Java开发");
+                sendingJob.setJobUrl("https://www.zhipin.com/job_detail/autogreet-sending.html");
+                Boss.SingleDeliverResult sendingRes = boss.deliverSingleJobWithResult(
+                        sendingJob, cfg.getSayHi(), false, false, null, null, null);
+                assertTrue(sendingRes.success(), "同文自动问候在发送中且 450ms 后送达时，应等待确认并判成功");
+                assertEquals(0, sendingClickCount.get(), "同文自动问候发送中变送达后，绝不能额外补发点击");
+
+                // 独立验收二轮 P1：轻聊同文问候在输入框聚焦后才出现 -> 点击前复检捕获并去重，0 次额外点击
+                BossJobDataEntity onFocusJob = new BossJobDataEntity();
+                onFocusJob.setId(504L);
+                onFocusJob.setEncryptId("onFocusAuto4");
+                onFocusJob.setCompanyName("测试企D");
+                onFocusJob.setJobName("后端工程");
+                onFocusJob.setJobUrl("https://www.zhipin.com/job_detail/autogreet-onfocus.html");
+                Boss.SingleDeliverResult onFocusRes = boss.deliverSingleJobWithResult(
+                        onFocusJob, cfg.getSayHi(), false, false, null, null, null);
+                assertTrue(onFocusRes.success(), "聚焦输入框后才出现的同文自动问候应被点击前复检捕获并判成功");
+                assertEquals(0, onFocusClickCount.get(), "聚焦后出现同文自动问候时，发送按钮必须被点击 0 次");
+
+                // 独立验收三轮反例：同文自动问候持续 sending 超过等待窗 -> 必须转 UNCONFIRMED 禁止补发点击
+                BossJobDataEntity slowTimeoutJob = new BossJobDataEntity();
+                slowTimeoutJob.setId(506L);
+                slowTimeoutJob.setEncryptId("slowTimeoutAuto6");
+                slowTimeoutJob.setCompanyName("测试企E");
+                slowTimeoutJob.setJobName("慢网测试岗");
+                slowTimeoutJob.setJobUrl("https://www.zhipin.com/job_detail/autogreet-slow-timeout.html");
+                Boss.SingleDeliverResult slowTimeoutRes = boss.deliverSingleJobWithResult(
+                        slowTimeoutJob, cfg.getSayHi(), false, false, null, null, null);
+                assertFalse(slowTimeoutRes.success(), "同文自动问候超时仍在发送中时不得判成功");
+                assertTrue(slowTimeoutRes.unconfirmed(), "同文自动问候超时仍在发送中时必须转待核对（UNCONFIRMED）");
+                assertEquals(0, slowTimeoutClickCount.get(), "同文自动问候超时仍在发送中时绝不能继续点击补发");
+
+                // 独立验收二轮 P1：完整聊天页已有同文已读旧消息 -> 绝不能当成本次自动问候跳过发送，必须真实补发 1 次
+                BossJobDataEntity fullOldJob = new BossJobDataEntity();
+                fullOldJob.setId(505L);
+                fullOldJob.setEncryptId("fullOld5");
+                fullOldJob.setCompanyName("旧企");
+                fullOldJob.setJobName("开发岗");
+                fullOldJob.setJobUrl("https://www.zhipin.com/job_detail/full-existing-old.html");
+                Boss.SingleDeliverResult fullOldRes = boss.deliverSingleJobWithResult(
+                        fullOldJob, cfg.getSayHi(), false, false, null, null, null);
+                assertTrue(fullOldRes.success(), "完整聊天页存在旧同文消息时，发出新消息并收到送达回执后应成功");
+                assertEquals(1, fullOldClickCount.get(), "完整聊天页绝不能凭已有同文跳过发送，必须真实点击发送 1 次");
+
+                // 文案不同（方案 A）：平台先发简短问候，择栖仍应补发定制/配置开场白并确认成功
+                BossJobDataEntity diffJob = new BossJobDataEntity();
+                diffJob.setId(502L);
+                diffJob.setEncryptId("diffAuto2");
+                diffJob.setCompanyName("测试企B");
+                diffJob.setJobName("后端开发");
+                diffJob.setJobUrl("https://www.zhipin.com/job_detail/autogreet-diff.html");
+                Boss.SingleDeliverResult diffRes = boss.deliverSingleJobWithResult(
+                        diffJob, cfg.getSayHi(), false, false, null, null, null);
+                assertTrue(diffRes.success(), "方案 A 下平台问候与择栖开场白不同时应正常补发并确认回执");
+                assertFalse(diffRes.unconfirmed());
+                assertEquals(1, diffClickCount.get(), "方案 A 下文案不同时应正常点击发送 1 次");
+                verify(bossSvc).updateDeliveryStatus(eq("diffAuto2"), isNull(), eq("已投递"));
+            } finally {
+                hostPage.close();
+            }
+        } finally {
+            context.close();
+        }
+    }
+
     private static void handleMinimalTestWebSocket(java.net.Socket socket) {
         try (socket) {
             socket.setSoTimeout(5_000);

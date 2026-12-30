@@ -1393,7 +1393,9 @@ public class ManualBatchDeliverService {
     private static String classifyCircuitBreakCode(String reason) {
         if (reason == null || reason.isBlank()) return "NONE";
         if (reason.contains("连续")) return "CONSECUTIVE_FAIL";
-        if (reason.contains("待核对")) return "UNCONFIRMED";
+        if (reason.contains("待核对") || reason.contains("送达回执") || reason.contains("原会话核对") || reason.contains("原页核对")) {
+            return "UNCONFIRMED";
+        }
         if (reason.contains("登录")) return "LOGIN_EXPIRED";
         if (reason.contains("上限") || reason.contains("次数")) return "LIMIT_OR_CEILING";
         if (reason.contains("验证") || reason.contains("风控")) return "RISK_VERIFY";

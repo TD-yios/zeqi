@@ -970,4 +970,39 @@ class ManualBatchDeliverServiceTest {
             svc.shutdown();
         }
     }
+
+    @Test
+    void bossMissingTextReceiptCircuitBreakClassifiesAsUnconfirmedAndStopsRemaining() throws Exception {
+        var diag = new com.zeqi.application.diagnostics.BrowserDiagnosticsService(
+                new com.zeqi.application.diagnostics.DiagnosticLogSanitizer(),
+                java.util.Optional.of(new org.springframework.boot.info.BuildProperties(new java.util.Properties() {{
+                    setProperty("version", "1.2.11-beta.1");
+                }}))
+        );
+        ManualBatchDeliverService svc = service("boss",
+                (platform, item) -> Map.of(
+                        "success", false,
+                        "unconfirmed", true,
+                        "message", "未取得本次招呼语的送达回执，请在原会话核对，未继续发送图简"
+                ),
+                platform -> 10, ms -> {}, 0, 0
+        );
+        org.springframework.test.util.ReflectionTestUtils.setField(svc, "diagnosticsService", diag);
+        try {
+            svc.startBatch("boss", List.of(bossItem(1), bossItem(2)));
+            BatchDeliverSnapshot done = awaitTerminal(svc, "boss");
+            assertEquals("CIRCUIT_BROKEN", done.state());
+            assertEquals("UNCONFIRMED", done.items().get(0).status());
+            assertEquals("SKIPPED", done.items().get(1).status());
+            assertEquals("STOPPED", done.items().get(1).resultCode());
+            var summary = diag.getRecentEvents(20).stream()
+                    .filter(ev -> "BATCH_DELIVER_CIRCUIT_BROKEN".equals(ev.code()))
+                    .findFirst()
+                    .orElseThrow();
+            assertEquals("UNCONFIRMED", summary.meta().get("circuitBreakCode"),
+                    "文字回执未确认触发熔断必须归类为 UNCONFIRMED 而非 OTHER");
+        } finally {
+            svc.shutdown();
+        }
+    }
 }

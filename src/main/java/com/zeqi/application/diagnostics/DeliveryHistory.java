@@ -19,10 +19,11 @@ final class DeliveryHistory {
     private static final Set<String> COUNTERS = Set.of("index", "elapsedMs", "total", "processed", "success",
             "skipped", "failed", "remaining", "consecutiveFailures", "matchedLocal", "unmatchedLocal", "deliveryBackfilled",
             "fetched", "feedbackItems", "talkDelivered", "talkChatOnly", "mergedCount", "parsedItems",
-            "reasonCode", "beforeImgCount", "afterImgCount", "rootFound", "statusDelivered", "uploadRespSeen",
-            "localPreview");
+            "reasonCode", "beforeImgCount", "afterImgCount", "beforeTextCount", "afterTextCount",
+            "rootFound", "statusDelivered", "uploadRespSeen", "localPreview");
     private static final Set<String> DETAILED_CODES = Set.of(
             "BATCH_ITEM_START", "BATCH_ITEM_SUCCESS", "BATCH_ITEM_SKIPPED", "BATCH_STOP_REQUESTED",
+            "BOSS_TEXT_RECEIPT",
             "JOB51_DETAIL_OPEN", "JOB51_APPLY_START", "JOB51_RECEIPT_WAIT", "JOB51_PAGE_CHANGED",
             "JOB51_RESPONSE_UNAVAILABLE", "JOB51_APPLY_EXTERNAL_APPLY", "JOB51_APPLY_CONFIRMED_SUCCESS",
             "JOB51_APPLY_ALREADY_APPLIED", "JOB51_APPLY_HISTORY_CONFIRMED",
@@ -42,7 +43,7 @@ final class DeliveryHistory {
                     "JOB51_APPLY_NO_BUTTON", "JOB51_APPLY_WRONG_JOB_PAGE", "JOB51_APPLY_EXPLICIT_FAILURE",
                     "ZHILIAN_APPLY_NO_BUTTON", "ZHILIAN_APPLY_BLOCKED", "ZHILIAN_APPLY_UNCONFIRMED",
                     "ZHILIAN_APPLY_EXCEPTION", "ZHILIAN_APPLY_DETAIL_MISMATCH", "ZHILIAN_APPLY_EXPLICIT_FAILURE",
-                    "BOSS_IMAGE_UNCONFIRMED", "FAVORITE_SYNC_SUMMARY", "FAVORITE_JD_AUTO_SKIP" -> true;
+                    "BOSS_IMAGE_UNCONFIRMED", "BOSS_TEXT_UNCONFIRMED", "FAVORITE_SYNC_SUMMARY", "FAVORITE_JD_AUTO_SKIP" -> true;
             default -> false;
         };
     }

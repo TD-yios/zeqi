@@ -904,6 +904,12 @@ function BatchDeliverDialogContent({
                 </div>
               )}
 
+              {isBoss && (
+                <p className="text-[11px] text-muted-foreground px-1">
+                  提示：若 Boss 账号开启了自动打招呼且文案不同，平台会先发默认问候，择栖再补发本页开场白（文案完全相同时自动去重）。
+                </p>
+              )}
+
               {bossBlockingErrors.length > 0 && (
                 <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-[11.5px] text-rose-700 dark:text-rose-300 space-y-1">
                   <p className="font-medium">以下已勾选岗位尚不可直接发送（可展开填写招呼语或先取消勾选）：</p>
