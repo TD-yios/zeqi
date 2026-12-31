@@ -465,7 +465,8 @@ public class JobAvailabilityVerifyService {
             if (pendingQueueCountService != null) {
                 pendingQueueCountService.invalidate(ScoringModels.PLATFORM_SOE);
             }
-            if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null) {
+            if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null
+                    && (monitorCoordinator == null || !monitorCoordinator.isMaintenanceFrozen())) {
                 try {
                     ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
                     preScreenScoringService.rescoreCompaniesJobsAllTracks(ScoringModels.PLATFORM_SOE, companiesToRescore, profile);
@@ -715,7 +716,8 @@ public class JobAvailabilityVerifyService {
             run.currentJobName = null;
             run.waitingNext = false;
             run.finishedAt = Instant.now().toString();
-            if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null) {
+            if (!companiesToRescore.isEmpty() && preScreenScoringService != null && preferenceProfileService != null
+                    && (monitorCoordinator == null || !monitorCoordinator.isMaintenanceFrozen())) {
                 try {
                     ScoringModels.PreferenceProfileDto profile = preferenceProfileService.getOrCreateActiveProfile();
                     preScreenScoringService.rescoreCompaniesJobsAllTracks(platform, companiesToRescore, profile);

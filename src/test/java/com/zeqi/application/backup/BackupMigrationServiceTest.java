@@ -966,6 +966,44 @@ class BackupMigrationServiceTest {
         }
     }
 
+    @Test
+    void preScreenScoringSkipsWritesWhileMaintenanceFrozenAndControllerHandlesCommittedIoError() {
+        PlatformMonitorCoordinator coordinator = new PlatformMonitorCoordinator();
+        assertTrue(coordinator.tryFreezeMaintenance());
+
+        com.zeqi.application.service.BossService bossMock = mock(com.zeqi.application.service.BossService.class);
+        com.zeqi.application.scoring.mapper.JobEvaluationMapper evalMapperMock =
+                mock(com.zeqi.application.scoring.mapper.JobEvaluationMapper.class);
+        com.zeqi.application.scoring.service.PreScreenScoringService scoringService =
+                new com.zeqi.application.scoring.service.PreScreenScoringService(bossMock, evalMapperMock);
+        scoringService.setMonitorCoordinatorForTesting(coordinator);
+
+        ScoringModels.PreferenceProfileDto profile = ScoringModels.PreferenceProfileDto.builder()
+                .id(1L)
+                .scoringRevision(1L)
+                .build();
+        var summary = scoringService.rescoreBossJobsConsistent(profile);
+        assertEquals(0, summary.syncedNow(), "维护冻结期 rescoreJobsConsistent 必须直接跳过");
+        assertFalse(summary.asyncInProgress(), "维护冻结期不得调度后台重算任务");
+        assertEquals(0, scoringService.markAiDeepReportsStaleForTrack(1L),
+                "维护冻结期 runInWriteLockTransaction 必须直接跳过写库");
+        org.mockito.Mockito.verifyNoInteractions(evalMapperMock);
+
+        BackupMigrationController controller = new BackupMigrationController(mock(BackupMigrationService.class));
+        jakarta.servlet.http.HttpServletResponse committedResp = mock(jakarta.servlet.http.HttpServletResponse.class);
+        when(committedResp.isCommitted()).thenReturn(true);
+        assertNull(controller.handleIoError(new IOException("broken pipe"), committedResp),
+                "流式响应已提交时发生 IOException 必须静默返回 null 防二次报错");
+
+        jakarta.servlet.http.HttpServletResponse uncommittedResp = mock(jakarta.servlet.http.HttpServletResponse.class);
+        when(uncommittedResp.isCommitted()).thenReturn(false);
+        var jsonErr = controller.handleIoError(new IOException("disk full"), uncommittedResp);
+        assertNotNull(jsonErr);
+        assertEquals(500, jsonErr.getStatusCode().value());
+        assertEquals(org.springframework.http.MediaType.APPLICATION_JSON, jsonErr.getHeaders().getContentType());
+        verify(uncommittedResp).resetBuffer();
+    }
+
     private static ZeQiRuntimeProperties runtimeProps(Path dataRoot, String runMode) {
         ZeQiRuntimeProperties props = new ZeQiRuntimeProperties();
         props.setRunMode(runMode);

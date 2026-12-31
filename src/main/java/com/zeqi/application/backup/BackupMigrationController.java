@@ -6,6 +6,7 @@ import com.zeqi.application.backup.BackupModels.RestoreInspectDto;
 import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.CacheControl;
@@ -226,12 +227,21 @@ public class BackupMigrationController {
     }
 
     @ExceptionHandler(IOException.class)
-    public ResponseEntity<Map<String, Object>> handleIoError(IOException e) {
+    public ResponseEntity<Map<String, Object>> handleIoError(IOException e, HttpServletResponse response) {
+        if ((response != null && response.isCommitted())
+                || e instanceof org.springframework.web.context.request.async.AsyncRequestNotUsableException) {
+            log.debug("备份流式响应在传输期间中止（忽略 JSON 报错回写）: {}", e.getMessage());
+            return null;
+        }
+        if (response != null) {
+            response.resetBuffer();
+        }
         log.warn("备份与恢复 I/O 失败: {}", e.getMessage());
         Map<String, Object> err = new LinkedHashMap<>();
         err.put("success", false);
         err.put("message", (e.getMessage() != null && !e.getMessage().isBlank()) ? e.getMessage() : "备份或恢复处理失败");
         return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .contentType(MediaType.APPLICATION_JSON)
                 .cacheControl(CacheControl.noStore())
                 .body(err);
     }
