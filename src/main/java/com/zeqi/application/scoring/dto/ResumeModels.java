@@ -379,6 +379,9 @@ public final class ResumeModels {
         /** 自由编辑后的结构化画像/项目块/简介优先于版本升级自动重提。 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
         private boolean manuallyEditedProfile;
+        /** 用户曾显式手工修改过简历简介（summaryText）；与整份画像解耦，确保仅加技能/重排/沉淀时不锁死自动简介随正文刷新。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean manuallyEditedSummary;
         /** 用户手动重命名过简历标题。 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
         private boolean manuallyEditedTitle;

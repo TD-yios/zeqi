@@ -2910,6 +2910,35 @@ class ResumeCenterTest {
         assertFalse(rebuiltAfterDelete.draft().getStructuredMarkdown().contains("青屿商贸"),
                 "删除公司后再从画像重排，旧公司不得借自动概要复活回母版");
 
+        // 删公司前先新增核心技能（且回传未改动的原 summaryText）并执行一次画像重排 -> 仍不应锁死自动简介刷新
+        var twoCompWithSkill = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("加技能重排母版")
+                .structuredMarkdown(twoCompanyMasterMd)
+                .build());
+        Long skillMasterId = twoCompWithSkill.resume().getId();
+        var skillsAddedDraft = ParsedResumeDraftDto.builder()
+                .userDegree(twoCompWithSkill.draft().getUserDegree())
+                .summaryText(twoCompWithSkill.summaryText())
+                .coreSkills(List.of("门店运营", "会员增长"))
+                .projects(twoCompWithSkill.draft().getProjects())
+                .build();
+        resumeService.updateResumeContent(skillMasterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .summaryText(twoCompWithSkill.summaryText())
+                .draft(skillsAddedDraft)
+                .rebuildMarkdownFromDraft(true)
+                .build());
+        var afterSkillAndDelete = resumeService.updateResumeContent(skillMasterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown(deletedQingyuMd)
+                .build());
+        assertFalse(afterSkillAndDelete.summaryText().contains("青屿商贸"),
+                "仅新增核心技能或执行过画像重排（未手改简介）时，删公司后自动简介必须继续同步清除旧公司");
+        var afterSkillDeleteRebuild = resumeService.updateResumeContent(skillMasterId, ResumeModels.UpdateResumeContentRequest.builder()
+                .draft(afterSkillAndDelete.draft())
+                .rebuildMarkdownFromDraft(true)
+                .build());
+        assertFalse(afterSkillDeleteRebuild.draft().getStructuredMarkdown().contains("青屿商贸"),
+                "加技能/重排后再删公司并二次重排，旧公司不得通过个人概要复活");
+
         // 保护手工简介：若用户显式手改过 summaryText，后续修改正文不得覆盖用户手写简介
         resumeService.updateResumeContent(twoCompId, ResumeModels.UpdateResumeContentRequest.builder()
                 .summaryText("我手写的专属打招呼简介，不可被自动刷新覆盖。")

@@ -745,13 +745,19 @@ export default function ResumesCenterPage() {
           text: '已在本机提取并脱敏保存，请在弹窗中核对正文后再确认是否交给 AI 整理。',
         })
       } else {
-        const uploadWarnings = Array.isArray(data.warnings)
-          ? (data.warnings as string[]).filter((w) => typeof w === 'string' && w.trim().length > 0)
+        const routineLocalInfoRe =
+          /^(已按你的选择使用本地规则提取|当前未配置 AI 模型，已使用本地规则完成基础提取)/
+        const actionableWarnings = Array.isArray(data.warnings)
+          ? (data.warnings as string[])
+              .map((w) => (typeof w === 'string' ? w.trim() : ''))
+              .filter((w) => w.length > 0 && !routineLocalInfoRe.test(w))
           : []
-        if (uploadWarnings.length > 0) {
+        const prioritizedWarning =
+          actionableWarnings.find((w) => /上限|截断|截取/.test(w)) || actionableWarnings[0]
+        if (prioritizedWarning) {
           setNotice({
             type: 'warning',
-            text: `${data.message || '已保存简历原版'}。注意：${uploadWarnings[0]}`,
+            text: `${data.message || '已保存简历原版'}。注意：${prioritizedWarning}`,
           })
         } else {
           setNotice({

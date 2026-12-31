@@ -2514,11 +2514,17 @@ public class UserResumeService {
                 ? normalizeUserDraft(req.getDraft(), existing.getStructuredMarkdown())
                 : currentDraft;
 
+        String prevSummary = existing.getSummaryText() != null ? existing.getSummaryText().trim() : "";
         String nextSummary = existing.getSummaryText();
+        boolean summaryExplicitlyChanged = false;
         if (req.getSummaryText() != null) {
-            nextSummary = truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getSummaryText().trim()), 500);
+            String candidate = truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getSummaryText().trim()), 500);
+            summaryExplicitlyChanged = !Objects.equals(prevSummary, candidate.trim());
+            nextSummary = candidate;
         } else if (req.getDraft() != null && req.getDraft().getSummaryText() != null) {
-            nextSummary = truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getDraft().getSummaryText().trim()), 500);
+            String candidate = truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getDraft().getSummaryText().trim()), 500);
+            summaryExplicitlyChanged = !Objects.equals(prevSummary, candidate.trim());
+            nextSummary = candidate;
         }
         nextDraft.setSummaryText(nextSummary != null ? nextSummary : "");
 
@@ -2551,8 +2557,8 @@ public class UserResumeService {
                 ParsedResumeDraftDto freshLocal = freshResult != null ? freshResult.draft() : null;
                 nextDraft = syncDraftProjectsAfterMarkdownEdit(nextDraft, prevMarkdown, nextMarkdown, freshLocal);
                 boolean isMasterResume = !ResumeModels.KIND_TAILORED.equalsIgnoreCase(existing.getResumeKind());
-                if (isMasterResume && req.getSummaryText() == null
-                        && (stored == null || !stored.isManuallyEditedProfile())
+                if (isMasterResume && !summaryExplicitlyChanged
+                        && (stored == null || !stored.isManuallyEditedSummary())
                         && freshLocal != null) {
                     nextSummary = truncateLen(
                             ResumeSanitizer.sanitizeForExternalAi(
@@ -2593,6 +2599,7 @@ public class UserResumeService {
         boolean nextAiComposed = !nextManualText && stored != null && stored.isAiComposedText();
         LocalDateTime preservedMarkdownUpdatedAt = stored != null ? stored.getMarkdownUpdatedAt() : null;
 
+        final boolean finalManualSummary = (stored != null && stored.isManuallyEditedSummary()) || summaryExplicitlyChanged;
         final ParsedResumeDraftDto finalDraft = nextDraft;
         final String finalTitle = nextTitle;
         final String finalSummary = nextSummary;
@@ -2619,6 +2626,7 @@ public class UserResumeService {
                             .aiComposedText(nextAiComposed)
                             .manuallyEditedProfile((stored != null && stored.isManuallyEditedProfile())
                                     || req.getDraft() != null || req.getSummaryText() != null || req.isRebuildMarkdownFromDraft())
+                            .manuallyEditedSummary(finalManualSummary)
                             .manuallyEditedTitle((stored != null && stored.isManuallyEditedTitle())
                                     || (req.getTitle() != null && !Objects.equals(finalTitle, existing.getTitle())))
                             .manuallyEditedRoleTags((stored != null && stored.isManuallyEditedRoleTags())
@@ -2698,6 +2706,7 @@ public class UserResumeService {
                             .manuallyEditedText(false)
                             .aiComposedText(true)
                             .manuallyEditedProfile(stored != null && stored.isManuallyEditedProfile())
+                            .manuallyEditedSummary(stored != null && stored.isManuallyEditedSummary())
                             .manuallyEditedTitle(stored != null && stored.isManuallyEditedTitle())
                             .manuallyEditedRoleTags(stored != null && stored.isManuallyEditedRoleTags())
                             .markdownUpdatedAt(nextMarkdownAt)
@@ -2879,6 +2888,7 @@ public class UserResumeService {
                                             .manuallyEditedText(prevStored.isManuallyEditedText())
                                             .aiComposedText(prevStored.isAiComposedText())
                                             .manuallyEditedProfile(prevStored.isManuallyEditedProfile())
+                                            .manuallyEditedSummary(prevStored.isManuallyEditedSummary())
                                             .manuallyEditedTitle(prevStored.isManuallyEditedTitle())
                                             .manuallyEditedRoleTags(prevStored.isManuallyEditedRoleTags())
                                             .markdownUpdatedAt(prevMdChanged
