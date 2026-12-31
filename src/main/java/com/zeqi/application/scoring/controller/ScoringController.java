@@ -1961,10 +1961,12 @@ public class ScoringController {
                     }
 
                     String recStatus = cj.getRecruitmentStatus() != null ? cj.getRecruitmentStatus().trim() : "";
-                    boolean closed = BossService.isObjectivePlatformClosed(cj.toScoringView())
+                    var scoringView = cj.toScoringView();
+                    boolean closed = BossService.isObjectivePlatformClosed(scoringView)
+                            || BossService.isHardManualArchived(scoringView)
                             || recStatus.contains("停招")
                             || recStatus.contains("截止");
-                    boolean delivered = "已投递".equals(cj.getDeliveryStatus()) || "已打招呼".equals(cj.getDeliveryStatus());
+                    boolean delivered = PlatformJobAdapter.isDeliveredStatus(cj.getDeliveryStatus());
                     boolean starred = cj.getJobKey() != null && starredMap.containsKey(cj.getJobKey());
 
                     if (closed) closedCount++; else activeCount++;
@@ -2017,8 +2019,10 @@ public class ScoringController {
             boolean ca = Boolean.TRUE.equals(a.get("platformClosed"));
             boolean cb = Boolean.TRUE.equals(b.get("platformClosed"));
             if (ca != cb) return Boolean.compare(ca, cb);
-            boolean da = "已投递".equals(a.get("deliveryStatus")) || "已打招呼".equals(a.get("deliveryStatus"));
-            boolean db = "已投递".equals(b.get("deliveryStatus")) || "已打招呼".equals(b.get("deliveryStatus"));
+            boolean da = PlatformJobAdapter.isDeliveredStatus(
+                    a.get("deliveryStatus") != null ? a.get("deliveryStatus").toString() : null);
+            boolean db = PlatformJobAdapter.isDeliveredStatus(
+                    b.get("deliveryStatus") != null ? b.get("deliveryStatus").toString() : null);
             if (da != db) return Boolean.compare(db, da);
             boolean sa = Boolean.TRUE.equals(a.get("starred"));
             boolean sb = Boolean.TRUE.equals(b.get("starred"));

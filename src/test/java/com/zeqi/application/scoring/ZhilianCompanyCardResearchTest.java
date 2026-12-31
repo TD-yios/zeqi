@@ -939,18 +939,33 @@ class ZhilianCompanyCardResearchTest {
                     .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 12, 0).plusMinutes(i)).build());
         }
 
-        // C6：央国企已过报名截止（CLOSED_CONFIRMED + 已过报名截止）+ 普通已停招岗，均须计入 closedCount
+        // C6 + Blocker #3：央国企已过报名截止 + 招聘状态停招 + 用户手动确认停招(user_archived=1) 均须计入 closedCount；
+        // 久未见软收起(user_archived=2) 保留在 activeCount；已网申/已沟通均须计入 deliveredCount 并优先排序
         var soeExpired = com.zeqi.application.scoring.platform.CanonicalJob.builder()
                 .platform(ScoringModels.PLATFORM_SOE).id(990L).jobKey("soe-expired")
                 .companyName("甲乙科技").jobName("央国企截止岗")
                 .observationStatus(com.zeqi.application.service.BossService.OBS_CLOSED_CONFIRMED)
                 .recruitmentStatus("已过报名截止")
-                .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
+                .deliveryStatus("已网申").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
         var bossStopped = com.zeqi.application.scoring.platform.CanonicalJob.builder()
                 .platform(ScoringModels.PLATFORM_BOSS).id(991L).jobKey("boss-stopped")
                 .companyName("甲乙科技").jobName("停招测试岗")
                 .recruitmentStatus("已停招")
                 .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
+        var bossHardManualClosed = com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS).id(992L).jobKey("boss-manual-closed")
+                .companyName("甲乙科技").jobName("手动确认停招岗")
+                .observationStatus(com.zeqi.application.service.BossService.OBS_ACTIVE)
+                .recruitmentStatus("在招")
+                .userArchived(com.zeqi.application.service.BossService.ARCHIVE_MANUAL_CLOSED)
+                .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
+        var bossStaleFolded = com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS).id(993L).jobKey("boss-stale-folded")
+                .companyName("甲乙科技").jobName("久未见软收起岗")
+                .observationStatus(com.zeqi.application.service.BossService.OBS_ACTIVE)
+                .recruitmentStatus("在招")
+                .userArchived(com.zeqi.application.service.BossService.ARCHIVE_STALE_FOLDED)
+                .deliveryStatus("已沟通").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
 
         PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
         when(zhilianAdapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
@@ -962,7 +977,7 @@ class ZhilianCompanyCardResearchTest {
 
         PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
         when(bossAdapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
-        when(bossAdapter.listAllJobs()).thenReturn(List.of(bossStopped));
+        when(bossAdapter.listAllJobs()).thenReturn(List.of(bossStopped, bossHardManualClosed, bossStaleFolded));
 
         PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
         when(registry.find(anyString())).thenReturn(java.util.Optional.empty());
@@ -987,14 +1002,15 @@ class ZhilianCompanyCardResearchTest {
         var sameIndResp = controller.getCompanyResearch("甲乙科技", "软件/IT服务", "北京", null, null, null, null, null);
         assertEquals(Boolean.TRUE, sameIndResp.getBody().get("zhilianCardSupported"));
 
-        // C6 + C7 + C8 + C9 + C5
+        // C6 + C7 + C8 + C9 + C5 + Blocker #3
         var localResp = controller.listLocalCompanyJobs("甲乙科技", null);
         Map<String, Object> body = localResp.getBody();
         assertNotNull(body);
-        // 智联 36 条（37 去重 1） + 央国企 1 + Boss 1 = 38
-        assertEquals(38, body.get("totalCount"), "同 jobKey 历史行必须先去重再计数");
-        assertEquals(36, body.get("activeCount"));
-        assertEquals(2, body.get("closedCount"), "已过报名截止的央国企岗与已停招岗均须归入已停招");
+        // 智联 36 条（37 去重 1） + 央国企 1 + Boss 3 = 40
+        assertEquals(40, body.get("totalCount"), "同 jobKey 历史行必须先去重再计数");
+        assertEquals(37, body.get("activeCount"), "久未见软收起(user_archived=2)应保留在招统计，不冒充停招");
+        assertEquals(3, body.get("closedCount"), "央国企截止、已停招与手动确认停招(user_archived=1)均须归入已停招");
+        assertEquals(3, body.get("deliveredCount"), "已投递、已网申、已沟通均须纳入全平台已投统计");
         assertEquals(15.0, body.get("salaryMedianK"), "国内平台上的新加坡海外岗不得拉高国内人民币月薪中位数");
 
         Map<String, List<String>> industryCities = (Map<String, List<String>>) body.get("industryCities");
@@ -1003,8 +1019,9 @@ class ZhilianCompanyCardResearchTest {
 
         List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
         assertEquals(30, items.size());
-        assertEquals("old-delivered", items.get(0).get("jobKey"), "在招且已投岗位应排在首位不被截断");
-        assertEquals("old-starred", items.get(1).get("jobKey"), "在招且已星标岗位应紧随已投排在第二位不被截断");
+        assertEquals("boss-stale-folded", items.get(0).get("jobKey"), "在招且已沟通岗位应按全平台已投口径排在前列");
+        assertEquals("old-delivered", items.get(1).get("jobKey"), "在招且已投岗位应排在前列不被截断");
+        assertEquals("old-starred", items.get(2).get("jobKey"), "在招且已星标岗位应紧随已投排在第三位不被截断");
 
         // C12：首页 listPlatformUndeliveredForOverview 不得在各平台查询阶段重复调 attachResearchBadges
         CompanyResearchService spyResearch = mock(CompanyResearchService.class);

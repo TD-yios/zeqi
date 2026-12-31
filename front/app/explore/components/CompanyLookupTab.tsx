@@ -563,7 +563,7 @@ export default function CompanyLookupTab({
                     key={item.researchKey || `${item.companyName}-${sub}`}
                     content={
                       <div className="space-y-0.5 text-[11px]">
-                        <div className="font-semibold text-white">
+                        <div className="font-semibold text-white privacy-mask">
                           {item.companyName}
                           {sub ? `（${sub}）` : ''}
                         </div>
@@ -722,6 +722,7 @@ export default function CompanyLookupTab({
                     )
                   }
                   onNotesSaved={(saved: SavedCompanyNotes) => {
+                    researchSeqRef.current += 1
                     setResearch((prev) => {
                       if (!prev || prev.scopeKey !== research.scopeKey) return prev
                       const nextNotes = saved.userNotes.trim() ? saved.userNotes.trim() : null

@@ -2072,6 +2072,7 @@ export default function BossJobDetailDrawer({
               onReportNotice={onReportNotice}
               onTrackerChanged={handleDrawerTrackerChanged}
               onCompanyNotesChanged={onCompanyNotesChanged}
+              onCompanyResearchRefreshed={onCompanyResearchRefreshed}
             />
           )}
 
