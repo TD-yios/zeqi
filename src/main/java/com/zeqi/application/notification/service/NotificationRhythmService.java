@@ -676,11 +676,22 @@ public class NotificationRhythmService {
     }
 
     public DispatchSummary sendDailyDigestNow() {
-        LocalDateTime now = LocalDateTime.now();
-        NotificationPolicyDto policy = dispatchService.readStoredPolicy();
-        DigestPreviewDto preview = buildDailyDigest(now, policy);
-        String manualKey = "DIGEST_MANUAL:" + now.format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
-        return dispatchDigestMessage(preview, manualKey, true);
+        if (isMaintenanceFrozen()) {
+            return DispatchSummary.builder().skipped(true).message("系统维护冻结中，已暂停手动简报推送").outcomes(List.of()).build();
+        }
+        instantPushInFlight.incrementAndGet();
+        try {
+            if (isMaintenanceFrozen()) {
+                return DispatchSummary.builder().skipped(true).message("系统维护冻结中，已暂停手动简报推送").outcomes(List.of()).build();
+            }
+            LocalDateTime now = LocalDateTime.now();
+            NotificationPolicyDto policy = dispatchService.readStoredPolicy();
+            DigestPreviewDto preview = buildDailyDigest(now, policy);
+            String manualKey = "DIGEST_MANUAL:" + now.format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
+            return dispatchDigestMessage(preview, manualKey, true);
+        } finally {
+            instantPushInFlight.decrementAndGet();
+        }
     }
 
     private DispatchSummary dispatchDigestMessage(DigestPreviewDto preview, String dedupKey, boolean ignoreGlobalEnabled) {

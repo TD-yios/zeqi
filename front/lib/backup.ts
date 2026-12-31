@@ -168,8 +168,10 @@ export async function inspectBackupArchive(file: File): Promise<RestoreInspectDt
   return data as RestoreInspectDto
 }
 
-export async function cancelBackupInspection(inspectToken: string): Promise<boolean> {
-  if (!inspectToken) return true
+export type CancelBackupInspectionResult = 'cleared' | 'busy' | 'error'
+
+export async function cancelBackupInspection(inspectToken: string): Promise<CancelBackupInspectionResult> {
+  if (!inspectToken) return 'cleared'
   try {
     const res = await fetch(`${API_BASE}/api/backup/inspect/cancel`, {
       method: 'POST',
@@ -180,11 +182,12 @@ export async function cancelBackupInspection(inspectToken: string): Promise<bool
       body: JSON.stringify({ inspectToken }),
       cache: 'no-store',
     })
-    if (!res.ok) return false
+    if (!res.ok) return 'error'
     const data = await res.json().catch(() => null)
-    return Boolean(data?.cleared)
+    if (!data || data.success !== true) return 'error'
+    return data.cleared ? 'cleared' : 'busy'
   } catch {
-    return false
+    return 'error'
   }
 }
 

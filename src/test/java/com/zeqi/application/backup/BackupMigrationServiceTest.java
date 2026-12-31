@@ -828,7 +828,7 @@ class BackupMigrationServiceTest {
             when(preScreenMock.isRescoringInProgress()).thenReturn(false);
             assertNull(service.resolveBusyReason());
 
-            // 4. Risk #4 尾巴：维护冻结期间即时高分推送、AI 升档推送、截止提醒与异常告警均立即跳过
+            // 4. Risk #4 尾巴 + P1 手动简报：维护冻结期间即时推送、告警、截止提醒与手动简报均立即跳过；手动简报发送在途时 isDeliveryInFlight=true
             PlatformMonitorCoordinator frozenCoord = new PlatformMonitorCoordinator();
             assertTrue(frozenCoord.tryFreezeMaintenance());
             NotificationDispatchService dispatchMock = mock(NotificationDispatchService.class);
@@ -838,8 +838,43 @@ class BackupMigrationServiceTest {
             assertTrue(rhythm.evaluateAndPushAiUpgrade("boss", new BossJobDataEntity(), new JobEvaluationEntity(), 1L, LocalDateTime.now()).isSkipped());
             assertTrue(rhythm.sendPlatformAlert("boss", NotificationModels.EVENT_LOGIN_EXPIRED, "expired", LocalDateTime.now()).isSkipped());
             assertTrue(rhythm.dispatchSoeDeadlineReminder(List.of(new BossJobDataEntity()), 3, LocalDateTime.now()).isSkipped());
+            assertTrue(rhythm.sendDailyDigestNow().isSkipped(), "维护冻结时手动简报必须被拦截");
             verify(dispatchMock, never()).dispatch(any());
+            verify(dispatchMock, never()).dispatch(any(), org.mockito.ArgumentMatchers.anyBoolean());
             assertFalse(rhythm.isDeliveryInFlight());
+
+            // 反向验证：手动简报在发送通道中途暂停时 isDeliveryInFlight() 必须返回 true，发送完成后归零
+            PlatformMonitorCoordinator liveCoord = new PlatformMonitorCoordinator();
+            NotificationDispatchService liveDispatch = mock(NotificationDispatchService.class);
+            NotificationModels.NotificationPolicyDto policy = NotificationModels.NotificationPolicyDto.builder()
+                    .enabled(true).digestEnabled(true).digestTimes(List.of("09:00")).build();
+            when(liveDispatch.readStoredPolicy()).thenReturn(policy);
+            CountDownLatch manualInFlight = new CountDownLatch(1);
+            CountDownLatch releaseManual = new CountDownLatch(1);
+            when(liveDispatch.dispatch(any(), org.mockito.ArgumentMatchers.eq(true))).thenAnswer(inv -> {
+                manualInFlight.countDown();
+                releaseManual.await(5, TimeUnit.SECONDS);
+                return NotificationModels.DispatchSummary.builder().sentChannels(1).outcomes(List.of()).build();
+            });
+            NotificationRhythmService liveRhythm = new NotificationRhythmService(liveDispatch, null, null, null, null);
+            liveRhythm.setMonitorCoordinatorForTesting(liveCoord);
+            Thread manualThread = new Thread(liveRhythm::sendDailyDigestNow);
+            manualThread.start();
+            assertTrue(manualInFlight.await(5, TimeUnit.SECONDS), "手动简报应进入分发阶段");
+            assertTrue(liveRhythm.isDeliveryInFlight(), "手动简报发送中途必须向恢复判忙报告在途状态");
+            releaseManual.countDown();
+            manualThread.join(5000);
+            assertFalse(liveRhythm.isDeliveryInFlight(), "手动简报结束后在途计数必须释放");
+
+            // 5. P3-4：过期令牌取消幂等返回 true，且传入旧令牌绝不误删另一会话的新预检暂存
+            RestoreInspectDto activeInspect = service.inspectBackup(new ByteArrayInputStream(zipBytes));
+            Path activeDir = dataRoot.resolve(BackupMigrationService.STAGING_DIR_NAME)
+                    .resolve("inspect-" + activeInspect.getInspectToken());
+            assertTrue(Files.isDirectory(activeDir));
+            assertTrue(service.cancelStagedInspection("expired-or-absent-token"), "已过期或不存在的令牌取消应幂等返回 true");
+            assertTrue(Files.isDirectory(activeDir), "取消旧令牌绝不可误删当前活跃的另一份预检暂存");
+            assertTrue(service.cancelStagedInspection(activeInspect.getInspectToken()));
+            assertFalse(Files.exists(activeDir));
         }
     }
 

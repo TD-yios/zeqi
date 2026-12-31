@@ -71,6 +71,8 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
   const [inspecting, setInspecting] = useState(false)
   const [inspectError, setInspectError] = useState<string | null>(null)
   const [inspected, setInspected] = useState<RestoreInspectDto | null>(null)
+  const inspectedTokenRef = useRef<string | null>(null)
+  inspectedTokenRef.current = inspected?.inspectToken ?? null
 
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false)
   const [restoring, setRestoring] = useState(false)
@@ -134,7 +136,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
   }
 
   const handleSelectZipFile = async (file?: File | null) => {
-    if (!file) return
+    if (!file || cancellingInspect) return
     setSelectedFileName(file.name)
     setInspecting(true)
     setInspectError(null)
@@ -412,7 +414,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 type="button"
                 variant="outline"
                 size="sm"
-                disabled={inspecting || restoring || restartPending}
+                disabled={inspecting || restoring || restartPending || cancellingInspect}
                 onClick={() => fileInputRef.current?.click()}
                 className="h-9 px-3.5 text-xs shrink-0"
               >
@@ -520,13 +522,19 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                     setCancellingInspect(true)
                     setRestoreError(null)
                     try {
-                      const cleared = await cancelBackupInspection(tokenToCancel)
-                      if (cleared) {
-                        setInspected(null)
-                        setSelectedFileName(null)
-                      } else {
+                      const outcome = await cancelBackupInspection(tokenToCancel)
+                      if (outcome === 'cleared') {
+                        if (inspectedTokenRef.current === tokenToCancel) {
+                          setInspected(null)
+                          setSelectedFileName(null)
+                        }
+                      } else if (outcome === 'busy') {
                         setRestoreError(
                           '当前有导出或恢复任务正在占用锁，暂存文件尚未立即删除；请等待当前操作结束后再点「取消本次预检」（系统也会自动过期回收）。'
+                        )
+                      } else {
+                        setRestoreError(
+                          '取消预检请求失败（网络异常或登录态已失效），暂存状态尚未确认；请检查服务状态后重试。'
                         )
                       }
                     } finally {
@@ -540,7 +548,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 <Button
                   type="button"
                   size="sm"
-                  disabled={restoring || restartPending || Boolean(effectiveBusyReason)}
+                  disabled={restoring || restartPending || cancellingInspect || Boolean(effectiveBusyReason)}
                   onClick={() => {
                     setRestoreError(null)
                     setConfirmRestoreOpen(true)
@@ -550,12 +558,12 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                   {restoring ? (
                     <>
                       <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />
-                      正在安全恢复并生成回滚副本…
+                      {rollbackIncomplete ? '正在使用备份包执行自救恢复…' : '正在安全恢复并生成回滚副本…'}
                     </>
                   ) : (
                     <>
                       <RotateCcw className="mr-1.5 h-3.5 w-3.5" />
-                      确认覆盖恢复
+                      {rollbackIncomplete ? '确认自救覆盖恢复' : '确认覆盖恢复'}
                     </>
                   )}
                 </Button>
@@ -634,10 +642,12 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
             setRestoreError(null)
           }
         }}
-        title="确认覆盖恢复当前业务数据？"
+        title={rollbackIncomplete ? '确认执行自救恢复并覆盖当前数据？' : '确认覆盖恢复当前业务数据？'}
         description={
           inspected
-            ? `将使用备份包（v${inspected.appVersion}，共 ${inspected.fileCount} 项文件，含 ${inspected.tableRowSummary.jobsCount} 条岗位与 ${inspected.tableRowSummary.resumesCount} 份简历档案）覆盖当前本地数据库与附件目录。执行前系统会自动在 backups/ 目录留存当前完整数据回滚副本，若发生异常将自动回滚不损原库。`
+            ? rollbackIncomplete
+              ? `将使用备份包（v${inspected.appVersion}，共 ${inspected.fileCount} 项文件，含 ${inspected.tableRowSummary.jobsCount} 条岗位与 ${inspected.tableRowSummary.resumesCount} 份简历档案）执行自救恢复，覆盖当前处于不完整状态的本地数据库与附件目录。本次自救会继续保护最初留存的完好回滚副本（${overview?.rollbackIncompleteBackupPath || 'backups/'}），不会生成新的正式回滚包。`
+              : `将使用备份包（v${inspected.appVersion}，共 ${inspected.fileCount} 项文件，含 ${inspected.tableRowSummary.jobsCount} 条岗位与 ${inspected.tableRowSummary.resumesCount} 份简历档案）覆盖当前本地数据库与附件目录。执行前系统会自动在 backups/ 目录留存当前完整数据回滚副本，若发生异常将自动回滚不损原库。`
             : '确认从已校验的备份包恢复数据？'
         }
         confirmLabel="确认覆盖并恢复"

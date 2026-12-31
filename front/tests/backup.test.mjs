@@ -176,20 +176,26 @@ test('downloadBackupArchive rejects non-ZIP binary payload even without text/htm
   assert.equal(clicked, false)
 })
 
-test('cancelBackupInspection posts inspectToken with X-ZeQi-Request header and returns cleared boolean (R3)', async () => {
+test('cancelBackupInspection distinguishes cleared, busy and error outcomes (R3)', async () => {
   const calls = []
-  let clearedFlag = true
+  let mode = 'cleared'
   const mod = loadBackupModule(async (url, init) => {
     calls.push({ url, init })
-    return new Response(JSON.stringify({ success: true, cleared: clearedFlag }), { status: 200 })
+    if (mode === 'error') {
+      return new Response('Internal Error', { status: 500 })
+    }
+    return new Response(JSON.stringify({ success: true, cleared: mode === 'cleared' }), { status: 200 })
   })
-  assert.equal(await mod.cancelBackupInspection('tok-cancel-1'), true)
+  assert.equal(await mod.cancelBackupInspection('tok-cancel-1'), 'cleared')
   assert.equal(calls.length, 1)
   assert.ok(calls[0].url.endsWith('/api/backup/inspect/cancel'))
   assert.equal(calls[0].init.method, 'POST')
   assert.equal(calls[0].init.headers['X-ZeQi-Request'], '1')
   assert.deepEqual(JSON.parse(calls[0].init.body), { inspectToken: 'tok-cancel-1' })
 
-  clearedFlag = false
-  assert.equal(await mod.cancelBackupInspection('tok-cancel-2'), false)
+  mode = 'busy'
+  assert.equal(await mod.cancelBackupInspection('tok-cancel-2'), 'busy')
+
+  mode = 'error'
+  assert.equal(await mod.cancelBackupInspection('tok-cancel-3'), 'error')
 })

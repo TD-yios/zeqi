@@ -378,6 +378,7 @@ export default function CompanyLookupTab({
     void loadRecentCompanies()
     const cur = activeQueryRef.current
     if (cur && cur.companyName) {
+      setResearch((prev) => (prev ? { ...prev, notesLoaded: false, error: null } : prev))
       void executeLookup(cur.companyName, cur.cityHint, cur.industry, { silent: true })
     }
   }, [refreshTick, executeLookup, loadRecentCompanies])
@@ -669,8 +670,10 @@ export default function CompanyLookupTab({
                   userNotes={research.userNotes}
                   userNotesUpdatedAt={research.userNotesUpdatedAt}
                   notesDisabledReason={
-                    !research.notesLoaded && research.error
-                      ? '读取原有备注失败，请先点击「重试」加载后再编辑，以免覆盖已有记录'
+                    !research.notesLoaded
+                      ? research.error
+                        ? '同步最新备注失败，请先点击「重试」加载后再编辑，以免覆盖已有记录'
+                        : '正在同步最新备注，请稍候片刻后再编辑…'
                       : null
                   }
                   headerAction={
@@ -722,13 +725,18 @@ export default function CompanyLookupTab({
                     )
                   }
                   onNotesSaved={(saved: SavedCompanyNotes) => {
-                    researchSeqRef.current += 1
+                    const targetScope = research.scopeKey
+                    if (activeScopeRef.current === targetScope) {
+                      researchSeqRef.current += 1
+                    }
                     setResearch((prev) => {
-                      if (!prev || prev.scopeKey !== research.scopeKey) return prev
+                      if (!prev || prev.scopeKey !== targetScope) return prev
                       const nextNotes = saved.userNotes.trim() ? saved.userNotes.trim() : null
                       return {
                         ...prev,
+                        loading: false,
                         notesLoaded: true,
+                        error: null,
                         userNotes: nextNotes,
                         userNotesUpdatedAt: saved.updatedAt,
                         snapshot: prev.snapshot

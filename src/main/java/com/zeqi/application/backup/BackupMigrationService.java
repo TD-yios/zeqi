@@ -436,16 +436,19 @@ public class BackupMigrationService {
 
     /**
      * 取消并立即清理指定预检令牌对应的暂存解压目录（防止 NAS 长期留存可读简历与含密钥快照）。
+     * 仅在导出/恢复正在占用锁时返回 {@code false}；获取锁后按令牌匹配清理（绝不误删其他会话的新令牌），
+     * 若指定令牌已过期或已被回收则按幂等完成返回 {@code true}。
      */
     public boolean cancelStagedInspection(String inspectToken) {
         if (inspectToken == null || inspectToken.isBlank()) {
-            return false;
+            return true;
         }
         if (!restoreLock.tryLock()) {
             return false;
         }
         try {
-            return clearStagedInspectionIfMatches(inspectToken.trim());
+            clearStagedInspectionIfMatches(inspectToken.trim());
+            return true;
         } finally {
             restoreLock.unlock();
         }
