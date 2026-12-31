@@ -234,8 +234,8 @@ final class BackupDatabaseSanitizer {
     private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
 
     /**
-     * 读取快照库中声明了本地原件路径与 64 位 SHA-256 的简历记录（排除平台在线同步简历），
-     * 供导出打包后核对数据库快照与磁盘简历原件一致性，避免并发替换简历导致时间点错配。
+     * 读取快照库中声明了本地原件路径与 64 位 SHA-256 的全部简历记录（含平台在线同步落盘的 source.md），
+     * 供导出打包后核对数据库快照与磁盘简历原件一致性，避免并发替换或同步覆盖简历导致时间点错配。
      */
     static Map<String, String> readExpectedResumeFileHashes(Path dbSnapshotFile) throws IOException {
         Map<String, String> expected = new HashMap<>();
@@ -255,16 +255,8 @@ final class BackupDatabaseSanitizer {
             if (!cols.contains("relative_path") || !cols.contains("file_sha256")) {
                 return expected;
             }
-            boolean hasPlatformSync = cols.contains("platform_sync_source");
-            String sql = hasPlatformSync
-                    ? "SELECT relative_path, file_sha256, platform_sync_source FROM user_resume"
-                    : "SELECT relative_path, file_sha256, NULL FROM user_resume";
-            try (ResultSet rs = stmt.executeQuery(sql)) {
+            try (ResultSet rs = stmt.executeQuery("SELECT relative_path, file_sha256 FROM user_resume")) {
                 while (rs.next()) {
-                    String syncSrc = rs.getString(3);
-                    if (syncSrc != null && !syncSrc.isBlank()) {
-                        continue;
-                    }
                     String rel = rs.getString(1);
                     String sha = rs.getString(2);
                     if (rel == null || rel.isBlank() || sha == null || !SHA256_HEX_PATTERN.matcher(sha.trim()).matches()) {
@@ -285,43 +277,48 @@ final class BackupDatabaseSanitizer {
         return expected;
     }
 
+    /**
+     * 严格剥离代理地址中的凭据、路径、查询参数与片段，仅重建经校验的 {@code [scheme://]host[:port]}；
+     * 遇到未编码 {@code @}/{@code #}/{@code ?} 等歧义凭据形态或无法可靠解析主机端口时一律清空，杜绝明文密码/Token 残留。
+     */
     static String stripProxyCredentials(String rawProxyUrl) {
         if (rawProxyUrl == null || rawProxyUrl.isBlank()) {
             return rawProxyUrl;
         }
         String trimmed = rawProxyUrl.trim();
-        if (!trimmed.contains("@")) {
-            return trimmed;
-        }
         int schemeEnd = trimmed.indexOf("://");
-        String afterScheme = schemeEnd >= 0 ? trimmed.substring(schemeEnd + 3) : trimmed;
-        int authEnd = afterScheme.length();
-        for (int i = 0; i < afterScheme.length(); i++) {
-            char ch = afterScheme.charAt(i);
-            if (ch == '/' || ch == '?' || ch == '#') {
-                authEnd = i;
-                break;
-            }
+        boolean hasScheme = schemeEnd >= 0;
+        String afterScheme = hasScheme ? trimmed.substring(schemeEnd + 3) : trimmed;
+        int firstAt = afterScheme.indexOf('@');
+        int lastAt = afterScheme.lastIndexOf('@');
+        if (firstAt != lastAt) {
+            return "";
         }
-        String authority = afterScheme.substring(0, authEnd);
-        if (!authority.contains("@")) {
-            return trimmed;
-        }
-        try {
-            String candidate = schemeEnd >= 0 ? trimmed : ("http://" + trimmed);
-            URI uri = URI.create(candidate);
-            String host = uri.getHost();
-            if (uri.getRawUserInfo() == null || host == null || host.isBlank()) {
-                // 密码含未编码 @ 时 Java URI 会将 authority 解析为 registry-based 并返回空的 rawUserInfo，宁可清空也不外泄明文密码
+        if (lastAt >= 0) {
+            int hashIdx = afterScheme.indexOf('#');
+            int queryIdx = afterScheme.indexOf('?');
+            int slashIdx = afterScheme.indexOf('/');
+            if ((hashIdx >= 0 && hashIdx < lastAt)
+                    || (queryIdx >= 0 && queryIdx < lastAt)
+                    || (slashIdx >= 0 && slashIdx < lastAt)) {
                 return "";
             }
-            String scheme = schemeEnd >= 0 ? (uri.getScheme() + "://") : "";
-            String portPart = uri.getPort() > 0 ? (":" + uri.getPort()) : "";
-            String pathPart = uri.getRawPath() != null ? uri.getRawPath() : "";
-            String queryPart = uri.getRawQuery() != null ? ("?" + uri.getRawQuery()) : "";
-            return scheme + host + portPart + pathPart + queryPart;
+        }
+        try {
+            String candidate = hasScheme ? trimmed : ("http://" + trimmed);
+            URI uri = URI.create(candidate);
+            String host = uri.getHost();
+            int port = uri.getPort();
+            if (host == null || host.isBlank() || port > 65535) {
+                return "";
+            }
+            if (hasScheme && (uri.getScheme() == null || uri.getScheme().isBlank())) {
+                return "";
+            }
+            String schemePart = hasScheme ? (uri.getScheme() + "://") : "";
+            String portPart = port > 0 ? (":" + port) : "";
+            return schemePart + host + portPart;
         } catch (IllegalArgumentException e) {
-            // 无法安全解析但含 @ 凭据形态，宁可清空也不外泄密码
             return "";
         }
     }

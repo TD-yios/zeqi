@@ -6,9 +6,17 @@ import com.zeqi.application.backup.BackupModels.ManifestFileEntry;
 import com.zeqi.application.backup.BackupModels.RestoreApplyDto;
 import com.zeqi.application.backup.BackupModels.RestoreInspectDto;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.entity.BossJobDataEntity;
+import com.zeqi.application.notification.dto.NotificationModels;
 import com.zeqi.application.notification.service.NotificationDispatchService;
 import com.zeqi.application.notification.service.NotificationRhythmService;
+import com.zeqi.application.scoring.dto.ScoringModels;
+import com.zeqi.application.scoring.entity.JobEvaluationEntity;
+import com.zeqi.application.scoring.platform.PlatformJobAdapter;
+import com.zeqi.application.scoring.platform.PlatformJobAdapterRegistry;
+import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.JobAvailabilityVerifyService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
@@ -44,6 +52,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
@@ -51,7 +62,11 @@ import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
@@ -660,6 +675,260 @@ class BackupMigrationServiceTest {
         IOException ex = assertThrows(IOException.class,
                 () -> BackupZipSupport.extractAndVerifyZip(zipPath, tempDir.resolve("out")));
         assertTrue(ex.getMessage().contains("大小写冲突"));
+    }
+
+    @Test
+    void recoveryRetriesPreserveOriginalIntactRollbackAndIgnoreStaleImportedAiRows(@TempDir Path tempDir) throws Exception {
+        Path dataRoot = tempDir.resolve("recovery-rotation-check");
+        try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
+            seedSampleAssetsAndSensitiveFiles(dataRoot);
+            ZeQiRuntimeProperties props = runtimeProps(dataRoot, "server");
+            PlatformMonitorCoordinator coordinator = new PlatformMonitorCoordinator();
+
+            // 模拟导入脏库后表里残留 1 条 ANALYZING 记录，但本机实际在途工作线程为 0
+            JobAnalysisQueueService aiQueueMock = mock(JobAnalysisQueueService.class);
+            when(aiQueueMock.getQueueSummary()).thenReturn(
+                    com.zeqi.application.scoring.dto.Phase3Models.QueueSummaryDto.builder().running(1).activeTotal(1).build());
+            when(aiQueueMock.getInFlightWorkerCount()).thenReturn(0);
+
+            BackupMigrationService service = new BackupMigrationService(
+                    props, ds, "1.2.11", Clock.systemUTC(), null);
+            service.coordinatorOverrideForTest = coordinator;
+
+            // 先在未接管 aiQueueMock 前导出含岗位 ID=1 的迁徙包，再将当前原库改为岗位 ID=99
+            BackupMigrationService.ExportedZip exported = service.exportBackup(false);
+            byte[] incomingZip = Files.readAllBytes(exported.tempFile());
+            Files.deleteIfExists(exported.tempFile());
+
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.executeUpdate("DELETE FROM boss_data");
+                s.executeUpdate("INSERT INTO boss_data (id, job_name, company_name) VALUES (99, '原库岗位99', '原库公司')");
+            }
+
+            // 首次恢复 + 自动回滚同时失败，进入冻结自救态并记录唯一完好的原始回滚包
+            RestoreInspectDto firstInspect = service.inspectBackup(new ByteArrayInputStream(incomingZip));
+            service.afterDbRestoreHookForTest = () -> { throw new RuntimeException("模拟目录切换失败"); };
+            service.beforeRollbackDbHookForTest = () -> { throw new RuntimeException("模拟回滚库失败"); };
+            BackupMigrationService.RestoreFailedAndRolledBackException firstEx = assertThrows(
+                    BackupMigrationService.RestoreFailedAndRolledBackException.class,
+                    () -> service.applyRestore(firstInspect.getInspectToken()));
+            service.beforeRollbackDbHookForTest = null;
+            assertFalse(firstEx.isRolledBack());
+            assertTrue(coordinator.isMaintenanceFrozen());
+
+            String intactRelPath = service.getOverview().getRollbackIncompleteBackupPath();
+            assertNotNull(intactRelPath);
+            Path intactZip = dataRoot.resolve(intactRelPath);
+            assertTrue(Files.isRegularFile(intactZip));
+
+            // 回归 P2-4 (B3)：挂载存在表内死行 running=1、但本机 inFlight=0 的 AI 队列，自救阶段不得被误拦
+            service.aiQueueOverrideForTest = aiQueueMock;
+            assertNull(service.resolveBusyReason(), "冻结自救阶段表内残留的历史 ANALYZING 行不得阻断在线自救");
+
+            // 回归 P1-1 (B3)：连续 5 次使用原始完好回滚包重试均失败，原始回滚包必须保持完好且不生成脏回滚包顶出轮转
+            for (int i = 0; i < 5; i++) {
+                RestoreInspectDto retryInspect = service.inspectBackup(Files.newInputStream(intactZip));
+                assertTrue(retryInspect.isSuccess());
+                BackupMigrationService.RestoreFailedAndRolledBackException retryEx = assertThrows(
+                        BackupMigrationService.RestoreFailedAndRolledBackException.class,
+                        () -> service.applyRestore(retryInspect.getInspectToken()));
+                assertFalse(retryEx.isRolledBack(), "自救重试失败不得误报已回滚完好");
+                assertTrue(retryEx.getMessage().contains(intactRelPath), "错误指引必须始终指向最初完好回滚包");
+                assertTrue(coordinator.isMaintenanceFrozen());
+            }
+
+            assertTrue(Files.isRegularFile(intactZip), "连续重试 5 次失败后最初完好回滚包绝不可被轮转删除");
+            Path backupsDir = dataRoot.resolve(BackupMigrationService.BACKUPS_DIR_NAME);
+            try (Stream<Path> s = Files.list(backupsDir)) {
+                List<Path> rollbacks = s.filter(p -> p.getFileName().toString().startsWith(BackupMigrationService.ROLLBACK_PREFIX))
+                        .toList();
+                assertEquals(1, rollbacks.size(), "自救失败重试不得把脏库写入正式回滚包列表");
+            }
+
+            // 故障排除后第 6 次使用同一完好回滚包成功恢复原库岗位 99
+            service.afterDbRestoreHookForTest = null;
+            RestoreInspectDto finalInspect = service.inspectBackup(Files.newInputStream(intactZip));
+            RestoreApplyDto ok = service.applyRestore(finalInspect.getInspectToken());
+            assertTrue(ok.isSuccess());
+            assertEquals(intactRelPath, ok.getRollbackBackupPath());
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                assertEquals(99L, queryLong(s, "SELECT id FROM boss_data"), "自救完成后必须完整找回原库岗位 99");
+            }
+        }
+    }
+
+    @Test
+    void proxyHashAndQueryTokenStrippedPlatformSyncResumeVerifiedRescoringAndInstantPushGuarded(@TempDir Path tempDir) throws Exception {
+        Path dataRoot = tempDir.resolve("security-sync-busy-check");
+        try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
+            seedSampleAssetsAndSensitiveFiles(dataRoot);
+            // 回归 P1-3 (B6)：含未编码 '#' 的代理密码与带 ?token=... 的自定义模型代理都不得残留
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.executeUpdate("UPDATE config SET config_value = 'http://bob:p#ssSecret@proxy.internal:8080' WHERE config_key = 'AI_PROXY'");
+                s.executeUpdate("UPDATE ai_provider_profile SET proxy_url = 'https://proxy.example.com:8443/v1?token=super-secret-tok#frag' WHERE id = 'p1'");
+            }
+            // 回归 P2-5 (B5)：平台同步简历同样落盘 source.md 并保存 file_sha256，并发变更必须中止导出
+            Path syncedResumeFile = dataRoot.resolve("resumes").resolve("1").resolve("source.md");
+            Files.createDirectories(syncedResumeFile.getParent());
+            Files.writeString(syncedResumeFile, "# BOSS 同步简历 v1", StandardCharsets.UTF_8);
+            String syncedSha = BackupZipSupport.sha256Hex(syncedResumeFile);
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.execute("ALTER TABLE user_resume ADD COLUMN relative_path TEXT");
+                s.execute("ALTER TABLE user_resume ADD COLUMN file_sha256 TEXT");
+                s.execute("ALTER TABLE user_resume ADD COLUMN platform_sync_source TEXT");
+                s.executeUpdate("UPDATE user_resume SET relative_path = '1/source.md', file_sha256 = '"
+                        + syncedSha + "', platform_sync_source = 'boss'");
+            }
+
+            ZeQiRuntimeProperties props = runtimeProps(dataRoot, "server");
+            BackupMigrationService service = new BackupMigrationService(
+                    props, ds, "1.2.11", Clock.systemUTC(), null);
+
+            // 1. B6：验证原始 ZIP 内数据库字节中无凭据明文残留
+            BackupMigrationService.ExportedZip exported = service.exportBackup(false);
+            byte[] zipBytes = Files.readAllBytes(exported.tempFile());
+            Files.deleteIfExists(exported.tempFile());
+            try (ZipFile zf = new ZipFile(Files.write(tempDir.resolve("b6-v2.zip"), zipBytes).toFile())) {
+                byte[] dbBytes = zf.getInputStream(zf.getEntry(BackupModels.DB_ENTRY)).readAllBytes();
+                String raw = new String(dbBytes, StandardCharsets.ISO_8859_1);
+                assertFalse(raw.contains("p#ssSecret"), "含 # 的代理密码不得明文残留");
+                assertFalse(raw.contains("super-secret-tok"), "自定义代理 URL 的 ?token= 参数不得明文残留");
+                Path checkDb = tempDir.resolve("b6-v2.db");
+                Files.write(checkDb, dbBytes);
+                try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + checkDb.toString().replace('\\', '/'));
+                     Statement s = c.createStatement()) {
+                    assertEquals("", queryString(s, "SELECT config_value FROM config WHERE config_key = 'AI_PROXY'"));
+                    assertEquals("https://proxy.example.com:8443",
+                            queryString(s, "SELECT proxy_url FROM ai_provider_profile WHERE id = 'p1'"));
+                }
+            }
+
+            // 2. B5：平台同步简历在快照后被并发覆盖 -> 必须中止导出
+            service.afterDbSnapshotBeforePackHookForTest = () -> {
+                try {
+                    Files.writeString(syncedResumeFile, "# BOSS 同步简历 v2 (并发变更)", StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            assertThrows(BackupMigrationService.BusyTaskException.class, () -> service.exportBackup(false));
+            service.afterDbSnapshotBeforePackHookForTest = null;
+
+            // 3. Risk #5 + P3-9 (R6)：初筛重算进行中阻塞恢复，且预检静态 warnings 不混入瞬时忙碌文案
+            PreScreenScoringService preScreenMock = mock(PreScreenScoringService.class);
+            when(preScreenMock.isRescoringInProgress()).thenReturn(true);
+            service.preScreenScoringOverrideForTest = preScreenMock;
+            RestoreInspectDto busyInspect = service.inspectBackup(new ByteArrayInputStream(zipBytes));
+            assertNotNull(busyInspect.getBusyReason());
+            assertTrue(busyInspect.getBusyReason().contains("重算"));
+            assertTrue(busyInspect.getWarnings().stream().noneMatch(w -> w.contains("后台任务正在运行")),
+                    "预检静态 warnings 不应固化瞬时忙碌状态");
+            assertThrows(BackupMigrationService.BusyTaskException.class,
+                    () -> service.applyRestore(busyInspect.getInspectToken()));
+            when(preScreenMock.isRescoringInProgress()).thenReturn(false);
+            assertNull(service.resolveBusyReason());
+
+            // 4. Risk #4 尾巴：维护冻结期间即时高分推送、AI 升档推送、截止提醒与异常告警均立即跳过
+            PlatformMonitorCoordinator frozenCoord = new PlatformMonitorCoordinator();
+            assertTrue(frozenCoord.tryFreezeMaintenance());
+            NotificationDispatchService dispatchMock = mock(NotificationDispatchService.class);
+            NotificationRhythmService rhythm = new NotificationRhythmService(dispatchMock, null, null, null, null);
+            rhythm.setMonitorCoordinatorForTesting(frozenCoord);
+            assertTrue(rhythm.evaluateAndPushNewJobs("boss", Map.of(1L, List.of(10L)), List.of(), LocalDateTime.now()).isSkipped());
+            assertTrue(rhythm.evaluateAndPushAiUpgrade("boss", new BossJobDataEntity(), new JobEvaluationEntity(), 1L, LocalDateTime.now()).isSkipped());
+            assertTrue(rhythm.sendPlatformAlert("boss", NotificationModels.EVENT_LOGIN_EXPIRED, "expired", LocalDateTime.now()).isSkipped());
+            assertTrue(rhythm.dispatchSoeDeadlineReminder(List.of(new BossJobDataEntity()), 3, LocalDateTime.now()).isSkipped());
+            verify(dispatchMock, never()).dispatch(any());
+            assertFalse(rhythm.isDeliveryInFlight());
+        }
+    }
+
+    @Test
+    void synchronousSoeVerificationBlocksRestoreUntilFinishedPreventingCrossDbOverwrite(@TempDir Path tempDir) throws Exception {
+        // 回归 P1-2 (R2)：恢复前已进入同步央国企核验的线程必须与 hasRunningVerification 互斥，避免旧线程写脏新库
+        Path dataRoot = tempDir.resolve("soe-verify-race-check");
+        try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
+            seedSampleAssetsAndSensitiveFiles(dataRoot);
+            ZeQiRuntimeProperties props = runtimeProps(dataRoot, "server");
+            PlatformMonitorCoordinator coordinator = new PlatformMonitorCoordinator();
+
+            BackupMigrationService service = new BackupMigrationService(
+                    props, ds, "1.2.11", Clock.systemUTC(), null);
+            service.coordinatorOverrideForTest = coordinator;
+
+            // 先生成新库备份包（岗位 ID=8，2035 年截止，ACTIVE）
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.executeUpdate("DELETE FROM boss_data");
+                s.executeUpdate("INSERT INTO boss_data (id, job_name, company_name) VALUES (8, '新库2035岗', '新公司')");
+            }
+            BackupMigrationService.ExportedZip exported = service.exportBackup(false);
+            byte[] newDbZip = Files.readAllBytes(exported.tempFile());
+            Files.deleteIfExists(exported.tempFile());
+
+            // 模拟旧库岗位 ID=8 已过 2020 年截止日，核验读到旧岗位后在写库前暂停
+            CountDownLatch verifyEntered = new CountDownLatch(1);
+            CountDownLatch releaseVerify = new CountDownLatch(1);
+            AtomicBoolean restoreCompleted = new AtomicBoolean(false);
+            AtomicBoolean wroteAfterRestore = new AtomicBoolean(false);
+
+            BossJobDataEntity oldExpiredJob = new BossJobDataEntity();
+            oldExpiredJob.setId(8L);
+            oldExpiredJob.setJobName("旧库2020过期岗");
+            oldExpiredJob.setCompanyName("旧公司");
+            oldExpiredJob.setDeadlineAt(LocalDateTime.of(2020, 1, 1, 0, 0));
+
+            PlatformJobAdapter soeAdapterMock = mock(PlatformJobAdapter.class);
+            when(soeAdapterMock.platform()).thenReturn(ScoringModels.PLATFORM_SOE);
+            when(soeAdapterMock.markObjectivePlatformClosed(8L)).thenAnswer(inv -> {
+                verifyEntered.countDown();
+                releaseVerify.await(5, TimeUnit.SECONDS);
+                if (restoreCompleted.get()) {
+                    wroteAfterRestore.set(true);
+                }
+                return true;
+            });
+            PlatformJobAdapterRegistry registryMock = mock(PlatformJobAdapterRegistry.class);
+            when(registryMock.getRequired(ScoringModels.PLATFORM_SOE)).thenReturn(soeAdapterMock);
+            when(registryMock.getScoringViewById(ScoringModels.PLATFORM_SOE, 8L)).thenReturn(oldExpiredJob);
+
+            JobAvailabilityVerifyService verifyService = new JobAvailabilityVerifyService(registryMock, null);
+            verifyService.setMonitorCoordinatorForTesting(coordinator);
+            service.availabilityVerifyOverrideForTest = verifyService;
+
+            RestoreInspectDto inspected = service.inspectBackup(new ByteArrayInputStream(newDbZip));
+
+            JobAvailabilityVerifyService.VerifyStartRequest req = new JobAvailabilityVerifyService.VerifyStartRequest();
+            req.setMode("IDS");
+            req.setIds(List.of(8L));
+
+            Thread verifyThread = new Thread(() -> verifyService.startVerification(ScoringModels.PLATFORM_SOE, req));
+            verifyThread.start();
+            assertTrue(verifyEntered.await(5, TimeUnit.SECONDS), "核验线程应进入写库临界区");
+
+            AtomicReference<Throwable> restoreErr = new AtomicReference<>();
+            Thread restoreThread = new Thread(() -> {
+                try {
+                    RestoreApplyDto applied = service.applyRestore(inspected.getInspectToken());
+                    assertTrue(applied.isSuccess());
+                    restoreCompleted.set(true);
+                } catch (Throwable t) {
+                    restoreErr.set(t);
+                }
+            });
+            restoreThread.start();
+
+            // 稍等确认恢复线程被 hasRunningVerification 阻塞，尚未切库
+            Thread.sleep(150);
+            assertFalse(restoreCompleted.get(), "同步核验尚未结束前绝不可完成切库");
+
+            releaseVerify.countDown();
+            verifyThread.join(5000);
+            restoreThread.join(5000);
+
+            assertNull(restoreErr.get(), () -> "恢复不应失败: " + restoreErr.get());
+            assertTrue(restoreCompleted.get(), "核验结束后恢复应顺利完成");
+            assertFalse(wroteAfterRestore.get(), "旧核验线程绝不可在恢复完成后再写脏新库");
+        }
     }
 
     private static ZeQiRuntimeProperties runtimeProps(Path dataRoot, String runMode) {

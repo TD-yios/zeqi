@@ -168,17 +168,24 @@ export async function inspectBackupArchive(file: File): Promise<RestoreInspectDt
   return data as RestoreInspectDto
 }
 
-export async function cancelBackupInspection(inspectToken: string): Promise<void> {
-  if (!inspectToken) return
-  await fetch(`${API_BASE}/api/backup/inspect/cancel`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-ZeQi-Request': '1',
-    },
-    body: JSON.stringify({ inspectToken }),
-    cache: 'no-store',
-  }).catch(() => undefined)
+export async function cancelBackupInspection(inspectToken: string): Promise<boolean> {
+  if (!inspectToken) return true
+  try {
+    const res = await fetch(`${API_BASE}/api/backup/inspect/cancel`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-ZeQi-Request': '1',
+      },
+      body: JSON.stringify({ inspectToken }),
+      cache: 'no-store',
+    })
+    if (!res.ok) return false
+    const data = await res.json().catch(() => null)
+    return Boolean(data?.cleared)
+  } catch {
+    return false
+  }
 }
 
 export async function applyBackupRestore(inspectToken: string): Promise<RestoreApplyDto> {

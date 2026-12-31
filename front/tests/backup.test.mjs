@@ -176,16 +176,20 @@ test('downloadBackupArchive rejects non-ZIP binary payload even without text/htm
   assert.equal(clicked, false)
 })
 
-test('cancelBackupInspection posts inspectToken with X-ZeQi-Request header (R3)', async () => {
+test('cancelBackupInspection posts inspectToken with X-ZeQi-Request header and returns cleared boolean (R3)', async () => {
   const calls = []
+  let clearedFlag = true
   const mod = loadBackupModule(async (url, init) => {
     calls.push({ url, init })
-    return new Response(JSON.stringify({ success: true, cleared: true }), { status: 200 })
+    return new Response(JSON.stringify({ success: true, cleared: clearedFlag }), { status: 200 })
   })
-  await mod.cancelBackupInspection('tok-cancel-1')
+  assert.equal(await mod.cancelBackupInspection('tok-cancel-1'), true)
   assert.equal(calls.length, 1)
   assert.ok(calls[0].url.endsWith('/api/backup/inspect/cancel'))
   assert.equal(calls[0].init.method, 'POST')
   assert.equal(calls[0].init.headers['X-ZeQi-Request'], '1')
   assert.deepEqual(JSON.parse(calls[0].init.body), { inspectToken: 'tok-cancel-1' })
+
+  clearedFlag = false
+  assert.equal(await mod.cancelBackupInspection('tok-cancel-2'), false)
 })

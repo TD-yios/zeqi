@@ -74,6 +74,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
 
   const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false)
   const [restoring, setRestoring] = useState(false)
+  const [cancellingInspect, setCancellingInspect] = useState(false)
   const [restoreResult, setRestoreResult] = useState<RestoreApplyDto | null>(null)
   const [restoreError, setRestoreError] = useState<string | null>(null)
 
@@ -497,11 +498,14 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 密钥状态：<strong className="text-foreground">{inspected.includeSecrets ? '含 AI 与推送密钥' : '安全脱敏包（无密钥）'}</strong>
               </div>
 
-              {inspected.warnings.length > 0 && (
+              {(inspected.warnings.length > 0 || Boolean(effectiveBusyReason)) && (
                 <ul className="space-y-1 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-200">
                   {inspected.warnings.map((w, idx) => (
                     <li key={idx} className="leading-5">• {w}</li>
                   ))}
+                  {effectiveBusyReason && (
+                    <li className="leading-5">• 当前检测到后台任务正在运行：{effectiveBusyReason}</li>
+                  )}
                 </ul>
               )}
 
@@ -510,17 +514,28 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                   type="button"
                   variant="outline"
                   size="sm"
-                  disabled={restoring}
-                  onClick={() => {
+                  disabled={restoring || exporting || cancellingInspect}
+                  onClick={async () => {
                     const tokenToCancel = inspected.inspectToken
-                    setInspected(null)
-                    setSelectedFileName(null)
+                    setCancellingInspect(true)
                     setRestoreError(null)
-                    void cancelBackupInspection(tokenToCancel)
+                    try {
+                      const cleared = await cancelBackupInspection(tokenToCancel)
+                      if (cleared) {
+                        setInspected(null)
+                        setSelectedFileName(null)
+                      } else {
+                        setRestoreError(
+                          '当前有导出或恢复任务正在占用锁，暂存文件尚未立即删除；请等待当前操作结束后再点「取消本次预检」（系统也会自动过期回收）。'
+                        )
+                      }
+                    } finally {
+                      setCancellingInspect(false)
+                    }
                   }}
                   className="h-8 px-3 text-xs"
                 >
-                  取消本次预检
+                  {cancellingInspect ? '正在清理暂存…' : '取消本次预检'}
                 </Button>
                 <Button
                   type="button"

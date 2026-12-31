@@ -251,7 +251,7 @@ public class JobAvailabilityVerifyService {
         return (run != null && !run.dismissed) ? run.toSnapshot() : VerifySnapshot.idle(normPlatform);
     }
 
-    public boolean hasRunningVerification() {
+    public synchronized boolean hasRunningVerification() {
         return latestRuns.values().stream().anyMatch(run -> run != null && "RUNNING".equals(run.state));
     }
 
@@ -489,6 +489,11 @@ public class JobAvailabilityVerifyService {
         try {
             for (int i = 0; i < run.items.size(); i++) {
                 MutableItem item = run.items.get(i);
+                if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) {
+                    markRemainingSkipped(run, i, "系统处于维护冻结状态，核验已自动中止");
+                    run.state = "STOPPED";
+                    break;
+                }
                 if (run.stopRequested.get()) {
                     markRemainingSkipped(run, i, "已手动停止核验");
                     run.state = "STOPPED";
@@ -515,6 +520,12 @@ public class JobAvailabilityVerifyService {
                 } catch (Exception e) {
                     log.warn("核验 {} 岗位状态异常 (id={}): {}", platform, job.getId(), e.getMessage());
                     detail = PlatformCommFetcher.FetchedJobDetail.error("读取原页失败：" + e.getMessage());
+                }
+
+                if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) {
+                    markRemainingSkipped(run, i, "系统处于维护冻结状态，已放弃写入本次核验结果");
+                    run.state = "STOPPED";
+                    break;
                 }
 
                 if (detail == null) {

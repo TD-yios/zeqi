@@ -16,6 +16,7 @@ import com.zeqi.application.scoring.service.JobAnalysisQueueService;
 import com.zeqi.application.scoring.service.JobAvailabilityVerifyService;
 import com.zeqi.application.scoring.service.OnboardingTaskService;
 import com.zeqi.application.scoring.service.PlatformCommSyncService;
+import com.zeqi.application.scoring.service.PreScreenScoringService;
 import com.zeqi.application.scoring.service.ScoringWriteLock;
 import com.zeqi.application.soe.service.SoeMonitorScheduler;
 import com.zeqi.application.update.UpdateModels;
@@ -110,6 +111,7 @@ public class BackupMigrationService {
     private final ObjectProvider<JobAvailabilityVerifyService> availabilityVerifyServiceProvider;
     private final ObjectProvider<OnboardingTaskService> onboardingTaskServiceProvider;
     private final ObjectProvider<NotificationRhythmService> notificationRhythmServiceProvider;
+    private final ObjectProvider<PreScreenScoringService> preScreenScoringServiceProvider;
     private final ObjectProvider<BossJobService> bossJobServiceProvider;
     private final ObjectProvider<LiepinJobService> liepinJobServiceProvider;
     private final ObjectProvider<ZhilianJobService> zhilianJobServiceProvider;
@@ -141,6 +143,10 @@ public class BackupMigrationService {
     volatile BackupZipSupport.ZipLimits zipLimitsOverrideForTest;
     /** 仅用于单测注入协调器以验证冻结保持行为 */
     volatile PlatformMonitorCoordinator coordinatorOverrideForTest;
+    /** 仅用于单测注入 AI 队列、初筛重算与核验服务以验证真实判忙与自救逻辑 */
+    volatile JobAnalysisQueueService aiQueueOverrideForTest;
+    volatile PreScreenScoringService preScreenScoringOverrideForTest;
+    volatile JobAvailabilityVerifyService availabilityVerifyOverrideForTest;
 
     public record ExportedZip(Path tempFile, String fileName, long sizeBytes, BackupManifest manifest) {}
 
@@ -167,6 +173,7 @@ public class BackupMigrationService {
             ObjectProvider<JobAvailabilityVerifyService> availabilityVerifyServiceProvider,
             ObjectProvider<OnboardingTaskService> onboardingTaskServiceProvider,
             ObjectProvider<NotificationRhythmService> notificationRhythmServiceProvider,
+            ObjectProvider<PreScreenScoringService> preScreenScoringServiceProvider,
             ObjectProvider<BossJobService> bossJobServiceProvider,
             ObjectProvider<LiepinJobService> liepinJobServiceProvider,
             ObjectProvider<ZhilianJobService> zhilianJobServiceProvider,
@@ -186,6 +193,7 @@ public class BackupMigrationService {
         this.availabilityVerifyServiceProvider = availabilityVerifyServiceProvider;
         this.onboardingTaskServiceProvider = onboardingTaskServiceProvider;
         this.notificationRhythmServiceProvider = notificationRhythmServiceProvider;
+        this.preScreenScoringServiceProvider = preScreenScoringServiceProvider;
         this.bossJobServiceProvider = bossJobServiceProvider;
         this.liepinJobServiceProvider = liepinJobServiceProvider;
         this.zhilianJobServiceProvider = zhilianJobServiceProvider;
@@ -229,6 +237,7 @@ public class BackupMigrationService {
         this.availabilityVerifyServiceProvider = null;
         this.onboardingTaskServiceProvider = null;
         this.notificationRhythmServiceProvider = null;
+        this.preScreenScoringServiceProvider = null;
         this.bossJobServiceProvider = null;
         this.liepinJobServiceProvider = null;
         this.zhilianJobServiceProvider = null;
@@ -387,9 +396,6 @@ public class BackupMigrationService {
                 }
 
                 String busy = resolveBusyReason();
-                if (busy != null) {
-                    warnings.add("当前检测到后台任务正在运行：" + busy);
-                }
 
                 Instant now = clock.instant();
                 Instant expiresAt = now.plus(STAGED_INSPECTION_TTL);
@@ -490,22 +496,29 @@ public class BackupMigrationService {
                 throw new BusyTaskException(busy);
             }
 
-            // 1. 先完整热备当前本地数据作为可回滚副本（先写入同目录隐藏 .tmp，校验大小通过后再原子改名为正式 .zip，防止中断留下残缺包）
+            // 1. 留存当前本地快照：普通恢复时创建正式热备回滚包并轮转；处于回滚失败自救阶段时当前库已不完整，仅留存临时快照用于本轮回退，严禁覆盖或淘汰最初完好的回滚包
             Path backupsDir = resolveBackupsDir();
             Files.createDirectories(backupsDir);
-            String ts = LocalDateTime.ofInstant(clock.instant(), ZoneId.systemDefault()).format(TS_FMT);
-            String rollbackFileName = ROLLBACK_PREFIX + ts + "-" + UUID.randomUUID().toString().substring(0, 8) + ".zip";
-            Path rollbackZip = backupsDir.resolve(rollbackFileName);
-            rollbackTempZip = backupsDir.resolve("." + rollbackFileName + ".tmp");
             rollbackTempDir = Files.createTempDirectory(resolveStagingRoot(), "rollback-work-");
-
             Path rollbackLiveDbSnapshot = rollbackTempDir.resolve("live-pre-restore.db");
             snapshotLiveDatabase(rollbackLiveDbSnapshot);
-            buildBackupBundleIntoZipWithSnapshot(rollbackLiveDbSnapshot, rollbackTempDir, rollbackTempZip, true, true, false);
-            moveReplacingAtomically(rollbackTempZip, rollbackZip);
-            rollbackTempZip = null;
-            rotateRollbackBackups(backupsDir);
-            log.info("恢复前已自动创建本机热备回滚包: {}", rollbackZip);
+
+            String rollbackFileName = null;
+            Path rollbackZip = null;
+            String preservedIntactRollbackRelPath = rollbackIncompleteBackupPath;
+            if (!recoveringFromIncompleteRollback) {
+                String ts = LocalDateTime.ofInstant(clock.instant(), ZoneId.systemDefault()).format(TS_FMT);
+                rollbackFileName = ROLLBACK_PREFIX + ts + "-" + UUID.randomUUID().toString().substring(0, 8) + ".zip";
+                rollbackZip = backupsDir.resolve(rollbackFileName);
+                rollbackTempZip = backupsDir.resolve("." + rollbackFileName + ".tmp");
+                buildBackupBundleIntoZipWithSnapshot(rollbackLiveDbSnapshot, rollbackTempDir, rollbackTempZip, true, true, false);
+                moveReplacingAtomically(rollbackTempZip, rollbackZip);
+                rollbackTempZip = null;
+                rotateRollbackBackups(backupsDir);
+                log.info("恢复前已自动创建本机热备回滚包: {}", rollbackZip);
+            } else {
+                log.info("当前处于回滚失败自救模式，跳过正式回滚包写入以保护最初完好副本: {}", preservedIntactRollbackRelPath);
+            }
 
             // 2. 准备目录切换与数据库在线恢复（支持全链路自动回滚）
             Path stagedDb = staged.bundle().extractedFiles().get(BackupModels.DB_ENTRY);
@@ -555,11 +568,22 @@ public class BackupMigrationService {
 
                 String restoredVer = staged.bundle().manifest().getAppVersion();
                 boolean includeSecrets = staged.bundle().manifest().isIncludeSecrets();
-                String rollbackRelPath = formatRelativeToDataRoot(rollbackZip);
+                String rollbackRelPath = rollbackZip != null
+                        ? formatRelativeToDataRoot(rollbackZip)
+                        : preservedIntactRollbackRelPath;
+                String effectiveRollbackFileName = rollbackFileName;
+                if (effectiveRollbackFileName == null && preservedIntactRollbackRelPath != null) {
+                    int slash = Math.max(preservedIntactRollbackRelPath.lastIndexOf('/'), preservedIntactRollbackRelPath.lastIndexOf('\\'));
+                    effectiveRollbackFileName = slash >= 0
+                            ? preservedIntactRollbackRelPath.substring(slash + 1)
+                            : preservedIntactRollbackRelPath;
+                }
                 String restartGuide = runtimeProperties.getResolvedRunMode() == ZeQiRuntimeProperties.RunMode.SERVER
                         ? "请立即重启择栖服务（在 NAS / 容器管理面板点击重启，或执行 docker compose restart）"
                         : "请立即关闭并重新打开择栖桌面应用";
-                String msg = "数据恢复成功，已自动留存恢复前的本机完整回滚副本，并已暂停后台任务防止旧内存配置写脏新库。"
+                String msg = (recoveringFromIncompleteRollback
+                        ? "自救恢复成功，已用所选备份包完成替换，并已保持后台任务冻结以保护新数据。"
+                        : "数据恢复成功，已自动留存恢复前的本机完整回滚副本，并已暂停后台任务防止旧内存配置写脏新库。")
                         + restartGuide + "，确保所有配置与定时计划完整刷新生效"
                         + (includeSecrets ? "。" : "；由于该备份为安全脱敏包，重启后请按需重新扫码登录平台并填写 AI/推送密钥。");
 
@@ -569,7 +593,7 @@ public class BackupMigrationService {
                 return RestoreApplyDto.builder()
                         .success(true)
                         .message(msg)
-                        .rollbackBackupFileName(rollbackFileName)
+                        .rollbackBackupFileName(effectiveRollbackFileName)
                         .rollbackBackupPath(rollbackRelPath)
                         .restoredFilesCount(staged.bundle().extractedFiles().size())
                         .restoredVersion(restoredVer)
@@ -592,27 +616,37 @@ public class BackupMigrationService {
                         dbRolledBack = true;
                         log.info("已成功将活跃 SQLite 数据库自动回滚至恢复前快照");
                     } catch (Exception rbEx) {
-                        log.error("自动回滚数据库快照失败（请使用 {} 手动恢复）: {}", rollbackZip, rbEx.getMessage(), rbEx);
+                        log.error("自动回滚数据库快照失败（请使用 {} 手动恢复）: {}",
+                                rollbackZip != null ? rollbackZip : preservedIntactRollbackRelPath, rbEx.getMessage(), rbEx);
                         restoreEx.addSuppressed(rbEx);
                     }
                 }
                 boolean fullyRolledBack = dirsRolledBack && dbRolledBack;
-                String rollbackRelPath = formatRelativeToDataRoot(rollbackZip);
+                String rollbackRelPath = rollbackZip != null
+                        ? formatRelativeToDataRoot(rollbackZip)
+                        : preservedIntactRollbackRelPath;
                 String recoveryGuidePath = rollbackIncompleteBackupPath != null ? rollbackIncompleteBackupPath : rollbackRelPath;
-                if (!fullyRolledBack) {
+                boolean effectiveRolledBack = fullyRolledBack && !recoveringFromIncompleteRollback;
+                if (!effectiveRolledBack) {
                     keepFrozen = true;
-                    if (rollbackIncompleteBackupPath == null) {
+                    if (rollbackIncompleteBackupPath == null && rollbackRelPath != null) {
                         rollbackIncompleteBackupPath = rollbackRelPath;
                     }
-                } else if (recoveringFromIncompleteRollback) {
-                    keepFrozen = true;
                 }
-                String errorMsg = fullyRolledBack
-                        ? "恢复失败，已自动回滚保留原有数据（本机回滚副本：" + rollbackRelPath + "）。失败原因：" + restoreEx.getMessage()
-                        : "恢复失败且自动回滚未能完整完成，后台采集、投递与 AI 任务已保持冻结以防继续写入脏数据。"
-                                + "请直接在本页重新选择恢复前自动留存的完整回滚副本（" + recoveryGuidePath
-                                + "）校验并恢复，或先停止应用再按该回滚包手动恢复。失败原因：" + restoreEx.getMessage();
-                throw new RestoreFailedAndRolledBackException(errorMsg, restoreEx, fullyRolledBack);
+                String errorMsg;
+                if (recoveringFromIncompleteRollback) {
+                    errorMsg = "自救恢复未能完成，后台采集、投递与 AI 任务仍保持冻结以防写入脏数据。"
+                            + "最初留存的完好回滚副本（" + recoveryGuidePath
+                            + "）已受保护未被删除，请排查磁盘或权限问题后继续选择该回滚副本重试，或先停止应用后手动恢复。失败原因："
+                            + restoreEx.getMessage();
+                } else if (fullyRolledBack) {
+                    errorMsg = "恢复失败，已自动回滚保留原有数据（本机回滚副本：" + rollbackRelPath + "）。失败原因：" + restoreEx.getMessage();
+                } else {
+                    errorMsg = "恢复失败且自动回滚未能完整完成，后台采集、投递与 AI 任务已保持冻结以防继续写入脏数据。"
+                            + "请直接在本页重新选择恢复前自动留存的完整回滚副本（" + recoveryGuidePath
+                            + "）校验并恢复，或先停止应用再按该回滚包手动恢复。失败原因：" + restoreEx.getMessage();
+                }
+                throw new RestoreFailedAndRolledBackException(errorMsg, restoreEx, effectiveRolledBack);
             }
         } finally {
             if (rollbackTempZip != null) {
@@ -947,11 +981,17 @@ public class BackupMigrationService {
         if (commSync != null && (commSync.isSyncRunning() || commSync.isDetailFetchRunning())) {
             return "跨平台沟通记录或岗位详情补拉任务正在运行中，请等待完成后再恢复";
         }
-        JobAvailabilityVerifyService verifyService = availabilityVerifyServiceProvider != null
-                ? availabilityVerifyServiceProvider.getIfAvailable()
-                : null;
+        JobAvailabilityVerifyService verifyService = availabilityVerifyOverrideForTest != null
+                ? availabilityVerifyOverrideForTest
+                : (availabilityVerifyServiceProvider != null ? availabilityVerifyServiceProvider.getIfAvailable() : null);
         if (verifyService != null && verifyService.hasRunningVerification()) {
             return "岗位在招状态核验任务正在运行中，请等待完成或先停止后再恢复";
+        }
+        PreScreenScoringService preScreen = preScreenScoringOverrideForTest != null
+                ? preScreenScoringOverrideForTest
+                : (preScreenScoringServiceProvider != null ? preScreenScoringServiceProvider.getIfAvailable() : null);
+        if (preScreen != null && preScreen.isRescoringInProgress()) {
+            return "后台正在按最新偏好批量重算岗位匹配分，请稍候完成后再恢复";
         }
         OnboardingTaskService onboarding = onboardingTaskServiceProvider != null
                 ? onboardingTaskServiceProvider.getIfAvailable()
@@ -974,11 +1014,20 @@ public class BackupMigrationService {
             return "定时推送简报或平台告警正在发送汇总中，请稍候完成后再恢复";
         }
 
-        JobAnalysisQueueService aiQueue = aiQueueServiceProvider != null ? aiQueueServiceProvider.getIfAvailable() : null;
+        JobAnalysisQueueService aiQueue = aiQueueOverrideForTest != null
+                ? aiQueueOverrideForTest
+                : (aiQueueServiceProvider != null ? aiQueueServiceProvider.getIfAvailable() : null);
         if (aiQueue != null) {
-            var summary = aiQueue.getQueueSummary();
-            if (summary != null && summary.getRunning() > 0) {
-                return "当前有 " + summary.getRunning() + " 个 AI 深度研判任务正在分析中，请稍候完成后再恢复";
+            if (rollbackIncompleteBackupPath != null) {
+                int inFlight = aiQueue.getInFlightWorkerCount();
+                if (inFlight > 0) {
+                    return "当前有 " + inFlight + " 个 AI 深度研判任务正在分析中，请稍候完成后再恢复";
+                }
+            } else {
+                var summary = aiQueue.getQueueSummary();
+                if (summary != null && summary.getRunning() > 0) {
+                    return "当前有 " + summary.getRunning() + " 个 AI 深度研判任务正在分析中，请稍候完成后再恢复";
+                }
             }
         }
         return null;
@@ -1118,6 +1167,13 @@ public class BackupMigrationService {
     }
 
     private void rotateRollbackBackups(Path backupDir) {
+        String protectedPath = rollbackIncompleteBackupPath;
+        String protectedFileName = null;
+        if (protectedPath != null && !protectedPath.isBlank()) {
+            int slash = Math.max(protectedPath.lastIndexOf('/'), protectedPath.lastIndexOf('\\'));
+            protectedFileName = slash >= 0 ? protectedPath.substring(slash + 1) : protectedPath;
+        }
+        final String pinnedName = protectedFileName;
         try (Stream<Path> s = Files.list(backupDir)) {
             List<Path> old = s
                     .filter(p -> Files.isRegularFile(p, LinkOption.NOFOLLOW_LINKS))
@@ -1125,6 +1181,7 @@ public class BackupMigrationService {
                         String n = p.getFileName().toString();
                         return n.startsWith(ROLLBACK_PREFIX) && n.endsWith(".zip");
                     })
+                    .filter(p -> pinnedName == null || !pinnedName.equals(p.getFileName().toString()))
                     .sorted(Comparator.comparingLong(BackupMigrationService::safeLastModified).reversed())
                     .skip(MAX_ROLLBACK_BACKUPS)
                     .toList();
