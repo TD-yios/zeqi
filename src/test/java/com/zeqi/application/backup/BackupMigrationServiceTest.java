@@ -6,12 +6,20 @@ import com.zeqi.application.backup.BackupModels.ManifestFileEntry;
 import com.zeqi.application.backup.BackupModels.RestoreApplyDto;
 import com.zeqi.application.backup.BackupModels.RestoreInspectDto;
 import com.zeqi.application.config.ZeQiRuntimeProperties;
+import com.zeqi.application.notification.service.NotificationDispatchService;
+import com.zeqi.application.notification.service.NotificationRhythmService;
+import com.zeqi.application.scoring.service.JobAvailabilityVerifyService;
+import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
+import com.zeqi.worker.scheduler.PlatformMonitorCoordinator;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.io.ByteArrayInputStream;
@@ -26,7 +34,10 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Enumeration;
 import java.util.HashSet;
@@ -34,11 +45,17 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipFile;
 import java.util.zip.ZipOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.asyncDispatch;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.request;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
  * Issue #26 全局一键数据备份与跨端迁徙包核心单测：
@@ -385,17 +402,264 @@ class BackupMigrationServiceTest {
             assertTrue(resp.getBody().isSuccess());
 
             // 即使本机回环请求，缺少 X-ZeQi-Request: 1 自定义头也必须被写接口 403 拦截（防跨站静默诱导导出/恢复）
-            MockHttpServletRequest localNoCsrfExport = new MockHttpServletRequest("POST", "/api/backup/export");
-            localNoCsrfExport.setServerName("127.0.0.1");
-            localNoCsrfExport.setRemoteAddr("127.0.0.1");
-            assertEquals(403, controller.exportBackup(false, localNoCsrfExport).getStatusCode().value());
+            MockMvc mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
+            mockMvc.perform(post("/api/backup/export")
+                            .with(r -> {
+                                r.setServerName("127.0.0.1");
+                                r.setRemoteAddr("127.0.0.1");
+                                return r;
+                            }))
+                    .andExpect(status().isForbidden());
 
             MockHttpServletRequest localNoCsrfRestore = new MockHttpServletRequest("POST", "/api/backup/restore");
             localNoCsrfRestore.setServerName("127.0.0.1");
             localNoCsrfRestore.setRemoteAddr("127.0.0.1");
             assertEquals(403, controller.applyRestore(Map.of("inspectToken", "x", "confirmed", true), localNoCsrfRestore)
                     .getStatusCode().value());
+
+            // 真实 Spring MVC 异步流式下载验收（回归 B1）：必须返回 200 有效 ZIP 且流式完成后清理临时 ZIP
+            MvcResult asyncStart = mockMvc.perform(post("/api/backup/export")
+                            .header(AuthLockService.CSRF_HEADER_NAME, AuthLockService.CSRF_HEADER_VALUE)
+                            .with(r -> {
+                                r.setServerName("127.0.0.1");
+                                r.setRemoteAddr("127.0.0.1");
+                                return r;
+                            }))
+                    .andExpect(request().asyncStarted())
+                    .andReturn();
+            MvcResult finished = mockMvc.perform(asyncDispatch(asyncStart))
+                    .andExpect(status().isOk())
+                    .andReturn();
+            byte[] downloadedZip = finished.getResponse().getContentAsByteArray();
+            assertTrue(downloadedZip.length > 100, "导出下载接口必须返回非空 ZIP 字节流");
+            assertEquals((byte) 'P', downloadedZip[0]);
+            assertEquals((byte) 'K', downloadedZip[1]);
+
+            // 收到的 ZIP 必须可被 inspectBackup 完整校验通过
+            RestoreInspectDto reInspected = service.inspectBackup(new ByteArrayInputStream(downloadedZip));
+            assertTrue(reInspected.isSuccess());
+            assertTrue(service.cancelStagedInspection(reInspected.getInspectToken()));
+
+            // 确认暂存目录内无遗留 zeqi-export-*.zip 临时文件
+            Path stagingRoot = dataRoot.resolve(BackupMigrationService.STAGING_DIR_NAME);
+            if (Files.isDirectory(stagingRoot)) {
+                try (Stream<Path> files = Files.list(stagingRoot)) {
+                    assertEquals(0L, files.filter(p -> p.getFileName().toString().startsWith("zeqi-export-")).count(),
+                            "流式下载完成后必须自动删除暂存 ZIP");
+                }
+            }
         }
+    }
+
+    @Test
+    void postRestoreIntegrityFailureRollsBackDbAndIncompleteRollbackKeepsMaintenanceFrozenUntilRecovered(@TempDir Path tempDir) throws Exception {
+        Path dataRoot = tempDir.resolve("rollback-freeze-check");
+        try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
+            seedSampleAssetsAndSensitiveFiles(dataRoot);
+            ZeQiRuntimeProperties props = runtimeProps(dataRoot, "server");
+            PlatformMonitorCoordinator coordinator = new PlatformMonitorCoordinator();
+            BackupMigrationService service = new BackupMigrationService(
+                    props, ds, "1.2.11", Clock.systemUTC(), () -> null);
+            service.coordinatorOverrideForTest = coordinator;
+
+            BackupMigrationService.ExportedZip exported = service.exportBackup(false);
+            byte[] backupBytes = Files.readAllBytes(exported.tempFile());
+            Files.deleteIfExists(exported.tempFile());
+
+            // 覆盖当前库岗位 ID 为 99（备份中为 1）
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.executeUpdate("DELETE FROM boss_data");
+                s.executeUpdate("INSERT INTO boss_data (id, job_name, company_name) VALUES (99, '原库岗位99', '原库公司')");
+            }
+            RestoreInspectDto inspected = service.inspectBackup(new ByteArrayInputStream(backupBytes));
+
+            // 回归 B2：SQLite restore() 已写回后，在 PRAGMA integrity_check 之前抛异常，必须真实回滚原库 ID=99
+            service.afterRawDbRestoreBeforeCheckHookForTest = () -> {
+                throw new RuntimeException("模拟 PRAGMA integrity_check 异常");
+            };
+            BackupMigrationService.RestoreFailedAndRolledBackException b2Ex = assertThrows(
+                    BackupMigrationService.RestoreFailedAndRolledBackException.class,
+                    () -> service.applyRestore(inspected.getInspectToken()));
+            service.afterRawDbRestoreBeforeCheckHookForTest = null;
+            assertTrue(b2Ex.isRolledBack(), "自动回滚成功应报告 rolledBack=true");
+            assertFalse(coordinator.isMaintenanceFrozen(), "全部回滚成功应解除维护冻结");
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                assertEquals(1L, queryLong(s, "SELECT COUNT(*) FROM boss_data"));
+                assertEquals(99L, queryLong(s, "SELECT id FROM boss_data"));
+            }
+
+            // 回归 B3 + R2：恢复与回滚先后失败时，必须保持维护冻结且禁止 AI/简报/核验继续写入，同时允许用户直接重传回滚包恢复
+            service.afterDbRestoreHookForTest = () -> {
+                throw new RuntimeException("模拟目录切换异常");
+            };
+            service.beforeRollbackDbHookForTest = () -> {
+                throw new RuntimeException("模拟数据库回滚异常");
+            };
+            BackupMigrationService.RestoreFailedAndRolledBackException b3Ex = assertThrows(
+                    BackupMigrationService.RestoreFailedAndRolledBackException.class,
+                    () -> service.applyRestore(inspected.getInspectToken()));
+            service.afterDbRestoreHookForTest = null;
+            service.beforeRollbackDbHookForTest = null;
+            assertFalse(b3Ex.isRolledBack(), "回滚失败必须如实报告 rolledBack=false");
+            assertTrue(coordinator.isMaintenanceFrozen(), "自动回滚失败后严禁解除维护冻结");
+            assertFalse(coordinator.tryAcquireAnalysisSlot(), "回滚失败冻结态下不得领取新的 AI 任务");
+
+            // 验证 R2：定时简报与手动在招核验均遵守维护冻结
+            NotificationDispatchService dispatchMock = mock(NotificationDispatchService.class);
+            NotificationRhythmService rhythmService = new NotificationRhythmService(dispatchMock, null, null, null, null);
+            rhythmService.setMonitorCoordinatorForTesting(coordinator);
+            assertNull(rhythmService.processScheduledDigestTick(LocalDateTime.now()));
+            JobAvailabilityVerifyService verifyService = new JobAvailabilityVerifyService(null, null);
+            verifyService.setMonitorCoordinatorForTesting(coordinator);
+            assertThrows(IllegalStateException.class,
+                    () -> verifyService.startVerification("soe", new JobAvailabilityVerifyService.VerifyStartRequest()));
+
+            // 验证概览向前端透出回滚失败保护状态与回滚包路径，且此时仍可上传回滚包完成恢复（不陷入死局）
+            var overviewAfterFail = service.getOverview();
+            assertTrue(overviewAfterFail.isRollbackIncompletePendingRecovery());
+            assertNotNull(overviewAfterFail.getRollbackIncompleteBackupPath());
+            assertThrows(BackupMigrationService.BusyTaskException.class, () -> service.exportBackup(false));
+
+            Path rollbackZipFile = dataRoot.resolve(overviewAfterFail.getRollbackIncompleteBackupPath());
+            assertTrue(Files.isRegularFile(rollbackZipFile));
+            RestoreInspectDto rollbackInspected = service.inspectBackup(Files.newInputStream(rollbackZipFile));
+            assertTrue(rollbackInspected.isSuccess());
+            RestoreApplyDto recovered = service.applyRestore(rollbackInspected.getInspectToken());
+            assertTrue(recovered.isSuccess());
+            assertTrue(coordinator.isMaintenanceFrozen(), "自救恢复成功后应保持待重启冻结");
+            var overviewAfterRecover = service.getOverview();
+            assertFalse(overviewAfterRecover.isRollbackIncompletePendingRecovery());
+            assertTrue(overviewAfterRecover.isRestartRequiredPending());
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                assertEquals(99L, queryLong(s, "SELECT id FROM boss_data"), "使用回滚包自救恢复后应找回原库岗位 99");
+            }
+        }
+    }
+
+    @Test
+    void proxyPasswordsWithAtSignStrippedLimitsEnforcedResumeDriftAbortedAndExpiredStagingProtected(@TempDir Path tempDir) throws Exception {
+        Path dataRoot = tempDir.resolve("security-limits-check");
+        try (HikariDataSource ds = createSeededWalDataSource(dataRoot)) {
+            seedSampleAssetsAndSensitiveFiles(dataRoot);
+            // 回归 B6：密码含未编码 '@' 的全局代理与模型专属代理都不得明文残留
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.executeUpdate("UPDATE config SET config_value = 'http://test:p@ss@proxy.example:8080' WHERE config_key = 'AI_PROXY'");
+                s.executeUpdate("UPDATE ai_provider_profile SET proxy_url = 'http://alice:m@gic@127.0.0.1:7897' WHERE id = 'p1'");
+            }
+            // 同步补齐带 file_sha256 的简历表结构以验证 B5
+            Path resumeFile = dataRoot.resolve("resumes").resolve("master.pdf");
+            String initialResumeSha = BackupZipSupport.sha256Hex(resumeFile);
+            try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+                s.execute("ALTER TABLE user_resume ADD COLUMN relative_path TEXT");
+                s.execute("ALTER TABLE user_resume ADD COLUMN file_sha256 TEXT");
+                s.executeUpdate("UPDATE user_resume SET relative_path = 'master.pdf', file_sha256 = '" + initialResumeSha + "'");
+            }
+
+            ZeQiRuntimeProperties props = runtimeProps(dataRoot, "server");
+            AtomicReference<Instant> nowRef = new AtomicReference<>(Instant.parse("2026-12-31T08:00:00Z"));
+            Clock mutableClock = new Clock() {
+                @Override public ZoneId getZone() { return ZoneOffset.UTC; }
+                @Override public Clock withZone(ZoneId zone) { return this; }
+                @Override public Instant instant() { return nowRef.get(); }
+            };
+            BackupMigrationService service = new BackupMigrationService(
+                    props, ds, "1.2.11", mutableClock, () -> null);
+
+            // 1. 验证 B6：导出后数据库明文字节中零代理密码残留，且两处均被清空
+            BackupMigrationService.ExportedZip exported = service.exportBackup(false);
+            byte[] validZipBytes = Files.readAllBytes(exported.tempFile());
+            Files.deleteIfExists(exported.tempFile());
+            try (ZipFile zf = new ZipFile(Files.write(tempDir.resolve("b6.zip"), validZipBytes).toFile())) {
+                byte[] dbBytes = zf.getInputStream(zf.getEntry(BackupModels.DB_ENTRY)).readAllBytes();
+                String raw = new String(dbBytes, StandardCharsets.ISO_8859_1);
+                assertFalse(raw.contains("p@ss"), "全局代理密码不得明文残留");
+                assertFalse(raw.contains("m@gic"), "模型专属代理密码不得明文残留");
+                Path checkDb = tempDir.resolve("b6-check.db");
+                Files.write(checkDb, dbBytes);
+                try (Connection c = DriverManager.getConnection("jdbc:sqlite:" + checkDb.toString().replace('\\', '/'));
+                     Statement s = c.createStatement()) {
+                    assertEquals("", queryString(s, "SELECT config_value FROM config WHERE config_key = 'AI_PROXY'"));
+                    assertEquals("", queryString(s, "SELECT proxy_url FROM ai_provider_profile WHERE id = 'p1'"));
+                }
+            }
+
+            // 2. 验证 B5：拍完数据库快照后磁盘简历被替换为新版本 -> 中止导出防止错配
+            service.afterDbSnapshotBeforePackHookForTest = () -> {
+                try {
+                    Files.writeString(resumeFile, "REPLACED_CONCURRENT_RESUME_CONTENT", StandardCharsets.UTF_8);
+                } catch (IOException e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            assertThrows(BackupMigrationService.BusyTaskException.class, () -> service.exportBackup(false));
+            service.afterDbSnapshotBeforePackHookForTest = null;
+            Files.writeString(resumeFile, "PDF_MASTER_RESUME_BYTES", StandardCharsets.UTF_8);
+
+            // 3. 验证 B4 + R8：写端超限时，导出和恢复前回滚包均被拒绝、不留残缺回滚文件且不覆盖原库
+            service.zipLimitsOverrideForTest = new BackupZipSupport.ZipLimits(10_000, 4 * 1024 * 1024, 1024, 1024 * 1024, 1024 * 1024);
+            assertThrows(IOException.class, () -> service.exportBackup(false));
+            RestoreInspectDto inspectedForB4 = service.inspectBackup(new ByteArrayInputStream(validZipBytes));
+            assertThrows(IOException.class, () -> service.applyRestore(inspectedForB4.getInspectToken()));
+            assertTrue(service.getOverview().getRecentRollbackBackups().isEmpty(), "写失败的回滚包不得进入可用回滚列表");
+            service.zipLimitsOverrideForTest = null;
+
+            // 4. 验证 R3 + R4：过期后定时清理可回收暂存目录；但恢复已抢锁执行时并发提交不会在锁外删掉正在使用的暂存目录
+            RestoreInspectDto inspectedForR4 = service.inspectBackup(new ByteArrayInputStream(validZipBytes));
+            AtomicReference<Exception> secondCallerErr = new AtomicReference<>();
+            service.afterDbRestoreHookForTest = () -> {
+                // 模拟首线程已进入恢复期间，时钟跨过 15 分钟 TTL，第二个线程并发提交 applyRestore
+                nowRef.set(nowRef.get().plus(Duration.ofMinutes(20)));
+                Thread second = new Thread(() -> {
+                    try {
+                        service.applyRestore(inspectedForR4.getInspectToken());
+                    } catch (Exception ex) {
+                        secondCallerErr.set(ex);
+                    }
+                });
+                second.start();
+                try {
+                    second.join(5000);
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            RestoreApplyDto r4Applied = service.applyRestore(inspectedForR4.getInspectToken());
+            service.afterDbRestoreHookForTest = null;
+            assertTrue(r4Applied.isSuccess(), "并发过期请求不得在锁外删掉正在恢复的附件目录");
+            assertInstanceOf(BackupMigrationService.BusyTaskException.class, secondCallerErr.get());
+
+            // 5. 验证 R3 定时清理：新服务实例中过期暂存目录在 cleanupExpiredStagingPeriodically 执行后立即被回收
+            BackupMigrationService service2 = new BackupMigrationService(
+                    props, ds, "1.2.11", mutableClock, () -> null);
+            RestoreInspectDto expInspect = service2.inspectBackup(new ByteArrayInputStream(validZipBytes));
+            Path expDir = dataRoot.resolve(BackupMigrationService.STAGING_DIR_NAME).resolve("inspect-" + expInspect.getInspectToken());
+            assertTrue(Files.isDirectory(expDir));
+            nowRef.set(nowRef.get().plus(Duration.ofMinutes(20)));
+            service2.cleanupExpiredStagingPeriodically();
+            assertFalse(Files.exists(expDir), "定时清理应回收已过期的预检暂存目录");
+        }
+    }
+
+    @Test
+    void caseInsensitiveFileCollisionRejectedOnCaseInsensitiveFs(@TempDir Path tempDir) throws Exception {
+        // 回归 R5：Windows/macOS 大小写不敏感文件系统上，ZIP 内同时存在 Master.pdf 与 master.pdf 必须显式拒绝
+        Path probeUpper = tempDir.resolve("CaseProbe.txt");
+        Path probeLower = tempDir.resolve("caseprobe.txt");
+        Files.writeString(probeUpper, "A", StandardCharsets.UTF_8);
+        boolean caseInsensitiveFs = Files.exists(probeLower);
+        if (!caseInsensitiveFs) {
+            return;
+        }
+        byte[] dupZip = buildRawZip(List.of(
+                new String[]{"resumes/Master.pdf", "CONTENT_A"},
+                new String[]{"resumes/master.pdf", "CONTENT_B"},
+                new String[]{"manifest.json", "{}"}
+        ));
+        Path zipPath = tempDir.resolve("case-collision.zip");
+        Files.write(zipPath, dupZip);
+        IOException ex = assertThrows(IOException.class,
+                () -> BackupZipSupport.extractAndVerifyZip(zipPath, tempDir.resolve("out")));
+        assertTrue(ex.getMessage().contains("大小写冲突"));
     }
 
     private static ZeQiRuntimeProperties runtimeProps(Path dataRoot, String runMode) {

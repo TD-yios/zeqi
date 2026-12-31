@@ -14,6 +14,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
@@ -57,47 +58,71 @@ public class BackupMigrationController {
 
     /**
      * 导出跨端迁徙包（默认 includeSecrets=false 安全脱敏，不含 API Key、推送密钥与登录态）。
+     * 必须显式声明返回 {@code ResponseEntity<StreamingResponseBody>}，以便 Spring MVC 路由至
+     * {@code StreamingResponseBodyReturnValueHandler} 执行异步流式输出并在回调结束后清理临时 ZIP；
      * 使用 POST 配合自定义头触发 CSRF 校验，防止恶意页面跨站诱导下载。
      */
     @PostMapping("/export")
-    public ResponseEntity<?> exportBackup(
+    public ResponseEntity<StreamingResponseBody> exportBackup(
             @RequestParam(name = "includeSecrets", defaultValue = "false") boolean includeSecrets,
             HttpServletRequest request
     ) throws IOException {
         LocalAccessGuard.requireLocalAccess(request, ACCESS_DENIED_MSG);
-        ResponseEntity<Map<String, Object>> csrfErr = requireSameOriginWriteHeader(request);
-        if (csrfErr != null) {
-            return csrfErr;
-        }
-        BackupMigrationService.ExportedZip exported;
+        assertSameOriginWriteHeader(request);
+        BackupMigrationService.ExportedZip exported = backupService.exportBackup(includeSecrets);
+
         try {
-            exported = backupService.exportBackup(includeSecrets);
-        } catch (BackupMigrationService.BusyTaskException e) {
-            return conflictBusy(e.getMessage());
-        }
+            HttpHeaders headers = new HttpHeaders();
+            headers.setContentType(MediaType.parseMediaType("application/zip"));
+            headers.setContentLength(exported.sizeBytes());
+            headers.setContentDisposition(ContentDisposition.attachment()
+                    .filename(exported.fileName(), StandardCharsets.UTF_8)
+                    .build());
+            headers.setCacheControl(CacheControl.noStore());
+            headers.set("X-ZeQi-Backup-Include-Secrets", String.valueOf(includeSecrets));
+            headers.set("X-ZeQi-Backup-File-Count", String.valueOf(exported.manifest().getFiles().size()));
 
-        HttpHeaders headers = new HttpHeaders();
-        headers.setContentType(MediaType.parseMediaType("application/zip"));
-        headers.setContentLength(exported.sizeBytes());
-        headers.setContentDisposition(ContentDisposition.attachment()
-                .filename(exported.fileName(), StandardCharsets.UTF_8)
-                .build());
-        headers.setCacheControl(CacheControl.noStore());
-        headers.set("X-ZeQi-Backup-Include-Secrets", String.valueOf(includeSecrets));
-        headers.set("X-ZeQi-Backup-File-Count", String.valueOf(exported.manifest().getFiles().size()));
-
-        StreamingResponseBody body = outputStream -> {
-            try (InputStream in = Files.newInputStream(exported.tempFile())) {
-                in.transferTo(outputStream);
-                outputStream.flush();
-            } finally {
-                try {
-                    Files.deleteIfExists(exported.tempFile());
-                } catch (IOException ignored) {
+            StreamingResponseBody body = outputStream -> {
+                try (InputStream in = Files.newInputStream(exported.tempFile())) {
+                    in.transferTo(outputStream);
+                    outputStream.flush();
+                } finally {
+                    try {
+                        Files.deleteIfExists(exported.tempFile());
+                    } catch (IOException ignored) {
+                    }
                 }
+            };
+            return ResponseEntity.ok().headers(headers).body(body);
+        } catch (RuntimeException e) {
+            try {
+                Files.deleteIfExists(exported.tempFile());
+            } catch (IOException ignored) {
             }
-        };
-        return ResponseEntity.ok().headers(headers).body(body);
+            throw e;
+        }
+    }
+
+    /**
+     * 取消并立即清理当前预检令牌对应的磁盘暂存目录。
+     */
+    @PostMapping("/inspect/cancel")
+    public ResponseEntity<Map<String, Object>> cancelInspect(
+            @RequestBody(required = false) Map<String, Object> body,
+            HttpServletRequest request
+    ) {
+        LocalAccessGuard.requireLocalAccess(request, ACCESS_DENIED_MSG);
+        assertSameOriginWriteHeader(request);
+        String inspectToken = body != null && body.get("inspectToken") != null
+                ? String.valueOf(body.get("inspectToken")).trim()
+                : "";
+        boolean cleared = backupService.cancelStagedInspection(inspectToken);
+        Map<String, Object> resp = new LinkedHashMap<>();
+        resp.put("success", true);
+        resp.put("cleared", cleared);
+        return ResponseEntity.ok()
+                .cacheControl(CacheControl.noStore())
+                .body(resp);
     }
 
     /**
@@ -182,6 +207,44 @@ public class BackupMigrationController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                     .cacheControl(CacheControl.noStore())
                     .body(err);
+        }
+    }
+
+    @ExceptionHandler(SameOriginHeaderRequiredException.class)
+    public ResponseEntity<Map<String, Object>> handleSameOriginRequired(SameOriginHeaderRequiredException e) {
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("success", false);
+        err.put("message", e.getMessage());
+        return ResponseEntity.status(HttpStatus.FORBIDDEN)
+                .cacheControl(CacheControl.noStore())
+                .body(err);
+    }
+
+    @ExceptionHandler(BackupMigrationService.BusyTaskException.class)
+    public ResponseEntity<Map<String, Object>> handleBusyTask(BackupMigrationService.BusyTaskException e) {
+        return conflictBusy(e.getMessage());
+    }
+
+    @ExceptionHandler(IOException.class)
+    public ResponseEntity<Map<String, Object>> handleIoError(IOException e) {
+        log.warn("备份与恢复 I/O 失败: {}", e.getMessage());
+        Map<String, Object> err = new LinkedHashMap<>();
+        err.put("success", false);
+        err.put("message", (e.getMessage() != null && !e.getMessage().isBlank()) ? e.getMessage() : "备份或恢复处理失败");
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .cacheControl(CacheControl.noStore())
+                .body(err);
+    }
+
+    static final class SameOriginHeaderRequiredException extends RuntimeException {
+        SameOriginHeaderRequiredException(String message) {
+            super(message);
+        }
+    }
+
+    private static void assertSameOriginWriteHeader(HttpServletRequest request) {
+        if (!AuthLockService.CSRF_HEADER_VALUE.equals(request.getHeader(AuthLockService.CSRF_HEADER_NAME))) {
+            throw new SameOriginHeaderRequiredException("请从择栖工作台页面执行备份与恢复操作");
         }
     }
 

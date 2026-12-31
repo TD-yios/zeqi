@@ -8,9 +8,11 @@ import com.zeqi.application.backup.BackupModels.ManifestFileEntry;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -39,8 +41,26 @@ import java.util.zip.ZipOutputStream;
 final class BackupZipSupport {
 
     static final int MAX_ZIP_ENTRIES = 10_000;
+    static final int MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
     static final long MAX_SINGLE_ENTRY_BYTES = 256L * 1024 * 1024;
     static final long MAX_TOTAL_UNCOMPRESSED_BYTES = 1024L * 1024 * 1024;
+    static final long MAX_ZIP_FILE_BYTES = BackupMigrationService.MAX_UPLOAD_ZIP_BYTES;
+
+    record ZipLimits(
+            int maxEntries,
+            int maxManifestBytes,
+            long maxSingleEntryBytes,
+            long maxTotalUncompressedBytes,
+            long maxZipFileBytes
+    ) {
+        static final ZipLimits DEFAULT = new ZipLimits(
+                MAX_ZIP_ENTRIES,
+                MAX_MANIFEST_BYTES,
+                MAX_SINGLE_ENTRY_BYTES,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                MAX_ZIP_FILE_BYTES
+        );
+    }
 
     private static final ObjectMapper MAPPER = new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
 
@@ -85,48 +105,110 @@ final class BackupZipSupport {
             BackupManifest manifestTemplate,
             List<StagedSourceFile> filesToPack
     ) throws IOException {
-        List<ManifestFileEntry> manifestEntries = new ArrayList<>();
-        for (StagedSourceFile item : filesToPack) {
-            validateAllowedEntryPath(item.zipPath());
-            if (!Files.isRegularFile(item.sourceFile(), LinkOption.NOFOLLOW_LINKS)) {
-                throw new IOException("待打包文件不存在或非法: " + item.zipPath());
-            }
-            long size = Files.size(item.sourceFile());
-            String sha256 = sha256Hex(item.sourceFile());
-            manifestEntries.add(ManifestFileEntry.builder()
-                    .path(item.zipPath())
-                    .size(size)
-                    .sha256(sha256)
-                    .build());
+        return writeBundleZip(outputZip, manifestTemplate, filesToPack, ZipLimits.DEFAULT);
+    }
+
+    /**
+     * 单趟流式写入受控文件并同步计算每个条目的精确字节数与 SHA-256，最后写入 {@code manifest.json}：
+     * - 严格与读取端共享条目数、单文件体积、总解压体积、manifest 体积与最终 ZIP 体积上限，杜绝生成无法恢复的备份/回滚包；
+     * - 避免先算摘要再读文件导致的并发窗口错配。
+     */
+    static BackupManifest writeBundleZip(
+            Path outputZip,
+            BackupManifest manifestTemplate,
+            List<StagedSourceFile> filesToPack,
+            ZipLimits limits
+    ) throws IOException {
+        ZipLimits effectiveLimits = limits != null ? limits : ZipLimits.DEFAULT;
+        if (filesToPack.size() + 1 > effectiveLimits.maxEntries()) {
+            throw new IOException("待打包文件数量超过安全上限（" + effectiveLimits.maxEntries() + "），请先清理旧附件或手动拷贝数据目录迁移");
         }
-        manifestTemplate.setFiles(manifestEntries);
-        byte[] manifestBytes = MAPPER.writeValueAsBytes(manifestTemplate);
+
+        List<ManifestFileEntry> manifestEntries = new ArrayList<>(filesToPack.size());
+        Set<String> seenPaths = new HashSet<>(filesToPack.size() * 2);
+        long totalUncompressed = 0L;
 
         Files.createDirectories(outputZip.getParent());
-        try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(outputZip))) {
-            // 1. 根目录 manifest.json
-            ZipEntry manifestEntry = new ZipEntry(BackupModels.MANIFEST_ENTRY);
-            zos.putNextEntry(manifestEntry);
-            zos.write(manifestBytes);
-            zos.closeEntry();
+        boolean completed = false;
+        try {
+            try (ZipOutputStream zos = new ZipOutputStream(Files.newOutputStream(outputZip))) {
+                byte[] buf = new byte[64 * 1024];
+                // 1. 先单趟流式写入所有业务数据文件，并同步计算精确大小与 SHA-256
+                for (StagedSourceFile item : filesToPack) {
+                    String cleanPath = validateAllowedEntryPath(item.zipPath());
+                    if (BackupModels.MANIFEST_ENTRY.equals(cleanPath)) {
+                        throw new IOException("非法条目路径: " + cleanPath);
+                    }
+                    if (!seenPaths.add(cleanPath)) {
+                        throw new IOException("检测到重复打包条目: " + cleanPath);
+                    }
+                    if (!Files.isRegularFile(item.sourceFile(), LinkOption.NOFOLLOW_LINKS)) {
+                        throw new IOException("待打包文件不存在或非法: " + cleanPath);
+                    }
 
-            // 2. 所有受控数据文件（正斜杠相对路径）
-            byte[] buf = new byte[64 * 1024];
-            for (StagedSourceFile item : filesToPack) {
-                ZipEntry entry = new ZipEntry(item.zipPath());
-                zos.putNextEntry(entry);
-                try (InputStream in = Files.newInputStream(item.sourceFile())) {
-                    int n;
-                    while ((n = in.read(buf)) >= 0) {
-                        if (n > 0) {
-                            zos.write(buf, 0, n);
+                    MessageDigest digest = newSha256();
+                    long entryBytes = 0L;
+                    ZipEntry entry = new ZipEntry(cleanPath);
+                    zos.putNextEntry(entry);
+                    try (InputStream in = Files.newInputStream(item.sourceFile())) {
+                        int n;
+                        while ((n = in.read(buf)) >= 0) {
+                            if (n > 0) {
+                                entryBytes += n;
+                                totalUncompressed += n;
+                                if (entryBytes > effectiveLimits.maxSingleEntryBytes()) {
+                                    throw new IOException("待打包单个文件超过安全上限（"
+                                            + formatMiB(effectiveLimits.maxSingleEntryBytes()) + "）: " + cleanPath);
+                                }
+                                if (totalUncompressed > effectiveLimits.maxTotalUncompressedBytes()) {
+                                    throw new IOException("待打包数据解压总体积超过安全上限（"
+                                            + formatMiB(effectiveLimits.maxTotalUncompressedBytes()) + "）");
+                                }
+                                digest.update(buf, 0, n);
+                                zos.write(buf, 0, n);
+                            }
                         }
                     }
+                    zos.closeEntry();
+                    manifestEntries.add(ManifestFileEntry.builder()
+                            .path(cleanPath)
+                            .size(entryBytes)
+                            .sha256(HexFormat.of().formatHex(digest.digest()))
+                            .build());
                 }
+
+                // 2. 最后写入 manifest.json（解压端按完整扫描后再校验 manifest，天然兼容末尾清单）
+                manifestTemplate.setFiles(manifestEntries);
+                byte[] manifestBytes = MAPPER.writeValueAsBytes(manifestTemplate);
+                if (manifestBytes.length > effectiveLimits.maxManifestBytes()) {
+                    throw new IOException("备份清单 manifest.json 体积超过安全上限");
+                }
+                totalUncompressed += manifestBytes.length;
+                if (totalUncompressed > effectiveLimits.maxTotalUncompressedBytes()) {
+                    throw new IOException("待打包数据解压总体积超过安全上限（"
+                            + formatMiB(effectiveLimits.maxTotalUncompressedBytes()) + "）");
+                }
+                ZipEntry manifestEntry = new ZipEntry(BackupModels.MANIFEST_ENTRY);
+                zos.putNextEntry(manifestEntry);
+                zos.write(manifestBytes);
                 zos.closeEntry();
             }
+
+            long compressedSize = Files.size(outputZip);
+            if (compressedSize > effectiveLimits.maxZipFileBytes()) {
+                throw new IOException("备份包压缩后体积超过安全上限（"
+                        + formatMiB(effectiveLimits.maxZipFileBytes()) + "），请先清理大附件或手动拷贝数据目录迁移");
+            }
+            completed = true;
+            return manifestTemplate;
+        } finally {
+            if (!completed) {
+                try {
+                    Files.deleteIfExists(outputZip);
+                } catch (IOException ignored) {
+                }
+            }
         }
-        return manifestTemplate;
     }
 
     /**
@@ -166,7 +248,7 @@ final class BackupZipSupport {
                 }
 
                 if (BackupModels.MANIFEST_ENTRY.equals(cleanPath)) {
-                    manifestBytes = readBoundedBytes(zis, 4 * 1024 * 1024);
+                    manifestBytes = readBoundedBytes(zis, MAX_MANIFEST_BYTES);
                     totalUncompressed += manifestBytes.length;
                     if (totalUncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) {
                         throw new IOException("备份包解压后总体积超过安全上限");
@@ -180,7 +262,7 @@ final class BackupZipSupport {
 
                 MessageDigest digest = newSha256();
                 long entryBytes = 0L;
-                try (OutputStream out = Files.newOutputStream(target)) {
+                try (OutputStream out = Files.newOutputStream(target, StandardOpenOption.CREATE_NEW)) {
                     int n;
                     while ((n = zis.read(buf)) >= 0) {
                         if (n > 0) {
@@ -196,6 +278,8 @@ final class BackupZipSupport {
                             out.write(buf, 0, n);
                         }
                     }
+                } catch (FileAlreadyExistsException dupEx) {
+                    throw new IOException("备份包内存在文件名大小写冲突，无法安全解压: " + cleanPath, dupEx);
                 }
                 extractedFiles.put(cleanPath, target);
                 actualSize.put(cleanPath, entryBytes);
@@ -332,6 +416,13 @@ final class BackupZipSupport {
             baos.write(buf, 0, n);
         }
         return baos.toByteArray();
+    }
+
+    private static String formatMiB(long bytes) {
+        if (bytes >= 1024L * 1024L) {
+            return (bytes / (1024L * 1024L)) + " MiB";
+        }
+        return bytes + " B";
     }
 
     private static MessageDigest newSha256() throws IOException {

@@ -90,6 +90,8 @@ public final class BackupModels {
         private long totalEstimatedBytes;
         private String busyReason;
         private boolean restartRequiredPending;
+        private boolean rollbackIncompletePendingRecovery;
+        private String rollbackIncompleteBackupPath;
         @Builder.Default
         private List<RollbackBackupSummary> recentRollbackBackups = new ArrayList<>();
     }

@@ -23,6 +23,7 @@ import {
   type RestoreApplyDto,
   type RestoreInspectDto,
   applyBackupRestore,
+  cancelBackupInspection,
   downloadBackupArchive,
   fetchBackupOverview,
   formatBackupBytes,
@@ -82,6 +83,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
     try {
       const data = await fetchBackupOverview()
       setOverview(data)
+      setInspected((prev) => (prev ? { ...prev, busyReason: data.busyReason } : prev))
     } catch (err) {
       setOverviewError(err instanceof Error ? err.message : '读取本机数据概览失败')
     } finally {
@@ -94,9 +96,11 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
   }, [loadOverview])
 
   const restartPending = Boolean(overview?.restartRequiredPending || restoreResult?.restartRecommended)
+  const rollbackIncomplete = Boolean(overview?.rollbackIncompletePendingRecovery)
+  const effectiveBusyReason = overview ? overview.busyReason : inspected?.busyReason ?? null
 
   const executeExport = async (withSecrets: boolean) => {
-    if (exporting || restoring || restartPending) return
+    if (exporting || restoring || restartPending || rollbackIncomplete) return
     setExporting(true)
     setExportFeedback(null)
     try {
@@ -120,7 +124,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
   }
 
   const handleClickExport = () => {
-    if (exporting || restoring || restartPending) return
+    if (exporting || restoring || restartPending || rollbackIncomplete) return
     if (includeSecrets) {
       setConfirmSecretExportOpen(true)
       return
@@ -139,6 +143,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
     try {
       const result = await inspectBackupArchive(file)
       setInspected(result)
+      setOverview((prev) => (prev ? { ...prev, busyReason: result.busyReason } : prev))
     } catch (err) {
       setInspectError(err instanceof Error ? err.message : '备份包校验失败，请确认文件完整')
     } finally {
@@ -198,6 +203,34 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
       </CardHeader>
 
       <CardContent className="space-y-4">
+        {/* 自动回滚未完整完成时的冻结保护与自救恢复提示（不阻断用户直接上传回滚包恢复） */}
+        {rollbackIncomplete && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-xl border border-rose-500/45 bg-rose-500/12 px-3.5 py-3 text-xs text-rose-900 dark:text-rose-200"
+          >
+            <ShieldAlert className="h-4 w-4 shrink-0 mt-0.5" />
+            <div className="space-y-1 leading-5">
+              <div className="font-semibold">上次恢复自动回滚未能完整完成 · 后台已保持冻结保护</div>
+              <p>
+                为避免数据库与附件不一致时继续写入脏数据，后台采集、投递、简报与 AI 研判已保持冻结并暂停导出。
+                {overview?.rollbackIncompleteBackupPath ? (
+                  <>
+                    恢复前自动留存的完整回滚副本位于{' '}
+                    <code className="font-mono font-semibold privacy-mask-strong">
+                      {overview.rollbackIncompleteBackupPath}
+                    </code>
+                    。
+                  </>
+                ) : null}
+              </p>
+              <p>
+                恢复步骤：1）直接点击下方「选择备份 ZIP 文件」上传上述回滚副本再次执行恢复；2）若无法在线恢复，请先停止择栖并用该回滚副本手动覆盖数据目录后重启。
+              </p>
+            </div>
+          </div>
+        )}
+
         {/* 恢复后待重启持久化提示（刷新页面不丢失） */}
         {overview?.restartRequiredPending && (
           <div
@@ -277,7 +310,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
             <Button
               type="button"
               size="sm"
-              disabled={exporting || restoring || restartPending}
+              disabled={exporting || restoring || restartPending || rollbackIncomplete}
               onClick={handleClickExport}
               className="h-9 px-4 text-xs bg-primary hover:bg-primary/90 text-primary-foreground shrink-0"
             >
@@ -312,7 +345,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
             </div>
             <Switch
               checked={includeSecrets}
-              disabled={exporting || restoring || restartPending}
+              disabled={exporting || restoring || restartPending || rollbackIncomplete}
               onCheckedChange={setIncludeSecrets}
               aria-label="同时保留 AI 与推送配置密钥"
             />
@@ -479,9 +512,11 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                   size="sm"
                   disabled={restoring}
                   onClick={() => {
+                    const tokenToCancel = inspected.inspectToken
                     setInspected(null)
                     setSelectedFileName(null)
                     setRestoreError(null)
+                    void cancelBackupInspection(tokenToCancel)
                   }}
                   className="h-8 px-3 text-xs"
                 >
@@ -490,7 +525,7 @@ export default function BackupMigrationCard({ isServerMode }: { isServerMode: bo
                 <Button
                   type="button"
                   size="sm"
-                  disabled={restoring || restartPending || Boolean(inspected.busyReason)}
+                  disabled={restoring || restartPending || Boolean(effectiveBusyReason)}
                   onClick={() => {
                     setRestoreError(null)
                     setConfirmRestoreOpen(true)

@@ -198,6 +198,13 @@ public class JobAvailabilityVerifyService {
     @Autowired(required = false)
     private PlatformCommSyncService platformCommSyncService;
 
+    @Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+
+    public void setMonitorCoordinatorForTesting(com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator) {
+        this.monitorCoordinator = monitorCoordinator;
+    }
+
     private PauseSleeper sleeper = Thread::sleep;
 
     private final Map<String, MutableRun> latestRuns = new ConcurrentHashMap<>();
@@ -276,6 +283,9 @@ public class JobAvailabilityVerifyService {
     }
 
     public synchronized VerifySnapshot startVerification(String rawPlatform, VerifyStartRequest req) {
+        if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) {
+            throw new IllegalStateException("系统当前处于维护冻结状态（正在恢复备份或等待重启），暂不可启动岗位在招核验");
+        }
         String normPlatform = ScoringModels.normalizePlatform(rawPlatform);
         MutableRun existing = latestRuns.get(normPlatform);
         if (existing != null && "RUNNING".equals(existing.state)) {

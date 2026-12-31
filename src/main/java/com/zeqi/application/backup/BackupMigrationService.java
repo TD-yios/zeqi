@@ -27,12 +27,14 @@ import com.zeqi.worker.service.LiepinJobService;
 import com.zeqi.worker.service.ZhilianJobService;
 import com.zeqi.worker.wpin.WpinMonitorScheduler;
 import com.zaxxer.hikari.HikariDataSource;
+import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.info.BuildProperties;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.sqlite.SQLiteConnection;
 import org.sqlite.SQLiteErrorCode;
@@ -41,6 +43,7 @@ import javax.sql.DataSource;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
@@ -58,6 +61,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -65,6 +69,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Supplier;
 import java.util.stream.Stream;
@@ -118,14 +123,24 @@ public class BackupMigrationService {
     private final ReentrantLock restoreLock = new ReentrantLock();
     /** 恢复成功后保持冻结待重启标记，刷新页面后仍可通过 /overview 清晰提示用户重启 */
     private volatile boolean restoreCompletedPendingRestart = false;
+    /** 自动回滚未能完整完成时保持维护冻结并记录首个完好回滚包路径，防止后台继续写脏同时允许用户直接重传回滚包自救 */
+    private volatile String rollbackIncompleteBackupPath = null;
     /** 轻量单槽位预检暂存：每次新上传预检自动替换并清理上一份临时目录，避免堆积磁盘 */
     private final Object stagedSlotLock = new Object();
     private StagedInspection activeStagedInspection;
 
+    /** 仅用于单测注入「SQLite restore() 已成功写回、后置 integrity_check 执行前」异常以验证精准回滚 */
+    volatile Runnable afterRawDbRestoreBeforeCheckHookForTest;
     /** 仅用于单测注入「库替换后、目录切换前失败」以验证自动回滚闭环 */
     volatile Runnable afterDbRestoreHookForTest;
-    /** 仅用于单测注入「回滚阶段也失败」以验证 rolledBack=false 准确上报 */
+    /** 仅用于单测注入「回滚阶段也失败」以验证 rolledBack=false 准确上报与冻结保持 */
     volatile Runnable beforeRollbackDbHookForTest;
+    /** 仅用于单测注入「导出拍完 DB 快照后、打包简历附件前」并发替换简历场景 */
+    volatile Runnable afterDbSnapshotBeforePackHookForTest;
+    /** 仅用于单测覆盖打包上限以验证超限拦截而无需写 256 MiB 物理文件 */
+    volatile BackupZipSupport.ZipLimits zipLimitsOverrideForTest;
+    /** 仅用于单测注入协调器以验证冻结保持行为 */
+    volatile PlatformMonitorCoordinator coordinatorOverrideForTest;
 
     public record ExportedZip(Path tempFile, String fileName, long sizeBytes, BackupManifest manifest) {}
 
@@ -252,17 +267,23 @@ public class BackupMigrationService {
                 .totalEstimatedBytes(totalBytes)
                 .busyReason(resolveBusyReason())
                 .restartRequiredPending(restoreCompletedPendingRestart)
+                .rollbackIncompletePendingRecovery(rollbackIncompleteBackupPath != null)
+                .rollbackIncompleteBackupPath(rollbackIncompleteBackupPath)
                 .recentRollbackBackups(listRecentRollbackBackups(backupDir))
                 .build();
     }
 
     /**
      * 导出完整迁徙包至临时 ZIP 文件（调用方流式输出后在 finally 中删除 {@link ExportedZip#tempFile()}）。
-     * 与恢复互斥，防止恢复执行期间或恢复待重启窗口导出半态数据。
+     * 与恢复互斥，防止恢复执行期间或恢复待重启/回滚异常窗口导出半态数据。
      */
     public ExportedZip exportBackup(boolean includeSecrets) throws IOException {
         if (restoreCompletedPendingRestart) {
             throw new BusyTaskException("数据已恢复完成，请先重启择栖应用刷新内存配置后再导出备份");
+        }
+        if (rollbackIncompleteBackupPath != null) {
+            throw new BusyTaskException("上次恢复自动回滚未完整完成，当前已冻结保护数据；请先使用回滚副本（"
+                    + rollbackIncompleteBackupPath + "）完成恢复后再导出");
         }
         if (!restoreLock.tryLock()) {
             throw new BusyTaskException("当前正在执行备份预检或数据恢复，请稍候再导出");
@@ -270,6 +291,10 @@ public class BackupMigrationService {
         try {
             if (restoreCompletedPendingRestart) {
                 throw new BusyTaskException("数据已恢复完成，请先重启择栖应用刷新内存配置后再导出备份");
+            }
+            if (rollbackIncompleteBackupPath != null) {
+                throw new BusyTaskException("上次恢复自动回滚未完整完成，当前已冻结保护数据；请先使用回滚副本（"
+                        + rollbackIncompleteBackupPath + "）完成恢复后再导出");
             }
             Path stagingRoot = resolveStagingRoot();
             Files.createDirectories(stagingRoot);
@@ -404,6 +429,23 @@ public class BackupMigrationService {
     }
 
     /**
+     * 取消并立即清理指定预检令牌对应的暂存解压目录（防止 NAS 长期留存可读简历与含密钥快照）。
+     */
+    public boolean cancelStagedInspection(String inspectToken) {
+        if (inspectToken == null || inspectToken.isBlank()) {
+            return false;
+        }
+        if (!restoreLock.tryLock()) {
+            return false;
+        }
+        try {
+            return clearStagedInspectionIfMatches(inspectToken.trim());
+        } finally {
+            restoreLock.unlock();
+        }
+    }
+
+    /**
      * 第 2 步（确认恢复）：校验预检令牌、冻结并发任务、自动留存本机完整回滚包、原子切换库与附件目录；
      * 任一步异常即自动回滚至恢复前状态，绝不损坏原库。
      */
@@ -411,20 +453,20 @@ public class BackupMigrationService {
         if (inspectToken == null || inspectToken.isBlank()) {
             throw new IllegalArgumentException("缺少有效的预检令牌，请先上传并校验备份包");
         }
-        evictExpiredInspections();
         if (!restoreLock.tryLock()) {
             throw new BusyTaskException("已有备份或恢复任务正在执行中，请稍候再试");
         }
 
         boolean frozen = false;
-        boolean keepFrozenAfterSuccess = false;
-        PlatformMonitorCoordinator coordinator = monitorCoordinatorProvider != null
-                ? monitorCoordinatorProvider.getIfAvailable()
-                : null;
+        boolean recoveringFromIncompleteRollback = (rollbackIncompleteBackupPath != null);
+        boolean keepFrozen = recoveringFromIncompleteRollback;
+        PlatformMonitorCoordinator coordinator = resolveCoordinator();
         StagedInspection staged = null;
         Path rollbackTempDir = null;
+        Path rollbackTempZip = null;
 
         try {
+            evictExpiredInspections();
             if (restoreCompletedPendingRestart) {
                 throw new BusyTaskException("数据已恢复完成，当前后台任务已冻结，请先重启择栖应用后再操作");
             }
@@ -434,27 +476,34 @@ public class BackupMigrationService {
             }
 
             if (coordinator != null) {
-                if (!coordinator.tryFreezeMaintenance()) {
-                    throw new BusyTaskException("当前有招聘平台采集、投递或 AI 分析任务正在执行，请等待完成后再恢复备份");
+                if (recoveringFromIncompleteRollback && coordinator.isMaintenanceFrozen()) {
+                    frozen = true;
+                } else {
+                    if (!coordinator.tryFreezeMaintenance()) {
+                        throw new BusyTaskException("当前有招聘平台采集、投递或 AI 分析任务正在执行，请等待完成后再恢复备份");
+                    }
+                    frozen = true;
                 }
-                frozen = true;
             }
             String busy = resolveBusyReason();
             if (busy != null) {
                 throw new BusyTaskException(busy);
             }
 
-            // 1. 先完整热备当前本地数据作为可回滚副本（含全部原配置密钥与本机路径，防止恢复后反悔丢数据）
+            // 1. 先完整热备当前本地数据作为可回滚副本（先写入同目录隐藏 .tmp，校验大小通过后再原子改名为正式 .zip，防止中断留下残缺包）
             Path backupsDir = resolveBackupsDir();
             Files.createDirectories(backupsDir);
             String ts = LocalDateTime.ofInstant(clock.instant(), ZoneId.systemDefault()).format(TS_FMT);
             String rollbackFileName = ROLLBACK_PREFIX + ts + "-" + UUID.randomUUID().toString().substring(0, 8) + ".zip";
             Path rollbackZip = backupsDir.resolve(rollbackFileName);
+            rollbackTempZip = backupsDir.resolve("." + rollbackFileName + ".tmp");
             rollbackTempDir = Files.createTempDirectory(resolveStagingRoot(), "rollback-work-");
 
             Path rollbackLiveDbSnapshot = rollbackTempDir.resolve("live-pre-restore.db");
             snapshotLiveDatabase(rollbackLiveDbSnapshot);
-            buildBackupBundleIntoZipWithSnapshot(rollbackLiveDbSnapshot, rollbackTempDir, rollbackZip, true, true);
+            buildBackupBundleIntoZipWithSnapshot(rollbackLiveDbSnapshot, rollbackTempDir, rollbackTempZip, true, true, false);
+            moveReplacingAtomically(rollbackTempZip, rollbackZip);
+            rollbackTempZip = null;
             rotateRollbackBackups(backupsDir);
             log.info("恢复前已自动创建本机热备回滚包: {}", rollbackZip);
 
@@ -462,11 +511,10 @@ public class BackupMigrationService {
             Path stagedDb = staged.bundle().extractedFiles().get(BackupModels.DB_ENTRY);
             String opTag = UUID.randomUUID().toString().substring(0, 8);
             Map<Path, Path> swappedOldDirs = new LinkedHashMap<>();
-            boolean dbRestored = false;
+            AtomicBoolean dbRestored = new AtomicBoolean(false);
 
             try {
-                restoreLiveDatabaseFromSnapshot(stagedDb);
-                dbRestored = true;
+                restoreLiveDatabaseFromSnapshot(stagedDb, dbRestored);
 
                 Runnable hook = this.afterDbRestoreHookForTest;
                 if (hook != null) {
@@ -501,7 +549,8 @@ public class BackupMigrationService {
                 }
 
                 clearStagedInspectionIfMatches(staged.token());
-                keepFrozenAfterSuccess = true;
+                rollbackIncompleteBackupPath = null;
+                keepFrozen = true;
                 restoreCompletedPendingRestart = true;
 
                 String restoredVer = staged.bundle().manifest().getAppVersion();
@@ -531,14 +580,15 @@ public class BackupMigrationService {
             } catch (Exception restoreEx) {
                 log.error("恢复迁徙包过程中发生异常，正在自动回滚原库与原数据目录: {}", restoreEx.getMessage(), restoreEx);
                 boolean dirsRolledBack = rollbackDirectories(swappedOldDirs);
-                boolean dbRolledBack = !dbRestored;
-                if (dbRestored) {
+                boolean dbMutated = dbRestored.get();
+                boolean dbRolledBack = !dbMutated;
+                if (dbMutated) {
                     try {
                         Runnable rbHook = this.beforeRollbackDbHookForTest;
                         if (rbHook != null) {
                             rbHook.run();
                         }
-                        restoreLiveDatabaseFromSnapshot(rollbackLiveDbSnapshot);
+                        restoreLiveDatabaseFromSnapshot(rollbackLiveDbSnapshot, null);
                         dbRolledBack = true;
                         log.info("已成功将活跃 SQLite 数据库自动回滚至恢复前快照");
                     } catch (Exception rbEx) {
@@ -548,16 +598,32 @@ public class BackupMigrationService {
                 }
                 boolean fullyRolledBack = dirsRolledBack && dbRolledBack;
                 String rollbackRelPath = formatRelativeToDataRoot(rollbackZip);
+                String recoveryGuidePath = rollbackIncompleteBackupPath != null ? rollbackIncompleteBackupPath : rollbackRelPath;
+                if (!fullyRolledBack) {
+                    keepFrozen = true;
+                    if (rollbackIncompleteBackupPath == null) {
+                        rollbackIncompleteBackupPath = rollbackRelPath;
+                    }
+                } else if (recoveringFromIncompleteRollback) {
+                    keepFrozen = true;
+                }
                 String errorMsg = fullyRolledBack
                         ? "恢复失败，已自动回滚保留原有数据（本机回滚副本：" + rollbackRelPath + "）。失败原因：" + restoreEx.getMessage()
-                        : "恢复失败且自动回滚未能完整完成，请勿继续写入数据，立即使用恢复前自动留存的完整回滚副本（"
-                                + rollbackRelPath + "）手动恢复。失败原因：" + restoreEx.getMessage();
+                        : "恢复失败且自动回滚未能完整完成，后台采集、投递与 AI 任务已保持冻结以防继续写入脏数据。"
+                                + "请直接在本页重新选择恢复前自动留存的完整回滚副本（" + recoveryGuidePath
+                                + "）校验并恢复，或先停止应用再按该回滚包手动恢复。失败原因：" + restoreEx.getMessage();
                 throw new RestoreFailedAndRolledBackException(errorMsg, restoreEx, fullyRolledBack);
             }
         } finally {
+            if (rollbackTempZip != null) {
+                try {
+                    Files.deleteIfExists(rollbackTempZip);
+                } catch (IOException ignored) {
+                }
+            }
             deleteDirectoryQuietly(rollbackTempDir);
-            // 恢复成功后保持维护冻结态直到用户重启（防内存旧配置写脏新库）；仅在失败回滚或前置拒绝时解冻并恢复 AI 调度
-            if (frozen && !keepFrozenAfterSuccess) {
+            // 仅在未开始替换或确认全部回滚成功（且原本不处于回滚异常冻结态）时解冻并恢复 AI 调度；回滚不完整或恢复成功待重启时必须保持维护冻结
+            if (frozen && !keepFrozen && coordinator != null) {
                 coordinator.unfreezeMaintenance();
                 JobAnalysisQueueService queue = aiQueueServiceProvider != null
                         ? aiQueueServiceProvider.getIfAvailable()
@@ -574,16 +640,46 @@ public class BackupMigrationService {
         }
     }
 
+    /** 启动时清理异常关机/崩溃可能遗留的暂存解压目录，防止 NAS/桌面长期保留可读快照。 */
+    @PostConstruct
+    public void cleanupOrphanedStagingOnStartup() {
+        deleteDirectoryQuietly(resolveStagingRoot());
+    }
+
+    /** 复用 Spring 定时调度每 5 分钟非阻塞清理已过期的预检暂存目录（用户关闭网页未点取消时自动回收磁盘与敏感副本）。 */
+    @Scheduled(fixedDelay = 300_000, initialDelay = 300_000)
+    public void cleanupExpiredStagingPeriodically() {
+        if (!restoreLock.tryLock()) {
+            return;
+        }
+        try {
+            evictExpiredInspections();
+        } finally {
+            restoreLock.unlock();
+        }
+    }
+
     @PreDestroy
     public void cleanupOnShutdown() {
         replaceStagedInspection(null);
         deleteDirectoryQuietly(resolveStagingRoot());
     }
 
+    private PlatformMonitorCoordinator resolveCoordinator() {
+        if (coordinatorOverrideForTest != null) {
+            return coordinatorOverrideForTest;
+        }
+        return monitorCoordinatorProvider != null ? monitorCoordinatorProvider.getIfAvailable() : null;
+    }
+
     private BackupManifest buildBackupBundleIntoZip(Path workDir, Path outputZip, boolean includeSecrets) throws IOException {
         Path rawSnapshot = workDir.resolve("zeqi-snapshot.db");
         snapshotLiveDatabase(rawSnapshot);
-        return buildBackupBundleIntoZipWithSnapshot(rawSnapshot, workDir, outputZip, includeSecrets, false);
+        Runnable hook = this.afterDbSnapshotBeforePackHookForTest;
+        if (hook != null) {
+            hook.run();
+        }
+        return buildBackupBundleIntoZipWithSnapshot(rawSnapshot, workDir, outputZip, includeSecrets, false, true);
     }
 
     private BackupManifest buildBackupBundleIntoZipWithSnapshot(
@@ -591,7 +687,8 @@ public class BackupMigrationService {
             Path workDir,
             Path outputZip,
             boolean includeSecrets,
-            boolean preserveMachineLocalPaths
+            boolean preserveMachineLocalPaths,
+            boolean verifyResumeConsistency
     ) throws IOException {
         Path dbCopyForPack = workDir.resolve("pack-zeqi.db");
         Files.copy(rawSnapshot, dbCopyForPack, StandardCopyOption.REPLACE_EXISTING);
@@ -602,6 +699,10 @@ public class BackupMigrationService {
                 preserveMachineLocalPaths,
                 resolveChannelSecretFieldsByType()
         );
+
+        Map<String, String> expectedResumeHashes = verifyResumeConsistency
+                ? BackupDatabaseSanitizer.readExpectedResumeFileHashes(dbCopyForPack)
+                : Map.of();
 
         List<StagedSourceFile> files = new ArrayList<>();
         files.add(new StagedSourceFile(BackupModels.DB_ENTRY, dbCopyForPack));
@@ -619,7 +720,26 @@ public class BackupMigrationService {
                 .sanitizedSummary(sanitized)
                 .build();
 
-        return BackupZipSupport.writeBundleZip(outputZip, manifest, files);
+        BackupManifest written = BackupZipSupport.writeBundleZip(outputZip, manifest, files, zipLimitsOverrideForTest);
+        if (verifyResumeConsistency && !expectedResumeHashes.isEmpty()) {
+            Map<String, String> packedHashes = new HashMap<>();
+            if (written.getFiles() != null) {
+                for (BackupModels.ManifestFileEntry entry : written.getFiles()) {
+                    if (entry != null && entry.getPath() != null && entry.getSha256() != null) {
+                        packedHashes.put(entry.getPath(), entry.getSha256().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+            for (Map.Entry<String, String> expected : expectedResumeHashes.entrySet()) {
+                String actual = packedHashes.get(expected.getKey());
+                if (actual == null || !expected.getValue().equals(actual)) {
+                    Files.deleteIfExists(outputZip);
+                    throw new BusyTaskException("导出期间检测到简历原件发生变更（" + expected.getKey()
+                            + " 与数据库快照摘要不一致），已中止本次导出以确保一致性，请稍后重试");
+                }
+            }
+        }
+        return written;
     }
 
     /**
@@ -650,10 +770,12 @@ public class BackupMigrationService {
      * 通过 {@link SQLiteConnection#getDatabase()}{@code .restore(...)} 直接调用 SQLite 在线备份 API 将校验通过的快照原子写回活跃库：
      * <ul>
      *     <li>绕过 {@code ExtendedCommand$RestoreCommand} 按空白切分参数的正则限制，完美兼容 macOS {@code Application Support} 等含空格/中文路径；</li>
-     *     <li>显式指定 {@code sleepTimeMillis=100, nTimeouts=50, pagesPerStep=100} 锁等待策略，并持有 {@link ScoringWriteLock#LOCK} 防止并发写库冲突。</li>
+     *     <li>显式指定 {@code sleepTimeMillis=100, nTimeouts=50, pagesPerStep=100} 锁等待策略，并持有 {@link ScoringWriteLock#LOCK} 防止并发写库冲突；</li>
+     *     <li>仅在 {@code restore(...)} 返回 {@code SQLITE_OK} 的瞬间立即置位 {@code dbMutated}，随后再执行 {@code PRAGMA integrity_check} 与 WAL 设置，
+     *         确保后置校验失败时必定触发回滚，而 {@code restore()} 本身未成功时不触发多余回滚。</li>
      * </ul>
      */
-    private void restoreLiveDatabaseFromSnapshot(Path snapshotDb) throws IOException {
+    private void restoreLiveDatabaseFromSnapshot(Path snapshotDb, AtomicBoolean dbMutated) throws IOException {
         if (!Files.isRegularFile(snapshotDb)) {
             throw new IOException("待恢复数据库快照不存在");
         }
@@ -670,6 +792,16 @@ public class BackupMigrationService {
                 if (rc != SQLiteErrorCode.SQLITE_OK.code) {
                     throw new IOException("SQLite 在线恢复返回非成功状态码（code=" + rc + "）");
                 }
+                if (dbMutated != null) {
+                    dbMutated.set(true);
+                }
+                ScoringWriteLock.markDataMutated();
+                if (dbMutated != null) {
+                    Runnable postRawHook = this.afterRawDbRestoreBeforeCheckHookForTest;
+                    if (postRawHook != null) {
+                        postRawHook.run();
+                    }
+                }
                 try (Statement stmt = conn.createStatement()) {
                     try (ResultSet rs = stmt.executeQuery("PRAGMA integrity_check")) {
                         if (!rs.next() || !"ok".equalsIgnoreCase(rs.getString(1))) {
@@ -683,7 +815,6 @@ public class BackupMigrationService {
                         // 某些只读/内存测试库可能忽略 WAL 设置
                     }
                 }
-                ScoringWriteLock.markDataMutated();
             } catch (SQLException e) {
                 throw new IOException("写回恢复数据库失败: " + e.getMessage(), e);
             } finally {
@@ -691,6 +822,14 @@ public class BackupMigrationService {
             }
         } finally {
             ScoringWriteLock.LOCK.unlock();
+        }
+    }
+
+    private static void moveReplacingAtomically(Path source, Path target) throws IOException {
+        try {
+            Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException e) {
+            Files.move(source, target, StandardCopyOption.REPLACE_EXISTING);
         }
     }
 
@@ -734,7 +873,7 @@ public class BackupMigrationService {
                 }
                 Path dest = BackupZipSupport.resolveInside(incomingDir, rel);
                 Files.createDirectories(dest.getParent());
-                Files.copy(entry.getValue(), dest, StandardCopyOption.REPLACE_EXISTING);
+                Files.copy(entry.getValue(), dest);
             }
 
             Path oldBackupDir = (parent != null ? parent : normalizedTarget)
@@ -782,9 +921,7 @@ public class BackupMigrationService {
         if (busyReasonOverride != null) {
             return busyReasonOverride.get();
         }
-        PlatformMonitorCoordinator coordinator = monitorCoordinatorProvider != null
-                ? monitorCoordinatorProvider.getIfAvailable()
-                : null;
+        PlatformMonitorCoordinator coordinator = resolveCoordinator();
         if (coordinator != null && coordinator.hasDeliveries()) {
             return "仍有投递在排队或核对结果，请等待收尾后再恢复备份";
         }
@@ -1041,7 +1178,7 @@ public class BackupMigrationService {
         return matched;
     }
 
-    private void clearStagedInspectionIfMatches(String token) {
+    private boolean clearStagedInspectionIfMatches(String token) {
         StagedInspection removed = null;
         synchronized (stagedSlotLock) {
             if (activeStagedInspection != null && activeStagedInspection.token().equals(token)) {
@@ -1051,7 +1188,9 @@ public class BackupMigrationService {
         }
         if (removed != null) {
             deleteDirectoryQuietly(removed.stagingDir());
+            return true;
         }
+        return false;
     }
 
     private static void copyBounded(InputStream in, Path target, long maxBytes) throws IOException {

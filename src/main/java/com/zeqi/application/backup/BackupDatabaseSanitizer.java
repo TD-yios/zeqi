@@ -18,6 +18,7 @@ import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -230,6 +231,60 @@ final class BackupDatabaseSanitizer {
         }
     }
 
+    private static final Pattern SHA256_HEX_PATTERN = Pattern.compile("^[0-9a-fA-F]{64}$");
+
+    /**
+     * 读取快照库中声明了本地原件路径与 64 位 SHA-256 的简历记录（排除平台在线同步简历），
+     * 供导出打包后核对数据库快照与磁盘简历原件一致性，避免并发替换简历导致时间点错配。
+     */
+    static Map<String, String> readExpectedResumeFileHashes(Path dbSnapshotFile) throws IOException {
+        Map<String, String> expected = new HashMap<>();
+        if (dbSnapshotFile == null || !Files.isRegularFile(dbSnapshotFile)) {
+            return expected;
+        }
+        String url = "jdbc:sqlite:" + dbSnapshotFile.toAbsolutePath().normalize().toString().replace('\\', '/');
+        SQLiteConfig readOnlyConfig = new SQLiteConfig();
+        readOnlyConfig.setReadOnly(true);
+        try (Connection conn = DriverManager.getConnection(url, readOnlyConfig.toProperties());
+             Statement stmt = conn.createStatement()) {
+            Set<String> tables = listTables(stmt);
+            if (!tables.contains("user_resume")) {
+                return expected;
+            }
+            Set<String> cols = listColumns(stmt, "user_resume");
+            if (!cols.contains("relative_path") || !cols.contains("file_sha256")) {
+                return expected;
+            }
+            boolean hasPlatformSync = cols.contains("platform_sync_source");
+            String sql = hasPlatformSync
+                    ? "SELECT relative_path, file_sha256, platform_sync_source FROM user_resume"
+                    : "SELECT relative_path, file_sha256, NULL FROM user_resume";
+            try (ResultSet rs = stmt.executeQuery(sql)) {
+                while (rs.next()) {
+                    String syncSrc = rs.getString(3);
+                    if (syncSrc != null && !syncSrc.isBlank()) {
+                        continue;
+                    }
+                    String rel = rs.getString(1);
+                    String sha = rs.getString(2);
+                    if (rel == null || rel.isBlank() || sha == null || !SHA256_HEX_PATTERN.matcher(sha.trim()).matches()) {
+                        continue;
+                    }
+                    String normRel = rel.trim().replace('\\', '/');
+                    while (normRel.startsWith("/")) {
+                        normRel = normRel.substring(1);
+                    }
+                    if (!normRel.isBlank()) {
+                        expected.put("resumes/" + normRel, sha.trim().toLowerCase(Locale.ROOT));
+                    }
+                }
+            }
+        } catch (SQLException e) {
+            throw new IOException("读取简历摘要快照失败: " + e.getMessage(), e);
+        }
+        return expected;
+    }
+
     static String stripProxyCredentials(String rawProxyUrl) {
         if (rawProxyUrl == null || rawProxyUrl.isBlank()) {
             return rawProxyUrl;
@@ -238,20 +293,33 @@ final class BackupDatabaseSanitizer {
         if (!trimmed.contains("@")) {
             return trimmed;
         }
-        try {
-            String candidate = trimmed.contains("://") ? trimmed : ("http://" + trimmed);
-            URI uri = URI.create(candidate);
-            if (uri.getRawUserInfo() == null) {
-                return trimmed;
+        int schemeEnd = trimmed.indexOf("://");
+        String afterScheme = schemeEnd >= 0 ? trimmed.substring(schemeEnd + 3) : trimmed;
+        int authEnd = afterScheme.length();
+        for (int i = 0; i < afterScheme.length(); i++) {
+            char ch = afterScheme.charAt(i);
+            if (ch == '/' || ch == '?' || ch == '#') {
+                authEnd = i;
+                break;
             }
-            String scheme = trimmed.contains("://") ? (uri.getScheme() + "://") : "";
+        }
+        String authority = afterScheme.substring(0, authEnd);
+        if (!authority.contains("@")) {
+            return trimmed;
+        }
+        try {
+            String candidate = schemeEnd >= 0 ? trimmed : ("http://" + trimmed);
+            URI uri = URI.create(candidate);
             String host = uri.getHost();
-            if (host == null || host.isBlank()) {
+            if (uri.getRawUserInfo() == null || host == null || host.isBlank()) {
+                // 密码含未编码 @ 时 Java URI 会将 authority 解析为 registry-based 并返回空的 rawUserInfo，宁可清空也不外泄明文密码
                 return "";
             }
+            String scheme = schemeEnd >= 0 ? (uri.getScheme() + "://") : "";
             String portPart = uri.getPort() > 0 ? (":" + uri.getPort()) : "";
             String pathPart = uri.getRawPath() != null ? uri.getRawPath() : "";
-            return scheme + host + portPart + pathPart;
+            String queryPart = uri.getRawQuery() != null ? ("?" + uri.getRawQuery()) : "";
+            return scheme + host + portPart + pathPart + queryPart;
         } catch (IllegalArgumentException e) {
             // 无法安全解析但含 @ 凭据形态，宁可清空也不外泄密码
             return "";
@@ -504,6 +572,19 @@ final class BackupDatabaseSanitizer {
             }
         }
         return tables;
+    }
+
+    private static Set<String> listColumns(Statement stmt, String table) throws SQLException {
+        Set<String> cols = new HashSet<>();
+        try (ResultSet rs = stmt.executeQuery("PRAGMA table_info(\"" + table.replace("\"", "\"\"") + "\")")) {
+            while (rs.next()) {
+                String name = rs.getString("name");
+                if (name != null) {
+                    cols.add(name.toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return cols;
     }
 
     private static void assertIntegrityOk(Statement stmt, String errorPrefix) throws SQLException, IOException {

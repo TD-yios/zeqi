@@ -118,3 +118,74 @@ test('downloadBackupArchive sends X-ZeQi-Request header and defers URL.revokeObj
   scheduled[0].fn()
   assert.deepEqual(revoked, ['blob:zeqi-test-url'])
 })
+
+test('downloadBackupArchive rejects HTTP 200 HTML login page from reverse proxy without triggering download (R7)', async () => {
+  let clicked = false
+  const exports = {}
+  runInNewContext(outputText, {
+    exports,
+    fetch: async () =>
+      new Response('<html><body>Please sign in</body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html; charset=utf-8' },
+      }),
+    Response,
+    URL: {
+      createObjectURL: () => 'blob:should-not-happen',
+      revokeObjectURL: () => {},
+    },
+    document: {
+      createElement: () => ({
+        click() {
+          clicked = true
+        },
+        remove() {},
+      }),
+      body: { appendChild() {} },
+    },
+    require: (name) => (name === '@/lib/api' ? { API_BASE: 'http://127.0.0.1:9527' } : {}),
+  })
+
+  await assert.rejects(
+    () => exports.downloadBackupArchive(false),
+    /登录|反向代理/
+  )
+  assert.equal(clicked, false, 'HTML 响应绝不可触发伪造 ZIP 下载')
+})
+
+test('downloadBackupArchive rejects non-ZIP binary payload even without text/html header (R7)', async () => {
+  let clicked = false
+  const exports = {}
+  runInNewContext(outputText, {
+    exports,
+    fetch: async () =>
+      new Response(new Blob(['NOT_A_ZIP_FILE_CONTENT']), {
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+      }),
+    Response,
+    URL: { createObjectURL: () => 'blob:no', revokeObjectURL: () => {} },
+    document: {
+      createElement: () => ({ click() { clicked = true }, remove() {} }),
+      body: { appendChild() {} },
+    },
+    require: (name) => (name === '@/lib/api' ? { API_BASE: 'http://127.0.0.1:9527' } : {}),
+  })
+
+  await assert.rejects(() => exports.downloadBackupArchive(false), /有效的 ZIP/)
+  assert.equal(clicked, false)
+})
+
+test('cancelBackupInspection posts inspectToken with X-ZeQi-Request header (R3)', async () => {
+  const calls = []
+  const mod = loadBackupModule(async (url, init) => {
+    calls.push({ url, init })
+    return new Response(JSON.stringify({ success: true, cleared: true }), { status: 200 })
+  })
+  await mod.cancelBackupInspection('tok-cancel-1')
+  assert.equal(calls.length, 1)
+  assert.ok(calls[0].url.endsWith('/api/backup/inspect/cancel'))
+  assert.equal(calls[0].init.method, 'POST')
+  assert.equal(calls[0].init.headers['X-ZeQi-Request'], '1')
+  assert.deepEqual(JSON.parse(calls[0].init.body), { inspectToken: 'tok-cancel-1' })
+})

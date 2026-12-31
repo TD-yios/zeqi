@@ -19,6 +19,8 @@ export interface BackupOverviewDto {
   totalEstimatedBytes: number
   busyReason: string | null
   restartRequiredPending?: boolean
+  rollbackIncompletePendingRecovery?: boolean
+  rollbackIncompleteBackupPath?: string | null
   recentRollbackBackups: RollbackBackupSummary[]
 }
 
@@ -101,7 +103,26 @@ export async function downloadBackupArchive(includeSecrets: boolean): Promise<{ 
     const err = await res.json().catch(() => null)
     throw new Error(err?.message || `导出备份包失败（HTTP ${res.status}）`)
   }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase()
+  if (contentType.includes('text/html')) {
+    throw new Error('登录状态可能已失效或被反向代理拦截，请刷新页面重新登录后再导出备份')
+  }
+  if (contentType.includes('application/json')) {
+    const err = await res.json().catch(() => null)
+    throw new Error(err?.message || '导出备份包失败，服务端返回了非压缩包响应')
+  }
   const blob = await res.blob()
+  if (blob.size < 4) {
+    throw new Error('导出的备份包为空或已截断，请刷新页面确认登录后重试')
+  }
+  const headerBytes = new Uint8Array(await blob.slice(0, 4).arrayBuffer())
+  const isZipMagic =
+    headerBytes[0] === 0x50 &&
+    headerBytes[1] === 0x4b &&
+    (headerBytes[2] === 0x03 || headerBytes[2] === 0x05 || headerBytes[2] === 0x07)
+  if (!isZipMagic) {
+    throw new Error('服务端返回的不是有效的 ZIP 备份包（可能被反向代理登录页拦截），请刷新页面重新登录后重试')
+  }
   const disposition = res.headers.get('content-disposition') || ''
   let fileName = `zeqi-backup${includeSecrets ? '-with-secrets' : ''}.zip`
   const utf8Match = disposition.match(/filename\*=UTF-8''([^;\s]+)/i)
@@ -145,6 +166,19 @@ export async function inspectBackupArchive(file: File): Promise<RestoreInspectDt
     throw new Error(data?.message || `备份包校验未通过（HTTP ${res.status}）`)
   }
   return data as RestoreInspectDto
+}
+
+export async function cancelBackupInspection(inspectToken: string): Promise<void> {
+  if (!inspectToken) return
+  await fetch(`${API_BASE}/api/backup/inspect/cancel`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-ZeQi-Request': '1',
+    },
+    body: JSON.stringify({ inspectToken }),
+    cache: 'no-store',
+  }).catch(() => undefined)
 }
 
 export async function applyBackupRestore(inspectToken: string): Promise<RestoreApplyDto> {

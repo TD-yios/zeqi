@@ -95,6 +95,12 @@ public class NotificationRhythmService {
 
     @Autowired(required = false)
     private ObjectProvider<PlatformMonitorPluginRegistry> monitorPlugins;
+    @Autowired(required = false)
+    private com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator;
+
+    public void setMonitorCoordinatorForTesting(com.zeqi.worker.scheduler.PlatformMonitorCoordinator monitorCoordinator) {
+        this.monitorCoordinator = monitorCoordinator;
+    }
 
     public void setCommSnapshotMapperForTesting(PlatformCommSnapshotMapper commSnapshotMapper) {
         this.commSnapshotMapper = commSnapshotMapper;
@@ -478,6 +484,9 @@ public class NotificationRhythmService {
 
     @Scheduled(fixedDelay = 30_000, initialDelay = 45_000)
     public void tickDailyDigest() {
+        if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) {
+            return;
+        }
         NotificationPolicyDto policy = dispatchService.getPolicy();
         if (!policy.isEnabled() || !policy.isDigestEnabled()
                 || dueDigestSlots(LocalDateTime.now(), policy).isEmpty()
@@ -485,6 +494,9 @@ public class NotificationRhythmService {
 
         Thread.startVirtualThread(() -> {
             try {
+                if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) {
+                    return;
+                }
                 processScheduledDigestTick(LocalDateTime.now());
             } catch (Exception e) {
                 log.warn("每日简报定时发送失败: {}", e.getClass().getSimpleName());
@@ -495,6 +507,9 @@ public class NotificationRhythmService {
     }
 
     public DispatchSummary processScheduledDigestTick(LocalDateTime now) {
+        if (monitorCoordinator != null && monitorCoordinator.isMaintenanceFrozen()) {
+            return null;
+        }
         NotificationPolicyDto policy = dispatchService.getPolicy();
         if (!policy.isEnabled() || !policy.isDigestEnabled()) {
             return null;
