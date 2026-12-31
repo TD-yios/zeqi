@@ -411,6 +411,25 @@ public class JobTrackService {
         return createTrackInternal(req, null);
     }
 
+    /** 档案派生仅带入求职意向，不把自评或日薪数字写进月薪、技能或自动打招呼配置。 */
+    public JobTrackDto createPlannedTrack(String name, List<String> natures, Integer minK, Integer maxK) {
+        return createTrackInternal(CreateJobTrackRequest.builder().name(name).autoGreet(false)
+                .enabled(false).applyResumeDraft(false).build(), seed -> {
+            seed.setPreferredJobNatures(new ArrayList<>(natures));
+            seed.setJobType(JobNatureClassifier.toLegacyBossJobTypeLabel(natures));
+            // 主方向月薪底线不应否决日薪实习或新方向目标区间内的岗位。
+            Integer floor = seed.getHardFloorSalaryK();
+            Integer target = minK != null ? minK : maxK;
+            if (JobNatureClassifier.includesIntern(natures) || (floor != null && target != null && floor > target)) {
+                seed.setHardFloorSalaryK(null);
+            }
+            if (!JobNatureClassifier.isPureIntern(seed)) {
+                seed.setExpectedSalaryMinK(minK);
+                seed.setExpectedSalaryMaxK(maxK);
+            }
+        });
+    }
+
     private JobTrackDto createTrackInternal(CreateJobTrackRequest req, Consumer<PreferenceProfileDto> profileCustomizer) {
         if (req == null) throw new IllegalArgumentException("创建求职岗位参数不能为空");
         String cleanName = sanitizeName(req.getName());

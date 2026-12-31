@@ -148,6 +148,20 @@ public class UserResumeService {
     @Lazy
     private PreScreenScoringService preScreenScoringService;
 
+    @Lazy
+    @Autowired(required = false)
+    private com.zeqi.application.career.AgentMemoryService careerMemory;
+
+    private void offerCareerCandidates(UserResumeEntity master, ParsedResumeDraftDto draft) {
+        if (careerMemory == null || master == null || ResumeModels.KIND_TAILORED.equalsIgnoreCase(master.getResumeKind())) return;
+        try {
+            careerMemory.onMasterParsed(master.getId(), draft);
+        } catch (RuntimeException e) {
+            // 原件已落盘，不把可单独重试的素材整理失败误报为上传失败。
+            log.warn("简历已保存，可在职业档案重新整理素材 (id={}, reason={})", master.getId(), e.getClass().getSimpleName());
+        }
+    }
+
     private ResumeParserService.LlmCaller llmCallerOverrideForTesting;
     private volatile Clock clock = Clock.systemDefaultZone();
     private final java.util.concurrent.atomic.AtomicReference<PendingReview> pendingReview =
@@ -516,6 +530,7 @@ public class UserResumeService {
             );
 
             Long activeProfileResumeId = getCurrentProfileActiveResumeId();
+            offerCareerCandidates(savedEntity, draft);
             ResumeSummaryDto summaryDto = toSummaryDto(savedEntity, activeProfileResumeId);
             log.info("已上传并解析本地简历档案: id={}, ext={}, size={}, extraction={}, parseMode={}, masked={}",
                     savedEntity.getId(), savedEntity.getFileExt(), savedEntity.getFileSize(),
@@ -833,6 +848,7 @@ public class UserResumeService {
             }
 
             markRelatedAiReportsStaleOnResumeChange(updated.getId());
+            offerCareerCandidates(updated, draft);
             Long activeProfileResumeId = getCurrentProfileActiveResumeId();
             ResumeSummaryDto summaryDto = toSummaryDto(updated, activeProfileResumeId);
             log.info("已原地替换本地母版原件: id={}, ext={}, size={}, extraction={}, parseMode={}, imageRefreshed={}, staleImageCleared={}",
@@ -1444,6 +1460,7 @@ public class UserResumeService {
             boolean needLocalBaseline = existingSynced == null
                     || !canReusePlatformResume(existingSynced, sha256, false, identity, forceOverwrite);
             UserResumeEntity baselineEntity = existingSynced;
+            boolean localSaved = false;
             int staleAiMarked = 0;
 
             if (needLocalBaseline) {
@@ -1456,6 +1473,7 @@ public class UserResumeService {
                     return describeChangedPlatformResume(platform, localWrite.resume(), attachments, staleAiMarked, "在线简历同步");
                 }
                 baselineEntity = localWrite.resume();
+                localSaved = !localWrite.reused();
                 existedBefore = localWrite.existed();
                 if (localWrite.existed() && !localWrite.reused()) {
                     staleAiMarked = markRelatedAiReportsStaleOnResumeChange(baselineEntity.getId());
@@ -1502,6 +1520,7 @@ public class UserResumeService {
                 if (staleAiMarked > 0) {
                     msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
                 }
+                if (!aiWrite.reused()) offerCareerCandidates(saved, detail.draft());
                 log.info("平台 {} 在线简历两阶段同步完成: resumeId={}, parseMode={}, staleAiMarked={}",
                         platform, saved.getId(), saved.getParseMode(), staleAiMarked);
                 return new PlatformResumeSyncResult(
@@ -1530,6 +1549,7 @@ public class UserResumeService {
             if (staleAiMarked > 0) {
                 fallbackMsg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
             }
+            if (localSaved) offerCareerCandidates(current, fallbackDetail.draft());
             log.info("平台 {} 在线简历 AI 整理降级，已保留本机版: resumeId={}, staleAiMarked={}",
                     platform, baselineEntity.getId(), staleAiMarked);
             return new PlatformResumeSyncResult(
@@ -1564,6 +1584,7 @@ public class UserResumeService {
         if (staleAiMarked > 0) {
             msg += "，并已标记 " + staleAiMarked + " 份旧 AI 研判报告待刷新";
         }
+        if (!write.reused()) offerCareerCandidates(saved, detail.draft());
         log.info("平台 {} 在线简历同步完成: resumeId={}, parseMode={}, staleAiMarked={}",
                 platform, saved.getId(), saved.getParseMode(), staleAiMarked);
         return new PlatformResumeSyncResult(
@@ -3572,6 +3593,7 @@ public class UserResumeService {
                 }
         );
 
+        offerCareerCandidates(updated, draft);
         Long activeResumeId = getCurrentProfileActiveResumeId();
         return new UploadResumeResult(
                 toSummaryDto(updated, activeResumeId),

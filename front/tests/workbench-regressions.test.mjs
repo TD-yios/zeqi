@@ -6,7 +6,10 @@ import { after, before, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const chromiumPath = process.env.ZEQI_TEST_CHROMIUM
-const staticRoot = fileURLToPath(new URL('../../src/main/resources/dist', import.meta.url))
+// 也可直接验证本次静态导出，不必覆盖后端已嵌入的构建。
+const staticRoot = process.env.ZEQI_TEST_STATIC_ROOT
+  ? path.resolve(process.env.ZEQI_TEST_STATIC_ROOT)
+  : fileURLToPath(new URL('../../src/main/resources/dist', import.meta.url))
 const origin = 'http://zeqi.test'
 
 // Requires a copied frontend build and the existing Gradle Patchright driver.
@@ -172,6 +175,94 @@ describe('Workbench regressions in the embedded frontend', {
     unblockStop({ success: true })
     await (await stopResp).finished()
     assert.equal(await page.getByRole('dialog', { name: '画布 B' }).isVisible(), true)
+  })
+
+  function careerWorkspace() {
+    const profile = {
+      stageSummary: '门店运营', skillAssets: { strengths: '沟通', gaps: '' },
+      targetDirections: [{ name: 'HR', priority: 'PRIMARY', preferredJobNatures: ['SOCIAL'] }],
+      marketAnchor: [{ unit: 'MONTHLY_K', min: 8, max: 12 }], actionRoadmap: { nearTerm: '', longTerm: '' },
+    }
+    const current = { profile, version: 2, changeSummary: '更新方向', linkedTrackIds: [], lockedSections: [], updatedAt: '2026-12-22T10:00:00' }
+    return {
+      revision: 2, current, observedAt: '2026-12-22T11:00:00', tracks: [{ id: 2, name: 'hr' }], masters: [],
+      history: [{ ...current, version: 1, changeSummary: '旧版摘要' }],
+      snapshots: [{ id: 'point', summary: '保存的快照', itemCount: 1, createdAt: '2026-12-21T12:00:00' }],
+      entries: [{
+        id: 'store', title: '店长经历', category: 'CAREER_FACT', content: '排班', status: 'ACTIVE',
+        trackId: 99, locked: false, needsRecheck: true, updatedAt: current.updatedAt, ttlTier: 'PERMANENT',
+        factMeta: { factOrigin: 'USER_MANUAL', reuseScope: 'TRACK_ONLY', experienceAnchor: '门店' },
+      }],
+    }
+  }
+
+  test('M1 职业档案恢复默认取消、历史摘要和薪资隐私，以及编辑失败后取消', async t => {
+    const data = careerWorkspace()
+    const page = await openPage(t, '/assistant', path => {
+      if (path === '/api/career') return data
+      if (path === '/api/career/dossier') return { __raw: true, response: { status: 400, json: { message: '请核对薪资范围' } } }
+    })
+    const main = page.getByRole('main')
+    await main.getByRole('link', { name: '查看求职岗位' }).waitFor()
+    assert.equal(await main.getByRole('button', { name: '创建求职岗位' }).count(), 0)
+    await main.getByRole('button', { name: '历史版本' }).click()
+    await main.locator('summary').click()
+    await main.getByRole('button', { name: '恢复此版' }).click()
+    await page.getByRole('button', { name: '取消', exact: true }).and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Enter')
+    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    await page.keyboard.press('Alt+p')
+    await page.locator('html.privacy-mode').waitFor()
+    assert.equal(await main.getByText('旧版摘要').evaluate(el => el.classList.contains('privacy-mask')), true)
+    await main.getByRole('button', { name: '编辑档案' }).click()
+    const dialog = page.getByRole('dialog')
+    assert.equal(await dialog.locator('input[type=number].privacy-mask-strong').count(), 4)
+    await dialog.getByRole('button', { name: '保存档案' }).click()
+    await dialog.getByText('请核对薪资范围').waitFor()
+    await dialog.getByRole('button', { name: '取消' }).click()
+    assert.equal(await main.getByText('请核对薪资范围').count(), 0)
+  })
+
+  test('M1 职业素材刷新跟随母版、移除方向后重选、恢复快照提示覆盖范围', async t => {
+    const data = careerWorkspace()
+    const calls = []
+    const page = await openPage(t, '/assistant?tab=memory', (path, req) => {
+      if (path === '/api/career') return data
+      if (req.method() === 'GET' || !path.startsWith('/api/career/')) return
+      calls.push(path)
+      if (path === '/api/career/memory/store') {
+        return { __raw: true, response: { status: 400, json: { message: '请核对经历' } } }
+      }
+      data.masters = [{ id: data.masters.length ? 12 : 11, title: '当前母版' }]
+      data.revision++
+      return { added: 0 }
+    })
+    const main = page.getByRole('main')
+    const button = name => main.getByRole('button', { name })
+    await button('编辑记录').click()
+    const editor = page.getByRole('dialog')
+    const track = editor.getByRole('combobox', { name: '指定求职方向' })
+    assert.equal(await track.inputValue(), '')
+    assert.equal(await editor.getByRole('button', { name: '确认保存' }).isDisabled(), true)
+    await track.selectOption('2')
+    await editor.getByRole('button', { name: '确认保存' }).click()
+    await editor.getByText('请核对经历').waitFor()
+    await editor.getByRole('button', { name: '取消' }).click()
+    assert.equal(await main.getByText('请核对经历').count(), 0)
+    await button('锁定记录').click()
+    await button('本地整理').click()
+    await page.getByRole('combobox', {name:'待整理的母版'}).locator('option[value="12"]').waitFor({state:'attached'})
+    await button('本地整理').click()
+    await button('时光机快照').click()
+    await button('恢复').click()
+    await page.getByText(/快照之后还有改动/).waitFor()
+    await page.getByRole('button', {name:'取消', exact:true}).and(page.locator(':focus')).waitFor()
+    await page.keyboard.press('Enter')
+    await page.getByRole('dialog').waitFor({state:'hidden'})
+    assert.deepEqual(calls, ['/api/career/memory/store','/api/career/memory/store/lock','/api/career/extract/11','/api/career/extract/12'])
+    await page.keyboard.press('Alt+p')
+    await page.locator('html.privacy-mode').waitFor()
+    assert.equal(await main.getByText('保存的快照').evaluate(el => el.classList.contains('privacy-mask')), true)
   })
 
   test('both 0-Key resume actions explicitly disable AI', async (t) => {
@@ -423,6 +514,10 @@ describe('Workbench regressions in the embedded frontend', {
         if (url.pathname === '/api/resumes') {
           return route.fulfill({ json: { success: true, resumes: [], activeResumeId: null, aiConfigured: false } })
         }
+        // 外观与隐私页也加载备份概览，返回与实际接口一致的顶层列表。
+        if (url.pathname === '/api/backup/overview') {
+          return route.fulfill({ json: { success: true, recentRollbackBackups: [] } })
+        }
         return route.fulfill({ json: { success: true, data: {} } })
       }
       const name = url.pathname === '/' ? '/index.html'
@@ -591,6 +686,10 @@ describe('Workbench regressions in the embedded frontend', {
               },
             },
           })
+        }
+        // 外观与隐私页也加载备份概览，返回与实际接口一致的顶层列表。
+        if (url.pathname === '/api/backup/overview') {
+          return route.fulfill({ json: { success: true, recentRollbackBackups: [] } })
         }
         return route.fulfill({ json: { success: true, data: {} } })
       }
