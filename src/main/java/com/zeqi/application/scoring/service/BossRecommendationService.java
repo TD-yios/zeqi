@@ -53,6 +53,9 @@ public class BossRecommendationService {
     private StarredJobService starredJobService;
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private CompanyResearchService companyResearchService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
     private javax.sql.DataSource dataSource;
 
     public void setDataSourceForTesting(javax.sql.DataSource dataSource) {
@@ -100,6 +103,16 @@ public class BossRecommendationService {
 
     public void setStarredJobServiceForTesting(StarredJobService starredJobService) {
         this.starredJobService = starredJobService;
+    }
+
+    public void setCompanyResearchServiceForTesting(CompanyResearchService companyResearchService) {
+        this.companyResearchService = companyResearchService;
+    }
+
+    public void attachCompanyResearchBadges(List<RecommendationItemDto> items) {
+        if (companyResearchService != null && items != null && !items.isEmpty()) {
+            companyResearchService.attachResearchBadges(items);
+        }
     }
 
     public void setJobTrackServiceForTesting(JobTrackService jobTrackService) {
@@ -1100,6 +1113,8 @@ public class BossRecommendationService {
         if (attachCrossPlatform) {
             attachCrossPlatformMatches(normPlatform, pageItems, null);
         }
+        // T-22：为最终返回的当前页批量回流公司背调预警与人工备注轻徽章（单次本地查表，不参与评分）
+        attachCompanyResearchBadges(pageItems);
 
         return RecommendationPagedResult.builder()
                 .items(pageItems)
@@ -1405,6 +1420,7 @@ public class BossRecommendationService {
         applyLinkAvailability(normPlatform, dto, job,
                 com.zeqi.application.scoring.platform.SqlPlatformTableHelper.loadJobLinkStatusForJob(dataSource, normPlatform, job.getId()));
         attachCrossPlatformMatches(normPlatform, List.of(dto));
+        attachCompanyResearchBadges(List.of(dto));
         return dto;
     }
 

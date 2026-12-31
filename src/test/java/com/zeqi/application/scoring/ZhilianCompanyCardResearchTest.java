@@ -611,6 +611,190 @@ class ZhilianCompanyCardResearchTest {
         verify(webSearch, never()).search(anyString(), anyInt());
     }
 
+    @Test
+    void researchBadgesAttachWithStrictNotesIsolationAndStandaloneCompanyEndpointsWork(@TempDir Path tempDir) throws Exception {
+        SqlSessionTemplate sql = initDb(tempDir);
+        CompanyResearchCacheMapper cacheMapper = sql.getMapper(CompanyResearchCacheMapper.class);
+        JobEvaluationMapper evalMapper = sql.getMapper(JobEvaluationMapper.class);
+        WebSearchService webSearch = mock(WebSearchService.class);
+        when(webSearch.isConfigured()).thenReturn(false);
+        when(webSearch.getConfiguredProvider()).thenReturn(WebSearchService.PROVIDER_NONE);
+
+        CompanyResearchService researchService = new CompanyResearchService(cacheMapper, evalMapper, webSearch);
+        ZhilianCompanyCardFetcher fetcher = new ZhilianCompanyCardFetcher();
+        researchService.setZhilianCompanyCardFetcherForTesting(fetcher);
+
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        String keySoft = researchService.getCachedCompanyResearch("星河数科科技有限公司", "软件/IT服务", "北京").researchKey();
+        CompanyResearchCacheEntity softCache = new CompanyResearchCacheEntity();
+        softCache.setResearchKey(keySoft);
+        softCache.setCompanyName("星河数科科技有限公司");
+        softCache.setIndustry("软件/IT服务");
+        softCache.setCityHint("北京");
+        softCache.setCacheVersion(1);
+        softCache.setSnapshotJson(mapper.writeValueAsString(CompanySnapshotDto.builder()
+                .companyName("星河数科科技有限公司")
+                .industry("软件/IT服务")
+                .cityHint("北京")
+                .webSearchEnabled(true)
+                .searchProvider("BOCHA")
+                .build()));
+        softCache.setEvidencesJson(mapper.writeValueAsString(List.of(EvidenceItemDto.builder()
+                .title("公开报道")
+                .url("https://news.example.com/xinghe-risk")
+                .snippet("存在频繁加班与拖欠绩效反馈")
+                .verified(true)
+                .build())));
+        softCache.setRedFlagsJson(mapper.writeValueAsString(List.of(
+                com.zeqi.application.scoring.dto.Phase3Models.RedFlagDto.builder()
+                        .severity("HIGH")
+                        .title("拖欠绩效与变相降薪")
+                        .detail("多名员工反映年终奖延期发放")
+                        .verified(true)
+                        .build(),
+                com.zeqi.application.scoring.dto.Phase3Models.RedFlagDto.builder()
+                        .severity("MEDIUM")
+                        .title("大小周频繁加班")
+                        .detail("研发团队长期双休不稳")
+                        .verified(true)
+                        .build()
+        )));
+        softCache.setUserNotes("内推核实：研发部试用期打八折\n需重点核对年终条款");
+        softCache.setUserNotesUpdatedAt(LocalDateTime.now().minusHours(2));
+        softCache.setUpdatedAt(LocalDateTime.now().minusHours(1));
+        softCache.setExpiresAt(LocalDateTime.now().plusDays(10));
+        cacheMapper.insert(softCache);
+
+        // 仅保存人工备注（无公开背调）的另一家公司
+        researchService.saveUserNotes("清风智造有限公司", "智能制造", "杭州", "一面面试官沟通务实，双休明确");
+
+        // 1. attachResearchBadges：精确键拿红牌+备注，跨平台缺行业拿公开红牌但不漏备注，异城严格隔离，无记录公司为 null
+        var exactItem = ScoringModels.RecommendationItemDto.builder()
+                .id(1L).companyName("星河数科科技有限公司").industry("软件/IT服务").location("北京·海淀区").build();
+        var sharedItem = ScoringModels.RecommendationItemDto.builder()
+                .id(2L).companyName("星河数科科技").industry("").location("北京·朝阳区").build();
+        var diffCityItem = ScoringModels.RecommendationItemDto.builder()
+                .id(3L).companyName("星河数科科技").industry("软件/IT服务").location("上海·浦东新区").build();
+        var notesOnlyItem = ScoringModels.RecommendationItemDto.builder()
+                .id(4L).companyName("清风智造有限公司").industry("智能制造").location("杭州·滨江区").build();
+        var cleanItem = ScoringModels.RecommendationItemDto.builder()
+                .id(5L).companyName("从未查过的公司").industry("互联网").location("深圳").build();
+
+        researchService.attachResearchBadges(List.of(exactItem, sharedItem, diffCityItem, notesOnlyItem, cleanItem));
+
+        assertNotNull(exactItem.getCompanyResearchBadge());
+        assertEquals(2, exactItem.getCompanyResearchBadge().getRedFlagCount());
+        assertEquals(1, exactItem.getCompanyResearchBadge().getHighRiskCount());
+        assertEquals(2, exactItem.getCompanyResearchBadge().getRedFlagHighlights().size());
+        assertTrue(exactItem.getCompanyResearchBadge().isHasUserNotes());
+        assertTrue(exactItem.getCompanyResearchBadge().getUserNotesPreview().contains("试用期打八折"));
+        assertFalse(exactItem.getCompanyResearchBadge().getUserNotesPreview().contains("\n"));
+
+        assertNotNull(sharedItem.getCompanyResearchBadge());
+        assertEquals(2, sharedItem.getCompanyResearchBadge().getRedFlagCount(), "跨平台缺行业应无歧义复用未过期公开背调红牌");
+        assertFalse(sharedItem.getCompanyResearchBadge().isHasUserNotes(), "跨平台列表徽章绝不可泄漏他行人工备注");
+        assertNull(sharedItem.getCompanyResearchBadge().getUserNotesPreview());
+
+        assertNull(diffCityItem.getCompanyResearchBadge(), "不同城市公司必须严格隔离，不得误挂预警");
+
+        assertNotNull(notesOnlyItem.getCompanyResearchBadge());
+        assertEquals(0, notesOnlyItem.getCompanyResearchBadge().getRedFlagCount());
+        assertTrue(notesOnlyItem.getCompanyResearchBadge().isHasUserNotes());
+        assertTrue(notesOnlyItem.getCompanyResearchBadge().getUserNotesPreview().contains("双休明确"));
+
+        assertNull(cleanItem.getCompanyResearchBadge(), "无背调预警且无备注的公司保持 null 零噪音");
+
+        // 2. 同公司出现第二条不同行业缓存时，缺行业岗位出现歧义 -> 停止盲目共享红牌
+        String keyEdu = researchService.getCachedCompanyResearch("星河数科科技有限公司", "教育培训", "北京").researchKey();
+        CompanyResearchCacheEntity eduCache = new CompanyResearchCacheEntity();
+        eduCache.setResearchKey(keyEdu);
+        eduCache.setCompanyName("星河数科科技有限公司");
+        eduCache.setIndustry("教育培训");
+        eduCache.setCityHint("北京");
+        eduCache.setCacheVersion(1);
+        eduCache.setSnapshotJson(mapper.writeValueAsString(CompanySnapshotDto.builder()
+                .companyName("星河数科科技有限公司").industry("教育培训").cityHint("北京")
+                .webSearchEnabled(true).searchProvider("BOCHA").build()));
+        eduCache.setEvidencesJson(softCache.getEvidencesJson());
+        eduCache.setRedFlagsJson("[]");
+        eduCache.setUpdatedAt(LocalDateTime.now().minusMinutes(30));
+        eduCache.setExpiresAt(LocalDateTime.now().plusDays(10));
+        cacheMapper.insert(eduCache);
+
+        var ambiguousItem = ScoringModels.RecommendationItemDto.builder()
+                .id(6L).companyName("星河数科科技").industry("").location("北京").build();
+        researchService.attachResearchBadges(List.of(ambiguousItem));
+        assertNull(ambiguousItem.getCompanyResearchBadge(), "同城存在多个行业公开缓存时，缺行业岗位不得歧义误挂红牌");
+
+        // 3. listRecentCompanyResearches：按最新时间倒序返回，并支持按公司名过滤变体
+        var allRecent = researchService.listRecentCompanyResearches(10, null);
+        assertEquals(3, allRecent.size());
+        var xingheVariants = researchService.listRecentCompanyResearches(10, "星河数科科技");
+        assertEquals(2, xingheVariants.size());
+
+        // 4. ScoringController 独立「查一家公司」端点：自动补齐唯一智联企业号、返回 recent 与跨平台本地岗位聚合
+        ZhilianJobDataEntity zEntity = new ZhilianJobDataEntity();
+        zEntity.setId(601L);
+        zEntity.setJobId("CC120160390J40253045216");
+        zEntity.setJobTitle("Java 后端工程师");
+        zEntity.setCompanyName("星河数科科技有限公司");
+        zEntity.setCompanyNumber("CZ120160390");
+        zEntity.setSalary("20-30K");
+        zEntity.setLocation("北京·朝阳区");
+        zEntity.setIndustry("软件/IT服务");
+        zEntity.setDeliveryStatus("已投递");
+        zEntity.setJobLink("https://www.zhaopin.com/jobdetail/CC120160390J40253045216.htm");
+
+        PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
+        when(zhilianAdapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
+        when(zhilianAdapter.listAllJobs()).thenReturn(List.of(ZhilianPlatformJobAdapter.toCanonical(zEntity)));
+
+        PlatformJobAdapter wpinAdapter = mock(PlatformJobAdapter.class);
+        when(wpinAdapter.platform()).thenReturn(ScoringModels.PLATFORM_WPIN);
+        when(wpinAdapter.listAllJobs()).thenReturn(List.of(
+                com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                        .platform(ScoringModels.PLATFORM_WPIN)
+                        .id(701L)
+                        .jobKey("wpin:701")
+                        .companyName("星河数科科技")
+                        .jobName("海外实施工程师")
+                        .salary("5000美元/月")
+                        .location("新加坡")
+                        .recruitmentStatus("已下线")
+                        .deliveryStatus("未投递")
+                        .build()
+        ));
+
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.find(anyString())).thenReturn(java.util.Optional.empty());
+        when(registry.find(ScoringModels.PLATFORM_ZHILIAN)).thenReturn(java.util.Optional.of(zhilianAdapter));
+        when(registry.find(ScoringModels.PLATFORM_WPIN)).thenReturn(java.util.Optional.of(wpinAdapter));
+
+        ScoringController controller = new ScoringController(
+                null, null, null, null, null, null, null, null, webSearch, researchService, null, null, null, null, registry);
+
+        var lookupResp = controller.getCompanyResearch("星河数科科技", "", "北京", null, null, null, null, null);
+        assertEquals(200, lookupResp.getStatusCode().value());
+        assertEquals(Boolean.TRUE, lookupResp.getBody().get("zhilianCardSupported"),
+                "独立查公司命中本机唯一智联企业号时应自动开启免 Key 智联名片支持");
+
+        var recentResp = controller.listRecentCompanyResearches(10, "星河数科");
+        assertEquals(200, recentResp.getStatusCode().value());
+        assertEquals(2, recentResp.getBody().get("total"));
+
+        var localJobsResp = controller.listLocalCompanyJobs("星河数科科技", null);
+        assertEquals(200, localJobsResp.getStatusCode().value());
+        assertEquals(2, localJobsResp.getBody().get("totalCount"));
+        assertEquals(1, localJobsResp.getBody().get("activeCount"));
+        assertEquals(1, localJobsResp.getBody().get("closedCount"));
+        assertEquals(1, localJobsResp.getBody().get("deliveredCount"));
+        assertEquals(25.0, localJobsResp.getBody().get("salaryMedianK"),
+                "外聘网外币月薪不得混入国内人民币月薪中位统计");
+
+        var blankResp = controller.listLocalCompanyJobs("   ", null);
+        assertEquals(400, blankResp.getStatusCode().value());
+    }
+
     private static SqlSessionTemplate initDb(Path tempDir) {
         SQLiteDataSource ds = new SQLiteDataSource();
         ds.setUrl("jdbc:sqlite:" + tempDir.resolve("zhilian-card.db").toAbsolutePath().toString().replace('\\', '/'));

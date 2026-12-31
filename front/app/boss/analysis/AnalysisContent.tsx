@@ -58,6 +58,7 @@ import {
   EyeOff,
   Loader2,
   MoreHorizontal,
+  PencilLine,
   Radar,
   RotateCcw,
   Send,
@@ -5097,6 +5098,70 @@ const AnalysisContent = memo(function AnalysisContent({
                                       同社·{it.crossPlatformMatches[0].platformLabel}
                                     </span>
                                   )}
+                                {it.companyResearchBadge &&
+                                  (it.companyResearchBadge.redFlagCount > 0 || it.companyResearchBadge.hasUserNotes) && (() => {
+                                    const badge = it.companyResearchBadge!
+                                    const hasRedFlags = badge.redFlagCount > 0
+                                    const isHighRisk = badge.highRiskCount > 0
+                                    return (
+                                      <Tooltip
+                                        side="top"
+                                        maxWidth={300}
+                                        content={
+                                          <div className="space-y-1">
+                                            {hasRedFlags ? (
+                                              <>
+                                                <div className="font-semibold text-white">
+                                                  公司背调预警（{badge.redFlagCount} 条风险线索{badge.cacheExpired ? " · 缓存已过期" : ""}）
+                                                </div>
+                                                {(badge.redFlagHighlights || []).map((hl, idx) => (
+                                                  <div key={idx} className="text-[11px] text-amber-200 leading-4">
+                                                    • {hl}
+                                                  </div>
+                                                ))}
+                                              </>
+                                            ) : (
+                                              <div className="font-semibold text-white">已记录公司人工背调备注</div>
+                                            )}
+                                            {badge.hasUserNotes && badge.userNotesPreview && (
+                                              <div className="text-[11px] text-slate-200 leading-4 privacy-mask">
+                                                {hasRedFlags ? `备注：${badge.userNotesPreview}` : badge.userNotesPreview}
+                                              </div>
+                                            )}
+                                            <div className="text-[10.5px] text-slate-400">
+                                              点击直达抽屉「公司与观测」查看详情
+                                            </div>
+                                          </div>
+                                        }
+                                      >
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation()
+                                            openDrawer(it, "company")
+                                          }}
+                                          className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.2 text-[10px] font-medium shrink-0 transition-colors cursor-pointer ${
+                                            hasRedFlags
+                                              ? isHighRisk
+                                                ? "bg-rose-500/14 text-rose-700 dark:text-rose-300 hover:bg-rose-500/22"
+                                                : "bg-amber-500/16 text-amber-800 dark:text-amber-300 hover:bg-amber-500/25"
+                                              : "bg-teal-500/12 text-teal-800 dark:text-teal-300 hover:bg-teal-500/20"
+                                          }`}
+                                        >
+                                          {hasRedFlags ? (
+                                            <ShieldAlert className="h-2.5 w-2.5 shrink-0" />
+                                          ) : (
+                                            <PencilLine className="h-2.5 w-2.5 shrink-0" />
+                                          )}
+                                          <span>
+                                            {hasRedFlags
+                                              ? `背调预警${badge.redFlagCount > 1 ? `·${badge.redFlagCount}` : ""}`
+                                              : "有备注"}
+                                          </span>
+                                        </button>
+                                      </Tooltip>
+                                    )
+                                  })()}
                               </div>
                             </Tooltip>
                           </td>
@@ -6299,7 +6364,14 @@ const AnalysisContent = memo(function AnalysisContent({
         aiReportRefreshKey={aiReportRefreshKey}
         onReportNotice={setActionNotice}
         onTrackerChanged={handleTrackerChanged}
-        onCompanyNotesChanged={onDataMutated}
+        onCompanyNotesChanged={() => {
+          if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+          onDataMutated?.()
+        }}
+        onCompanyResearchRefreshed={() => {
+          if (showJobs) void loadList(latestViewRef.current.page, latestViewRef.current.size, latestViewRef.current.filters)
+          onDataMutated?.()
+        }}
         onSoeJobsImported={() => {
           void loadList(1, latestViewRef.current.size, latestViewRef.current.filters)
           onDataMutated?.()
