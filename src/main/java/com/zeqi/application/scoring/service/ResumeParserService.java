@@ -719,13 +719,29 @@ public class ResumeParserService {
         if (out.size() >= 12 || !isNonBlank(rawHeader)) return;
         String header = rawHeader.trim();
         String period = "";
+        String parenRole = "";
         Matcher pm = PERIOD_IN_PARENS_PATTERN.matcher(header);
         if (pm.find()) {
             period = pm.group(1).trim();
             header = (header.substring(0, pm.start()) + header.substring(pm.end())).trim();
+        } else {
+            // 兼容择栖自有「名称（角色 · 2023.01 - 至今）」括号内同时带角色与时间的格式
+            Matcher parenAny = Pattern.compile("[（(]([^（）()]{2,80})[）)]").matcher(header);
+            while (parenAny.find()) {
+                String inner = parenAny.group(1).trim();
+                Matcher dm = WORK_DATE_RANGE.matcher(inner);
+                if (dm.find()) {
+                    period = dm.group().trim();
+                    String leftover = (inner.substring(0, dm.start()) + " " + inner.substring(dm.end()))
+                            .replaceAll("^[·•|｜/／\\-—–\\s]+|[·•|｜/／\\-—–\\s]+$", "").trim();
+                    if (!leftover.isEmpty()) parenRole = leftover;
+                    header = (header.substring(0, parenAny.start()) + " " + header.substring(parenAny.end())).trim();
+                    break;
+                }
+            }
         }
-        // 拆分 “公司/项目名 · 角色 · 部门” 结构
-        String[] parts = header.split("\\s*[·•|｜]\\s*");
+        // 拆分 “公司/项目名 · 角色 · 部门” 或 “公司 - 角色” 结构
+        String[] parts = header.split("\\s*(?:[·•|｜]|\\s+[-—–]\\s+)\\s*");
         String name = "";
         String role = "";
         if (parts.length >= 2) {
@@ -733,6 +749,9 @@ public class ResumeParserService {
             role = parts[1].trim();
         } else {
             name = header;
+        }
+        if (role.isBlank() && !parenRole.isBlank()) {
+            role = parenRole;
         }
         name = ResumeSanitizer.sanitizeField(name);
         role = sanitizeProjectRole(ResumeSanitizer.sanitizeField(role));
@@ -745,18 +764,22 @@ public class ResumeParserService {
         for (String line : bodyLines) {
             String clean = line.replaceFirst("^[-*•·]\\s*", "").trim();
             if (clean.isEmpty()) continue;
-            if (clean.startsWith("技能标签：") || clean.startsWith("技能标签:")) {
-                String tagVal = clean.substring(clean.indexOf('：') >= 0 ? clean.indexOf('：') + 1 : clean.indexOf(':') + 1).trim();
+            String unbold = clean.replace("**", "").trim();
+            if (unbold.startsWith("技能标签：") || unbold.startsWith("技能标签:")
+                    || unbold.startsWith("关键词：") || unbold.startsWith("关键词:")
+                    || unbold.startsWith("涉及技能/工具：") || unbold.startsWith("涉及技能/工具:")) {
+                int colonIdx = unbold.indexOf('：') >= 0 ? unbold.indexOf('：') : unbold.indexOf(':');
+                String tagVal = colonIdx >= 0 ? unbold.substring(colonIdx + 1).trim() : "";
                 for (String t : tagVal.split("[、,，/]+")) {
                     if (isNonBlank(t)) explicitSkills.add(t.trim());
                 }
                 continue;
             }
-            if (clean.startsWith("行业与岗位属性：") || clean.startsWith("行业与岗位属性:")) {
+            if (unbold.startsWith("行业与岗位属性：") || unbold.startsWith("行业与岗位属性:")) {
                 continue;
             }
             skillScanBuf.append(clean).append(' ');
-            if (highlights.size() < 6) {
+            if (highlights.size() < 12) {
                 highlights.add(truncate(ResumeSanitizer.sanitizeField(clean), 260));
             }
         }

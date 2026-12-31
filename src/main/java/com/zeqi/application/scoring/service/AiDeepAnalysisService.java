@@ -841,9 +841,7 @@ public class AiDeepAnalysisService {
             boolean lockRejectExisting = rejectExistingTailored;
             var currentTailored = userResumeService.findTailoredResumeForJob(normPlatform, job.getId(), targetTrackId);
             if (currentTailored != null) {
-                var currentDetail = userResumeService.getResumeDetail(currentTailored.getId());
-                boolean manuallyEdited = currentDetail != null && currentDetail.resume() != null
-                        && currentDetail.resume().isManuallyEditedText();
+                boolean manuallyEdited = userResumeService.isManuallyEditedText(currentTailored);
                 if (manuallyEdited && !allowOverwriteManualEdit) {
                     log.info("Stage 3 跳过自动覆盖已手工微调的定制简历 (platform={}, jobId={}, resumeId={})",
                             normPlatform, job.getId(), currentTailored.getId());
@@ -3907,24 +3905,46 @@ public class AiDeepAnalysisService {
     private static WorkEntry buildWorkEntry(String rawHeader, List<String> rawLines, boolean fromComposite) {
         String header = stripBulletPrefix(rawHeader != null ? rawHeader.trim() : "");
         String period = "";
+        String parenRole = "";
         Matcher pm = WORK_PERIOD_IN_PARENS.matcher(header);
         if (pm.find()) {
             period = pm.group(1).trim();
             header = (header.substring(0, pm.start()) + header.substring(pm.end())).trim();
         } else {
-            Matcher dm = WORK_ENTRY_DATE_LINE.matcher(header);
-            if (dm.find()) {
-                period = dm.group().trim();
-                header = (header.substring(0, dm.start()) + " " + header.substring(dm.end())).trim();
+            // 优先拆解「公司/项目名（角色 · 2020.05 - 2022.06）」复合括号，避免括号残留在公司名与角色里
+            Matcher parenAny = java.util.regex.Pattern.compile("[（(]([^（）()]{2,80})[）)]").matcher(header);
+            boolean matchedParen = false;
+            while (parenAny.find()) {
+                String inner = parenAny.group(1).trim();
+                Matcher dm = WORK_ENTRY_DATE_LINE.matcher(inner);
+                if (dm.find()) {
+                    period = dm.group().trim();
+                    String leftover = (inner.substring(0, dm.start()) + " " + inner.substring(dm.end()))
+                            .replaceAll("^[·•|｜/／\\-—–\\s]+|[·•|｜/／\\-—–\\s]+$", "").trim();
+                    if (!leftover.isEmpty()) parenRole = leftover;
+                    header = (header.substring(0, parenAny.start()) + " " + header.substring(parenAny.end())).trim();
+                    matchedParen = true;
+                    break;
+                }
+            }
+            if (!matchedParen) {
+                Matcher dm = WORK_ENTRY_DATE_LINE.matcher(header);
+                if (dm.find()) {
+                    period = dm.group().trim();
+                    header = (header.substring(0, dm.start()) + " " + header.substring(dm.end())).trim();
+                }
             }
         }
-        header = header.replaceAll("^[·•|｜\\-—\\s]+|[·•|｜\\-—\\s]+$", "").trim();
-        String[] parts = header.split("\\s*(?:[·•|｜/／]|\\s{2,})\\s*");
+        header = header.replaceAll("^[·•|｜\\-—–\\s]+|[·•|｜\\-—–\\s]+$", "").trim();
+        String[] parts = header.split("\\s*(?:[·•|｜/／]|\\s+[-—–]\\s+|\\s{2,})\\s*");
         if (parts.length == 1 && header.matches(".*[\\p{IsHan}].*\\s+.*[\\p{IsHan}].*")) {
             parts = header.split("\\s+");
         }
         String name = parts.length >= 1 ? parts[0].trim() : header;
         String role = parts.length >= 2 ? parts[1].trim() : "";
+        if (role.isBlank() && !parenRole.isBlank()) {
+            role = parenRole;
+        }
         return new WorkEntry(rawHeader != null ? rawHeader.trim() : "", new ArrayList<>(rawLines), name, role, period, fromComposite);
     }
 

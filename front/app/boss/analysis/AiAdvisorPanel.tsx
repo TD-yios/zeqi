@@ -478,14 +478,30 @@ export default function AiAdvisorPanel({
           active?: boolean
         }>
         setCenterResumes(list)
+        return list
       }
     } catch {
       // ignore
     }
+    return null
   }, [])
 
   useEffect(() => {
     void loadCenterResumes()
+  }, [loadCenterResumes])
+
+  useEffect(() => {
+    const refreshOnReturn = () => {
+      if (document.visibilityState === "visible") {
+        void loadCenterResumes()
+      }
+    }
+    window.addEventListener("focus", refreshOnReturn)
+    document.addEventListener("visibilitychange", refreshOnReturn)
+    return () => {
+      window.removeEventListener("focus", refreshOnReturn)
+      document.removeEventListener("visibilitychange", refreshOnReturn)
+    }
   }, [loadCenterResumes])
 
   const [greetingModalJob, setGreetingModalJob] = useState<GreetingTargetJob | null>(null)
@@ -861,8 +877,9 @@ export default function AiAdvisorPanel({
     })
   }
 
-  const requestGenerateResumeTailor = (jobId: number, force = false) => {
-    const existingSaved = centerResumes.find(
+  const requestGenerateResumeTailor = async (jobId: number, force = false) => {
+    const latestResumes = (await loadCenterResumes()) ?? centerResumes
+    const existingSaved = latestResumes.find(
       (r) =>
         r.resumeKind === "TAILORED" &&
         r.targetJobId === jobId &&
@@ -870,18 +887,21 @@ export default function AiAdvisorPanel({
         (!r.targetPlatform || r.targetPlatform.toLowerCase() === platform.toLowerCase())
     )
     const hasManualEdits = Boolean(existingSaved?.manuallyEditedText)
+    const willOverwriteManual = force && hasManualEdits
     confirmAiAction({
       title: force
-        ? hasManualEdits
+        ? willOverwriteManual
           ? "确认重新生成并覆盖简历中心手工微调内容？"
           : "确认重新生成一岗一策简历优化方案？"
         : "确认生成一岗一策简历优化方案？",
       description:
         `将结合所选简历母版（本机脱敏后）与「${selectedPoolItem?.jobName || "当前岗位"}」JD，调用大模型生成关键词对齐矩阵与改写建议（约 10–25 秒）。` +
-        (hasManualEdits
+        (willOverwriteManual
           ? "注意：简历中心中该岗位的定制正文已手工微调过，重新生成并自动同步后将覆盖你的手工微调内容（来源母版不受影响）。"
+          : hasManualEdits
+          ? "（检测到你在简历中心已手工微调过该岗正文，本次首次生成会自动保留你的手改内容，不会直接覆盖。）"
           : ""),
-      confirmLabel: force ? (hasManualEdits ? "确认覆盖并重新生成" : "确认重新生成") : "确认生成",
+      confirmLabel: force ? (willOverwriteManual ? "确认覆盖并重新生成" : "确认重新生成") : "确认生成",
       onConfirm: () => void handleGenerateResumeTailor(jobId, force),
     })
   }
@@ -1163,7 +1183,8 @@ export default function AiAdvisorPanel({
 
   const handleSaveStage3ToResumeCenter = async () => {
     if (!selectedPoolItem || !report?.resumeTailor || savingTailoredToCenter) return
-    const existingSaved = centerResumes.find(
+    const latestResumes = (await loadCenterResumes()) ?? centerResumes
+    const existingSaved = latestResumes.find(
       (r) =>
         r.resumeKind === "TAILORED" &&
         r.targetJobId === selectedPoolItem.jobId &&
@@ -1173,7 +1194,13 @@ export default function AiAdvisorPanel({
     if (existingSaved?.manuallyEditedText) {
       confirmAiAction({
         title: "确认覆盖简历中心已手工微调的定制正文？",
-        description: `简历中心里的《${existingSaved.title || "当前岗位定制稿"}》存在手工微调内容，用当前 AI 参谋方案更新将会覆盖该定制正文（来源母版不受影响）。`,
+        description: (
+          <span>
+            简历中心里的《
+            <span className="privacy-mask-strong">{existingSaved.title || "当前岗位定制稿"}</span>
+            》存在手工微调内容，用当前 AI 参谋方案更新将会覆盖该定制正文（来源母版不受影响）。
+          </span>
+        ),
         note: "本次仅覆盖本地简历中心记录，不会调用外部大模型。",
         confirmLabel: "确认覆盖更新",
         onConfirm: () => void executeSaveStage3ToResumeCenter(existingSaved.id),
@@ -3290,7 +3317,7 @@ export default function AiAdvisorPanel({
                             type="button"
                             size="sm"
                             disabled={generatingTailor || !aiConfigured}
-                            onClick={() => requestGenerateResumeTailor(selectedPoolItem.jobId, false)}
+                            onClick={() => void requestGenerateResumeTailor(selectedPoolItem.jobId, false)}
                             className="h-9 px-5 text-xs bg-primary hover:bg-primary/90 text-primary-foreground"
                           >
                             {generatingTailor ? (
@@ -3357,7 +3384,7 @@ export default function AiAdvisorPanel({
                                 size="sm"
                                 variant="outline"
                                 disabled={generatingTailor}
-                                onClick={() => requestGenerateResumeTailor(selectedPoolItem.jobId, true)}
+                                onClick={() => void requestGenerateResumeTailor(selectedPoolItem.jobId, true)}
                                 className="h-8 text-xs bg-white dark:bg-black/20"
                               >
                                 {generatingTailor ? (

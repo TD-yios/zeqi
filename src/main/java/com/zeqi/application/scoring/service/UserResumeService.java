@@ -920,6 +920,15 @@ public class UserResumeService {
     /**
      * 查找针对特定平台岗位已保存的「岗位定制版」简历（最新一条），供投递弹窗与解析底座自动推荐。
      */
+    /**
+     * 纯只读判断指定简历档案是否包含用户手工编辑正文标记（不触发旧定制稿升级写库副作用）。
+     */
+    public boolean isManuallyEditedText(UserResumeEntity entity) {
+        if (entity == null) return false;
+        StoredParsePayload stored = parseStoredPayload(entity.getParsedProfileJson());
+        return stored != null && stored.isManuallyEditedText();
+    }
+
     public UserResumeEntity findTailoredResumeForJob(String platform, Long jobId) {
         return findTailoredResumeForJob(platform, jobId, null);
     }
@@ -3186,7 +3195,8 @@ public class UserResumeService {
                 // 正文中已完整删除该公司/项目，同步从结构化画像清除
                 continue;
             }
-            int freshIdx = matchFreshProjectForSync(oldProj, freshProjects, usedFreshIdx, oldNameCounts.getOrDefault(normName, 1) > 1);
+            int oldSameCount = oldNameCounts.getOrDefault(normName, 1);
+            int freshIdx = matchFreshProjectForSync(oldProj, freshProjects, usedFreshIdx, oldSameCount > 1);
             if (freshIdx >= 0) {
                 usedFreshIdx.add(freshIdx);
                 ParsedResumeProjectDto fresh = freshProjects.get(freshIdx);
@@ -3196,7 +3206,24 @@ public class UserResumeService {
                 } else if (oldProj.getTechStack() != null) {
                     for (String t : oldProj.getTechStack()) {
                         String nt = compactForSync(t);
-                        if (!nt.isEmpty() && normNext.contains(nt)) keptTech.add(t);
+                        if (!nt.isEmpty() && (!normPrev.contains(nt) || normNext.contains(nt))) keptTech.add(t);
+                    }
+                }
+                List<String> mergedHighlights = new ArrayList<>();
+                if (fresh.getHighlights() != null) {
+                    mergedHighlights.addAll(fresh.getHighlights());
+                }
+                // 保留原本不在旧正文里（AI 提炼/手工补充）且未被新正文覆盖的亮点，避免保存正文顺手清空非逐字亮点
+                if (oldProj.getHighlights() != null) {
+                    for (String hl : oldProj.getHighlights()) {
+                        if (mergedHighlights.size() >= 12) break;
+                        String nh = compactForSync(hl);
+                        if (nh.isEmpty() || normPrev.contains(nh)) continue;
+                        boolean dup = mergedHighlights.stream().anyMatch(x -> {
+                            String nx = compactForSync(x);
+                            return !nx.isEmpty() && (nx.contains(nh) || nh.contains(nx));
+                        });
+                        if (!dup) mergedHighlights.add(hl);
                     }
                 }
                 synced.add(ParsedResumeProjectDto.builder()
@@ -3204,7 +3231,7 @@ public class UserResumeService {
                         .role(fresh.getRole())
                         .period(fresh.getPeriod())
                         .techStack(keptTech)
-                        .highlights(fresh.getHighlights() != null ? new ArrayList<>(fresh.getHighlights()) : new ArrayList<>())
+                        .highlights(mergedHighlights)
                         .build());
                 continue;
             }
@@ -3212,18 +3239,32 @@ public class UserResumeService {
             String normPeriod = compactForSync(oldProj.getPeriod());
             boolean roleWasInPrev = normRole.length() >= 2 && normPrev.contains(normRole);
             boolean periodWasInPrev = !normPeriod.isEmpty() && normPrev.contains(normPeriod);
-            if (oldNameCounts.getOrDefault(normName, 1) > 1
+            if (oldSameCount > 1
                     && (roleWasInPrev || periodWasInPrev)
                     && !(roleWasInPrev && normNext.contains(normRole))
                     && !(periodWasInPrev && normNext.contains(normPeriod))) {
-                // 同公司多段晋升中仅删掉了其中一段
-                continue;
+                // 仅当新正文中该公司出现次数确实少于原段数时才视为整段删除；若段数未减（只是同时改了职位与时间），保留条目防误删
+                int nextNameCount = countCompactOccurrences(normNext, normName);
+                long freshSameCount = freshProjects.stream()
+                        .filter(fp -> fp != null && fp.getName() != null)
+                        .filter(fp -> {
+                            String fn = compactForSync(fp.getName());
+                            return fn.equals(normName) || (Math.min(fn.length(), normName.length()) >= 3
+                                    && (fn.contains(normName) || normName.contains(fn)));
+                        })
+                        .count();
+                boolean actuallyReduced = (!freshProjects.isEmpty() && freshSameCount < oldSameCount)
+                        || (freshProjects.isEmpty() && nextNameCount < oldSameCount);
+                if (actuallyReduced) {
+                    continue;
+                }
             }
             List<String> keptHighlights = new ArrayList<>();
             if (oldProj.getHighlights() != null) {
                 for (String hl : oldProj.getHighlights()) {
                     String nh = compactForSync(hl);
-                    if (!nh.isEmpty() && normNext.contains(nh)) {
+                    // 仅删除原本逐字存在于旧正文且在新正文已被删掉的亮点；AI 提炼或手工维护的非逐字亮点绝不误清空
+                    if (!nh.isEmpty() && (!normPrev.contains(nh) || normNext.contains(nh))) {
                         keptHighlights.add(hl);
                     }
                 }
@@ -3331,6 +3372,17 @@ public class UserResumeService {
         if (raw == null) return "";
         return raw.toLowerCase(Locale.ROOT)
                 .replaceAll("[\\s\\p{Punct}，。、；：！？（）【】《》“”‘’·•—-]+", "");
+    }
+
+    private static int countCompactOccurrences(String haystack, String needle) {
+        if (haystack == null || needle == null || needle.isEmpty()) return 0;
+        int count = 0;
+        int idx = 0;
+        while ((idx = haystack.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
     }
 
     public Long getCurrentProfileActiveResumeId() {

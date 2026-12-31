@@ -48,9 +48,18 @@ function insertHighlightIntoMasterMarkdown(
   if (normName.length < 2) return null
 
   const dateRe = /(?:19|20)\d{2}.*(?:[-—–~～]|至|到).*(?:至今|现在|今|(?:19|20)\d{2})/
+  const plainHeadingRe =
+    /^(?:[一二三四五六七八九十]+[、.．\s]+|\d{1,2}[、.．)）\s]+)?[【\[]?(?:个人优势|个人总结|个人概要|自我评价|核心优势|个人简介|核心技能|专业技能|技能特长|技能清单|技术栈|项目经历|项目经验|核心项目|工作经历|工作经验|工作履历|职业经历|任职经历|从业经历|实习经历|工作与实习经历|工作[/／]实习经历|核心项目与工作经历|教育背景|教育经历|学历背景|校园经历|荣誉奖项|获奖情况|荣誉证书|资格证书|证书|语言能力|作品集|自我介绍|Summary|Skills|Experience|Work Experience|Projects|Education|Certifications?)[】\]]?[:：]?$/i
+  const isSectionHeading = (line: string) => {
+    const t = line.trim()
+    if (!t) return false
+    if (t.startsWith('# ') || t.startsWith('## ')) return true
+    const unwrapped = t.replace(/^\*\*|\*\*$/g, '').trim()
+    return unwrapped.length <= 28 && plainHeadingRe.test(unwrapped)
+  }
   const isEntryHeader = (line: string) => {
     const t = line.trim()
-    if (!t || t.startsWith('## ')) return false
+    if (!t || isSectionHeading(t)) return false
     if (t.startsWith('### ') || t.startsWith('#### ')) return true
     const stripped = t.replace(/^[-•·*]+\s+/, '')
     return stripped.length <= 120 && dateRe.test(stripped)
@@ -77,7 +86,7 @@ function insertHighlightIntoMasterMarkdown(
   let insertAt = lines.length
   for (let i = chosenStart + 1; i < lines.length; i++) {
     const t = lines[i].trim()
-    if (t.startsWith('# ') || t.startsWith('## ') || isEntryHeader(lines[i])) {
+    if (isSectionHeading(t) || isEntryHeader(lines[i])) {
       insertAt = i
       break
     }

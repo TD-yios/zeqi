@@ -3114,6 +3114,141 @@ class ResumeCenterTest {
         assertTrue(overLimitTxtParse.warnings().stream().anyMatch(w -> w.contains("12000") && w.contains("上限")),
                 "解析超过 12000 字的上传文本时必须在 warnings 中明确提示截断");
 
+        // 1m. 代码审查 #2/#6/#8 回归：
+        // (A) 0-Key 纯文本/英文标题简历：正文微调不得清空 AI 提炼或手工补充的非逐字亮点
+        var plainTextMaster = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("纯文本母版")
+                .structuredMarkdown("Work Experience\nQingYu Retail 2021-2024 Store Lead\nManaged 3 stores")
+                .draft(ParsedResumeDraftDto.builder()
+                        .projects(List.of(ParsedResumeProjectDto.builder()
+                                .name("QingYu Retail")
+                                .role("Store Lead")
+                                .period("2021-2024")
+                                .highlights(List.of("AI提炼亮点：推动区域人效同比提升 22%"))
+                                .build()))
+                        .build())
+                .build());
+        var afterPlainEdit = resumeService.updateResumeContent(plainTextMaster.resume().getId(),
+                ResumeModels.UpdateResumeContentRequest.builder()
+                        .structuredMarkdown("Work Experience\nQingYu Retail 2021-2024 Store Lead\nManaged 4 flagship stores")
+                        .build());
+        assertEquals(1, afterPlainEdit.draft().getProjects().size());
+        assertTrue(afterPlainEdit.draft().getProjects().get(0).getHighlights().contains("AI提炼亮点：推动区域人效同比提升 22%"),
+                "原本不在旧正文里的 AI 提炼亮点不得因保存正文而被误清空");
+
+        // (B) 择栖自有「### 名称（角色 · 时间）」+「- **关键词**：」+ 7 条以上亮点：保存正文不得拆坏名称或塞入关键词或截断第 7 条
+        String ownFormatMd = """
+                # 自有格式母版
+
+                ## 核心项目经历
+                ### 宏图商贸增长中台（运营专员 · 2020.05 - 2022.06）
+                - **关键词**：数据分析、SQL、活动策划
+                - 亮点一：建立日销监控看板
+                - 亮点二：优化门店补货模型
+                - 亮点三：推动会员复购提升 18%
+                - 亮点四：落地大促预售分层触达
+                - 亮点五：缩短售后响应时长至 15 分钟
+                - 亮点六：编写区域巡店标准手册
+                - 亮点七：带教 4 名新人主管快速独立上岗
+                """;
+        var ownFormatMaster = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("自有格式母版")
+                .structuredMarkdown(ownFormatMd)
+                .build());
+        var ownProj = ownFormatMaster.draft().getProjects().get(0);
+        assertEquals("宏图商贸增长中台", ownProj.getName(), "括号内「角色 · 时间」不得残留在项目名称中");
+        assertEquals("运营专员", ownProj.getRole(), "应正确拆出括号内的角色");
+        assertEquals("2020.05 - 2022.06", ownProj.getPeriod(), "应正确拆出括号内的起止时间");
+        assertTrue(ownProj.getHighlights().stream().noneMatch(h -> h.contains("关键词")), "「- **关键词**：」不得塞进亮点列表");
+        assertEquals(7, ownProj.getHighlights().size(), "7 条职责亮点应完整保留，不得截断到 6 条");
+
+        // (C) 同公司两段晋升同时修改其中一段的职位和时间：不得误删在位段
+        String twoStintsInit = """
+                # 晋升母版
+
+                ## 工作经历
+                ### 星辰电商 · 运营专员（2020.01 - 2021.12）
+                - 负责日常上架与复盘
+                ### 星辰电商 · 运营主管（2022.01 - 2023.12）
+                - 统筹大促活动投放
+                """;
+        var stintMaster = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("晋升母版")
+                .structuredMarkdown(twoStintsInit)
+                .build());
+        var afterEditBothRoleAndPeriod = resumeService.updateResumeContent(stintMaster.resume().getId(),
+                ResumeModels.UpdateResumeContentRequest.builder()
+                        .structuredMarkdown("""
+                                # 晋升母版
+
+                                ## 工作经历
+                                ### 星辰电商 · 运营专员（2020.01 - 2021.12）
+                                - 负责日常上架与复盘
+                                ### 星辰电商 · 高级运营经理（2022.03 - 至今）
+                                - 统筹全域增长与大促活动投放
+                                """)
+                        .build());
+        assertEquals(2, afterEditBothRoleAndPeriod.draft().getProjects().size(),
+                "同公司两段同时改写其中一段的职位与时间时，不得把该在位段误删");
+
+        // (D) #8 buildWorkEntry 正确拆解「### 名称（角色 · 时间）」与「### 公司 - 职位（时间）」
+        String hyphenAndParenMaster = """
+                # 格式兼容母版
+
+                ## 工作经历
+                ### 宏图商贸有限公司（运营专员 · 2020.05 - 2022.06）
+                - 负责渠道运营与复盘
+                ### 蓝海零售 - 门店主管（2022.07 - 至今）
+                - 统筹华东门店排班与客诉
+                """;
+        String hyphenMissingRole = """
+                # 个人简历 · 运营经理
+
+                ## 工作经历
+                ### 宏图商贸有限公司 · 运营专员（2020.05 - 2022.06）
+                - 负责渠道运营与复盘
+                ### 蓝海零售（2022.07 - 至今）
+                - 统筹华东门店排班与客诉
+                """;
+        var hyphenCheck = AiDeepAnalysisService.ensureWorkExperienceIntegrity(hyphenAndParenMaster, hyphenMissingRole);
+        assertTrue(hyphenCheck.restored(), "「公司 - 职位」格式若缺失职位必须识别并补回");
+        assertTrue(hyphenCheck.markdown().contains("门店主管"), "必须恢复「蓝海零售 - 门店主管」的职位");
+        assertEquals(1, hyphenCheck.markdown().split("宏图商贸有限公司", -1).length - 1,
+                "「宏图商贸有限公司（运营专员 · 2020.05 - 2022.06）」改写排版后应识别为完整，不可重复追加");
+
+        // (E) #6 Stage 3 自动同步面对未手改的旧版待升级定制稿，使用只读 isManuallyEditedText 不再与自带乐观锁自相冲突
+        com.zeqi.application.entity.BossJobDataEntity legacyJob = new com.zeqi.application.entity.BossJobDataEntity();
+        legacyJob.setId(902L);
+        legacyJob.setJobName("全渠道运营总监");
+        legacyJob.setCompanyName("明途零售");
+        var legacyTailoredSaved = resumeService.saveJobSuggestion(masterId, ResumeModels.SaveTailoredResumeRequest.builder()
+                .targetPlatform("boss")
+                .targetJobId(902L)
+                .targetJobTitle("全渠道运营总监")
+                .targetCompanyName("明途零售")
+                .tailoredMarkdown("# 明途零售 · 简历优化建议清单\n\n- 旧版清单形态")
+                .tailorReport(ResumeModels.ResumeTailorWorkbenchDto.builder()
+                        .sourceResumeId(masterId)
+                        .targetPlatform("boss")
+                        .targetJobId(902L)
+                        .targetJobTitle("全渠道运营总监")
+                        .targetCompanyName("明途零售")
+                        .tailoredSummary("旧版摘要")
+                        .build())
+                .build());
+        Long legacyJobTailoredId = legacyTailoredSaved.resume().getId();
+        var freshStage3Pack = com.zeqi.application.scoring.dto.Phase3Models.ResumeTailorPackDto.builder()
+                .sourceResumeId(masterId)
+                .targetPositioning("全渠道运营总监")
+                .tailoredSummary("Stage 3 最新完整同步摘要")
+                .tailoredResumeMarkdown(masterMd + "\n- Stage 3 最新同步验证标记")
+                .build();
+        ReflectionTestUtils.invokeMethod(stage3Service, "autoSyncStage3ToResumeCenter",
+                "boss", legacyJob, null, freshStage3Pack, 0L);
+        assertTrue(resumeService.getResumeDetail(legacyJobTailoredId).draft().getStructuredMarkdown()
+                .contains("Stage 3 最新同步验证标记"),
+                "未手改的旧版定制稿触发 Stage 3 自动同步时，不应因只读检查触发写库而自相冲突丢同步");
+
         // 2. 补回后超出 MAX_STRUCTURED_MARKDOWN_LEN 上限 -> 拒绝静默截断，抛出异常并保留原正文
         String hugeWithoutWork = "# 个人简历 · 超长测试\n\n## 个人优势\n"
                 + "经".repeat(ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN - 80) + "\n\n## 教育背景\n南京财经大学";
