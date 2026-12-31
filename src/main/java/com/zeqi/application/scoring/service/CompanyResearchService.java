@@ -1528,8 +1528,21 @@ public class CompanyResearchService {
 
     /**
      * 只读列出最近做过公开背调或记录过人工备注的公司（0-Key、零写库，供独立「查一家公司」快捷入口回看与匹配本机已有记录）。
+     * 默认保留模糊子串搜索能力（如输入「星河数科」命中「星河数科科技有限公司」）。
      */
     public List<RecentCompanyResearchItem> listRecentCompanyResearches(int limit, String companyNameFilter) {
+        return listRecentCompanyResearches(limit, companyNameFilter, false);
+    }
+
+    /**
+     * 只读列出近期背调或人工备注记录；{@code exactEntityOnly=true} 时仅按同主体规范名/精确名匹配，
+     * 供「该公司的其他城市/行业记录」分组使用，避免近似别家公司串入同主体标签。
+     */
+    public List<RecentCompanyResearchItem> listRecentCompanyResearches(
+            int limit,
+            String companyNameFilter,
+            boolean exactEntityOnly
+    ) {
         if (cacheMapper == null) return List.of();
         int cap = Math.max(1, Math.min(limit <= 0 ? 20 : limit, 50));
         List<CompanyResearchCacheEntity> allRows = cacheMapper.selectList(null);
@@ -1545,9 +1558,11 @@ public class CompanyResearchService {
             if (!normalizedFilter.isEmpty()) {
                 String rowNameLower = normalizeCompanyName(row.getCompanyName()).toLowerCase(Locale.ROOT);
                 String rowEntity = canonicalEntityNameForCacheShare(row.getCompanyName());
-                boolean matched = (!filterEntity.isEmpty() && filterEntity.equals(rowEntity))
-                        || rowNameLower.contains(normalizedFilter)
-                        || normalizedFilter.contains(rowNameLower);
+                boolean sameEntity = (!filterEntity.isEmpty() && filterEntity.equals(rowEntity))
+                        || rowNameLower.equals(normalizedFilter);
+                boolean matched = exactEntityOnly
+                        ? sameEntity
+                        : (sameEntity || rowNameLower.contains(normalizedFilter) || normalizedFilter.contains(rowNameLower));
                 if (!matched) continue;
             }
             ParsedCacheSummary parsed = summarizeCacheRow(row, now);
@@ -1639,18 +1654,25 @@ public class CompanyResearchService {
                     if (bucket != null && !bucket.isEmpty()) {
                         String reqIndustry = normalizeCompanyName(normalizedIndustry).toLowerCase(Locale.ROOT);
                         String reqCity = normalizedCity.toLowerCase(Locale.ROOT);
-                        List<CompanyResearchCacheEntity> compatible = new ArrayList<>();
+                        // 与详情页 findCrossPlatformFallbackCache 保持完全一致的优先级：先精确同名、再法定后缀别名，避免列表漏掉详情已展示的高危预警
+                        List<CompanyResearchCacheEntity> sameNameCompatible = new ArrayList<>();
+                        List<CompanyResearchCacheEntity> aliasCompatible = new ArrayList<>();
                         for (CompanyResearchCacheEntity cand : bucket) {
                             String candCity = GeoLocationService.extractCity(cand.getCityHint(), null).toLowerCase(Locale.ROOT);
                             if (!reqCity.isEmpty() && !candCity.isEmpty() && !reqCity.equals(candCity)) continue;
                             String candIndustry = normalizeCompanyName(cand.getIndustry()).toLowerCase(Locale.ROOT);
                             if (!reqIndustry.isEmpty() && !candIndustry.isEmpty() && !reqIndustry.equals(candIndustry)) continue;
-                            if (isUsablePublicRow(cand, now, parsedCache)) {
-                                compatible.add(cand);
+                            if (!isUsablePublicRow(cand, now, parsedCache)) continue;
+                            if (normalizedName.equals(normalizeCompanyName(cand.getCompanyName()))) {
+                                sameNameCompatible.add(cand);
+                            } else {
+                                aliasCompatible.add(cand);
                             }
                         }
-                        if (compatible.size() == 1) {
-                            evidenceRow = compatible.getFirst();
+                        if (sameNameCompatible.size() == 1) {
+                            evidenceRow = sameNameCompatible.getFirst();
+                        } else if (sameNameCompatible.isEmpty() && aliasCompatible.size() == 1) {
+                            evidenceRow = aliasCompatible.getFirst();
                         }
                     }
                 }

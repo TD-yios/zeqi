@@ -86,6 +86,7 @@ type LocalCompanyJobItem = {
 
 type LocalCompanyJobsState = {
   loading: boolean
+  error: string | null
   companyName: string
   totalCount: number
   activeCount: number
@@ -97,6 +98,7 @@ type LocalCompanyJobsState = {
   salaryMaxK: number | null
   cities: string[]
   industries: string[]
+  industryCities: Record<string, string[]>
   platformCounts: Record<string, number>
   items: LocalCompanyJobItem[]
 }
@@ -109,12 +111,14 @@ export default function CompanyLookupTab({
   initialCompany = '',
   initialCity = '',
   initialIndustry = '',
+  refreshTick = 0,
   onOpenJobDetail,
   onNotice,
 }: {
   initialCompany?: string
   initialCity?: string
   initialIndustry?: string
+  refreshTick?: number
   onOpenJobDetail: (platform: PlatformId, rowId: number, trackId?: number | null, tab?: DrawerTab) => void
   onNotice: (notice: { success: boolean; text: string } | null) => void
 }) {
@@ -132,9 +136,13 @@ export default function CompanyLookupTab({
   const [jobsExpanded, setJobsExpanded] = useState(true)
 
   const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
-  const lookupSeqRef = useRef(0)
+  const researchSeqRef = useRef(0)
+  const localJobsSeqRef = useRef(0)
+  const variantsSeqRef = useRef(0)
   const activeScopeRef = useRef<string>('')
+  const activeQueryRef = useRef<{ companyName: string; cityHint: string; industry: string } | null>(null)
   const initialAutoTriggeredRef = useRef<string>('')
+  const lastHandledRefreshTickRef = useRef(0)
 
   const loadRecentCompanies = useCallback(async () => {
     setLoadingRecent(true)
@@ -158,63 +166,83 @@ export default function CompanyLookupTab({
   }, [loadRecentCompanies])
 
   const executeLookup = useCallback(
-    async (rawCompany: string, rawCity = '', rawIndustry = '') => {
+    async (rawCompany: string, rawCity = '', rawIndustry = '', options?: { silent?: boolean }) => {
       const name = rawCompany.trim()
       const city = rawCity.trim()
       const industry = rawIndustry.trim()
       if (!name) {
-        onNotice({ success: false, text: '请先输入要核查的公司名称' })
+        if (!options?.silent) {
+          onNotice({ success: false, text: '请先输入要核查的公司名称' })
+        }
         return
       }
       const scopeKey = makeScopeKey(name, industry, city)
-      const seq = ++lookupSeqRef.current
+      const switchedTarget = activeScopeRef.current !== scopeKey
+      const rSeq = ++researchSeqRef.current
+      const lSeq = ++localJobsSeqRef.current
+      const vSeq = ++variantsSeqRef.current
       activeScopeRef.current = scopeKey
-      setCompanyInput(name)
-      setCityInput(city)
-      setIndustryInput(industry)
-      onNotice(null)
+      activeQueryRef.current = { companyName: name, cityHint: city, industry }
 
-      setResearch((prev) =>
-        prev && prev.scopeKey === scopeKey
-          ? { ...prev, loading: true, error: null }
-          : {
-              scopeKey,
-              companyName: name,
-              cityHint: city,
-              industry,
-              researchKey: '',
-              loading: true,
-              notesLoaded: false,
-              error: null,
-              hasCachedResearch: false,
-              cacheExpired: false,
-              cacheVersion: 0,
-              snapshot: null,
-              evidences: [],
-              redFlags: [],
-              userNotes: null,
-              userNotesUpdatedAt: null,
-              searchConfigured: false,
-              configuredSearchProvider: 'NONE',
-              zhilianCardSupported: false,
-            }
-      )
-      setLocalJobs({
-        loading: true,
-        companyName: name,
-        totalCount: 0,
-        activeCount: 0,
-        closedCount: 0,
-        deliveredCount: 0,
-        starredCount: 0,
-        salaryMinK: null,
-        salaryMedianK: null,
-        salaryMaxK: null,
-        cities: [],
-        industries: [],
-        platformCounts: {},
-        items: [],
-      })
+      if (!options?.silent) {
+        setCompanyInput(name)
+        setCityInput(city)
+        setIndustryInput(industry)
+        onNotice(null)
+      }
+      if (switchedTarget) {
+        setRelatedVariants([])
+      }
+
+      if (!options?.silent) {
+        setResearch((prev) =>
+          prev && prev.scopeKey === scopeKey
+            ? { ...prev, loading: true, error: null }
+            : {
+                scopeKey,
+                companyName: name,
+                cityHint: city,
+                industry,
+                researchKey: '',
+                loading: true,
+                notesLoaded: false,
+                error: null,
+                hasCachedResearch: false,
+                cacheExpired: false,
+                cacheVersion: 0,
+                snapshot: null,
+                evidences: [],
+                redFlags: [],
+                userNotes: null,
+                userNotesUpdatedAt: null,
+                searchConfigured: false,
+                configuredSearchProvider: 'NONE',
+                zhilianCardSupported: false,
+              }
+        )
+        setLocalJobs((prev) =>
+          prev && !switchedTarget
+            ? { ...prev, loading: true, error: null }
+            : {
+                loading: true,
+                error: null,
+                companyName: name,
+                totalCount: 0,
+                activeCount: 0,
+                closedCount: 0,
+                deliveredCount: 0,
+                starredCount: 0,
+                salaryMinK: null,
+                salaryMedianK: null,
+                salaryMaxK: null,
+                cities: [],
+                industries: [],
+                industryCities: {},
+                platformCounts: {},
+                items: [],
+              }
+        )
+      }
 
       const researchParams = new URLSearchParams({ companyName: name })
       if (city) researchParams.set('cityHint', city)
@@ -223,7 +251,7 @@ export default function CompanyLookupTab({
       const localParams = new URLSearchParams({ companyName: name })
       if (city) localParams.set('cityHint', city)
 
-      const variantParams = new URLSearchParams({ companyName: name, limit: '8' })
+      const variantParams = new URLSearchParams({ companyName: name, limit: '8', exactEntity: 'true' })
 
       const [resResearch, resLocal, resVariants] = await Promise.allSettled([
         fetch(`${API_BASE}/api/scoring/company-research?${researchParams.toString()}`, { cache: 'no-store' }),
@@ -231,84 +259,104 @@ export default function CompanyLookupTab({
         fetch(`${API_BASE}/api/scoring/company-research/recent?${variantParams.toString()}`, { cache: 'no-store' }),
       ])
 
-      if (seq !== lookupSeqRef.current) return
-
-      if (resResearch.status === 'fulfilled') {
-        const data = await resResearch.value.json().catch(() => ({}))
-        if (resResearch.value.ok && data.success) {
-          const snap = (data.snapshot as CompanySnapshot | null) ?? null
-          setResearch({
-            scopeKey,
-            companyName: String(data.companyName || name),
-            cityHint: city,
-            industry,
-            researchKey: String(data.researchKey || ''),
-            loading: false,
-            notesLoaded: true,
-            error: null,
-            hasCachedResearch: Boolean(data.hasCachedResearch),
-            cacheExpired: Boolean(data.cacheExpired),
-            cacheVersion: Number(data.cacheVersion ?? 0),
-            snapshot: snap,
-            evidences: Array.isArray(data.evidences) ? (data.evidences as EvidenceItem[]) : [],
-            redFlags: Array.isArray(data.redFlags) ? (data.redFlags as RedFlagItem[]) : [],
-            userNotes: typeof data.userNotes === 'string' && data.userNotes.trim() ? data.userNotes : null,
-            userNotesUpdatedAt: typeof data.userNotesUpdatedAt === 'string' ? data.userNotesUpdatedAt : null,
-            searchConfigured: Boolean(data.searchConfigured),
-            configuredSearchProvider: String(data.configuredSearchProvider || 'NONE'),
-            zhilianCardSupported: Boolean(data.zhilianCardSupported),
-          })
+      if (rSeq === researchSeqRef.current) {
+        if (resResearch.status === 'fulfilled') {
+          const data = await resResearch.value.json().catch(() => null)
+          if (rSeq === researchSeqRef.current) {
+            if (resResearch.value.ok && data?.success) {
+              const snap = (data.snapshot as CompanySnapshot | null) ?? null
+              setResearch({
+                scopeKey,
+                companyName: String(data.companyName || name),
+                cityHint: city,
+                industry,
+                researchKey: String(data.researchKey || ''),
+                loading: false,
+                notesLoaded: true,
+                error: null,
+                hasCachedResearch: Boolean(data.hasCachedResearch),
+                cacheExpired: Boolean(data.cacheExpired),
+                cacheVersion: Number(data.cacheVersion ?? 0),
+                snapshot: snap,
+                evidences: Array.isArray(data.evidences) ? (data.evidences as EvidenceItem[]) : [],
+                redFlags: Array.isArray(data.redFlags) ? (data.redFlags as RedFlagItem[]) : [],
+                userNotes: typeof data.userNotes === 'string' && data.userNotes.trim() ? data.userNotes : null,
+                userNotesUpdatedAt: typeof data.userNotesUpdatedAt === 'string' ? data.userNotesUpdatedAt : null,
+                searchConfigured: Boolean(data.searchConfigured),
+                configuredSearchProvider: String(data.configuredSearchProvider || 'NONE'),
+                zhilianCardSupported: Boolean(data.zhilianCardSupported),
+              })
+            } else {
+              setResearch((prev) =>
+                prev && prev.scopeKey === scopeKey
+                  ? { ...prev, loading: false, error: data?.message || `读取背调失败（HTTP ${resResearch.value.status}）` }
+                  : prev
+              )
+            }
+          }
         } else {
           setResearch((prev) =>
             prev && prev.scopeKey === scopeKey
-              ? { ...prev, loading: false, error: data.message || `读取背调失败（HTTP ${resResearch.value.status}）` }
+              ? { ...prev, loading: false, error: '连接后端服务失败，请检查服务是否在线' }
               : prev
           )
         }
-      } else {
-        setResearch((prev) =>
-          prev && prev.scopeKey === scopeKey
-            ? { ...prev, loading: false, error: '连接后端服务失败，请检查服务是否在线' }
-            : prev
-        )
       }
 
-      if (resLocal.status === 'fulfilled') {
-        const localData = await resLocal.value.json().catch(() => ({}))
-        if (resLocal.value.ok && localData.success) {
-          setLocalJobs({
-            loading: false,
-            companyName: String(localData.companyName || name),
-            totalCount: Number(localData.totalCount ?? 0),
-            activeCount: Number(localData.activeCount ?? 0),
-            closedCount: Number(localData.closedCount ?? 0),
-            deliveredCount: Number(localData.deliveredCount ?? 0),
-            starredCount: Number(localData.starredCount ?? 0),
-            salaryMinK: typeof localData.salaryMinK === 'number' ? localData.salaryMinK : null,
-            salaryMedianK: typeof localData.salaryMedianK === 'number' ? localData.salaryMedianK : null,
-            salaryMaxK: typeof localData.salaryMaxK === 'number' ? localData.salaryMaxK : null,
-            cities: Array.isArray(localData.cities) ? localData.cities : [],
-            industries: Array.isArray(localData.industries) ? localData.industries : [],
-            platformCounts:
-              localData.platformCounts && typeof localData.platformCounts === 'object' ? localData.platformCounts : {},
-            items: Array.isArray(localData.items) ? (localData.items as LocalCompanyJobItem[]) : [],
-          })
+      if (lSeq === localJobsSeqRef.current) {
+        if (resLocal.status === 'fulfilled') {
+          const localData = await resLocal.value.json().catch(() => null)
+          if (lSeq === localJobsSeqRef.current) {
+            if (resLocal.value.ok && localData?.success) {
+              setLocalJobs({
+                loading: false,
+                error: null,
+                companyName: String(localData.companyName || name),
+                totalCount: Number(localData.totalCount ?? 0),
+                activeCount: Number(localData.activeCount ?? 0),
+                closedCount: Number(localData.closedCount ?? 0),
+                deliveredCount: Number(localData.deliveredCount ?? 0),
+                starredCount: Number(localData.starredCount ?? 0),
+                salaryMinK: typeof localData.salaryMinK === 'number' ? localData.salaryMinK : null,
+                salaryMedianK: typeof localData.salaryMedianK === 'number' ? localData.salaryMedianK : null,
+                salaryMaxK: typeof localData.salaryMaxK === 'number' ? localData.salaryMaxK : null,
+                cities: Array.isArray(localData.cities) ? localData.cities : [],
+                industries: Array.isArray(localData.industries) ? localData.industries : [],
+                industryCities:
+                  localData.industryCities && typeof localData.industryCities === 'object'
+                    ? (localData.industryCities as Record<string, string[]>)
+                    : {},
+                platformCounts:
+                  localData.platformCounts && typeof localData.platformCounts === 'object'
+                    ? localData.platformCounts
+                    : {},
+                items: Array.isArray(localData.items) ? (localData.items as LocalCompanyJobItem[]) : [],
+              })
+            } else {
+              const errMsg = localData?.message || `读取本机历史足迹失败（HTTP ${resLocal.value.status}）`
+              setLocalJobs((prev) => (prev ? { ...prev, loading: false, error: errMsg } : null))
+            }
+          }
         } else {
-          setLocalJobs((prev) => (prev ? { ...prev, loading: false } : null))
+          setLocalJobs((prev) =>
+            prev ? { ...prev, loading: false, error: '连接后端服务失败，无法读取本机历史足迹' } : null
+          )
         }
-      } else {
-        setLocalJobs((prev) => (prev ? { ...prev, loading: false } : null))
       }
 
-      if (resVariants.status === 'fulfilled') {
-        const vData = await resVariants.value.json().catch(() => ({}))
-        if (resVariants.value.ok && vData.success && Array.isArray(vData.items)) {
-          setRelatedVariants(vData.items as RecentCompanyItem[])
-        } else {
+      if (vSeq === variantsSeqRef.current) {
+        if (resVariants.status === 'fulfilled') {
+          const vData = await resVariants.value.json().catch(() => null)
+          if (vSeq === variantsSeqRef.current) {
+            if (resVariants.value.ok && vData?.success && Array.isArray(vData.items)) {
+              setRelatedVariants(vData.items as RecentCompanyItem[])
+            } else if (!options?.silent) {
+              setRelatedVariants([])
+            }
+          }
+        } else if (!options?.silent) {
           setRelatedVariants([])
         }
-      } else {
-        setRelatedVariants([])
       }
     },
     [onNotice]
@@ -322,6 +370,17 @@ export default function CompanyLookupTab({
     initialAutoTriggeredRef.current = sig
     void executeLookup(trimmed, initialCity, initialIndustry)
   }, [initialCompany, initialCity, initialIndustry, executeLookup])
+
+  // 当从本页打开的岗位抽屉修改了人工备注、刷新了背调、变更了星标或投递状态时，静默回刷当前公司与近期列表
+  useEffect(() => {
+    if (!refreshTick || refreshTick === lastHandledRefreshTickRef.current) return
+    lastHandledRefreshTickRef.current = refreshTick
+    void loadRecentCompanies()
+    const cur = activeQueryRef.current
+    if (cur && cur.companyName) {
+      void executeLookup(cur.companyName, cur.cityHint, cur.industry, { silent: true })
+    }
+  }, [refreshTick, executeLookup, loadRecentCompanies])
 
   const runRefreshCompany = async (zhilianCardOnly: boolean) => {
     if (!research || !research.companyName.trim() || refreshingScope === research.scopeKey || research.loading) return
@@ -348,7 +407,7 @@ export default function CompanyLookupTab({
       })
       if (data.success) {
         if (activeScopeRef.current === targetScope) {
-          lookupSeqRef.current += 1
+          researchSeqRef.current += 1
           const nextSnap = (data.snapshot as CompanySnapshot | null) ?? null
           setResearch((prev) => {
             if (!prev || prev.scopeKey !== targetScope) return prev
@@ -568,7 +627,11 @@ export default function CompanyLookupTab({
                 本机还有该公司的其他城市/行业记录（点击直切对应缓存与备注）：
               </span>
               {otherVariants.map((v) => {
-                const label = [v.cityHint || '不限城市', v.industry || '不限行业'].join(' · ')
+                const sub = [v.cityHint || '不限城市', v.industry || '不限行业'].join(' · ')
+                const label =
+                  v.companyName && v.companyName !== research.companyName
+                    ? `${v.companyName}（${sub}）`
+                    : sub
                 return (
                   <button
                     key={v.researchKey}
@@ -694,6 +757,17 @@ export default function CompanyLookupTab({
                       <span className="inline-flex items-center gap-1 text-muted-foreground">
                         <Loader2 className="h-3 w-3 animate-spin" /> 扫描中…
                       </span>
+                    ) : localJobs.error ? (
+                      <span className="inline-flex items-center gap-2 text-[11.5px] text-amber-700 dark:text-amber-300">
+                        <span>{localJobs.error}</span>
+                        <button
+                          type="button"
+                          onClick={() => void executeLookup(research.companyName, research.cityHint, research.industry)}
+                          className="inline-flex items-center gap-1 rounded border border-amber-500/40 px-1.5 py-0.5 text-[10.5px] font-medium hover:bg-amber-500/10 cursor-pointer"
+                        >
+                          <RefreshCw className="h-2.5 w-2.5" /> 重试
+                        </button>
+                      </span>
                     ) : localJobs.totalCount > 0 ? (
                       <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted-foreground">
                         <span>
@@ -754,22 +828,21 @@ export default function CompanyLookupTab({
                           <span className="text-muted-foreground ml-1">按本机行业精确对齐：</span>
                         )}
                         {!industryInput.trim() &&
-                          localJobs.industries.slice(0, 4).map((ind) => (
-                            <button
-                              key={ind}
-                              type="button"
-                              onClick={() =>
-                                void executeLookup(
-                                  research.companyName,
-                                  cityInput.trim() || localJobs.cities[0] || '',
-                                  ind
-                                )
-                              }
-                              className="rounded-full border border-slate-200 dark:border-white/15 px-2 py-0.5 text-[10.5px] text-foreground/80 hover:border-primary/50 hover:text-primary cursor-pointer"
-                            >
-                              {ind}
-                            </button>
-                          ))}
+                          localJobs.industries.slice(0, 4).map((ind) => {
+                            const matchedCities = localJobs.industryCities?.[ind] || []
+                            const targetCity =
+                              cityInput.trim() || (matchedCities.length === 1 ? matchedCities[0] : '')
+                            return (
+                              <button
+                                key={ind}
+                                type="button"
+                                onClick={() => void executeLookup(research.companyName, targetCity, ind)}
+                                className="rounded-full border border-slate-200 dark:border-white/15 px-2 py-0.5 text-[10.5px] text-foreground/80 hover:border-primary/50 hover:text-primary cursor-pointer"
+                              >
+                                {ind}
+                              </button>
+                            )
+                          })}
                       </div>
                     )}
 

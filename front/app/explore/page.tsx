@@ -176,6 +176,7 @@ function ExplorePageContent() {
   const [aiConfigured, setAiConfigured] = useState(false)
   const [starredCount, setStarredCount] = useState(0)
   const [starsRefreshTick, setStarsRefreshTick] = useState(0)
+  const [companyRefreshTick, setCompanyRefreshTick] = useState(0)
 
   // 折叠抽屉状态：默认全部收起，保证首屏零噪音直出岗位列表
   const [directionOpen, setDirectionOpen] = useState(false)
@@ -209,6 +210,7 @@ function ExplorePageContent() {
   const [deliveringId, setDeliveringId] = useState<number | null>(null)
   const drawerDelivery = useDrawerDelivery(drawerPlatform, drawerJob, drawerTrackId, () => {
     if (drawerJob) void openJobDetailById(drawerPlatform, drawerJob.id, drawerTrackId)
+    setCompanyRefreshTick((t) => t + 1)
   })
   const [blacklistingCompany, setBlacklistingCompany] = useState<string | null>(null)
   const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
@@ -966,6 +968,7 @@ function ExplorePageContent() {
         )
         setNotice({ success: true, text: data.message || '已标记为已投递并加入「面试与 Offer」' })
         setStarsRefreshTick((t) => t + 1)
+        setCompanyRefreshTick((t) => t + 1)
       } else {
         setNotice({ success: false, text: data.message || '标记已投递失败' })
       }
@@ -1004,6 +1007,7 @@ function ExplorePageContent() {
         )
         setNotice({ success: true, text: data.message || '已撤销标记并恢复为未投递' })
         setStarsRefreshTick((t) => t + 1)
+        setCompanyRefreshTick((t) => t + 1)
       } else {
         setNotice({ success: false, text: data.message || '撤销标记失败' })
       }
@@ -1060,6 +1064,7 @@ function ExplorePageContent() {
       notifyStarsChanged()
     }
     setStarsRefreshTick((t) => t + 1)
+    setCompanyRefreshTick((t) => t + 1)
     setNotice({
       success: true,
       text: data.message || (nextStarred ? '已加入「我关注的岗位」' : '已取消关注'),
@@ -1486,6 +1491,7 @@ function ExplorePageContent() {
           initialCompany={companyLookupSeed.company}
           initialCity={companyLookupSeed.city}
           initialIndustry={companyLookupSeed.industry}
+          refreshTick={companyRefreshTick}
           onOpenJobDetail={(p, rowId, trackId, tab) => void openJobDetailById(p, rowId, trackId, tab)}
           onNotice={setNotice}
         />
@@ -2267,8 +2273,13 @@ function ExplorePageContent() {
         onToggleIgnore={(target) => void handleDrawerToggleIgnore(target)}
         onBlacklistCompany={(comp) => void handleDrawerBlacklistCompany(comp)}
         onQueueAiDeep={handleDrawerQueueAiDeep}
+        onCompanyNotesChanged={() => setCompanyRefreshTick((t) => t + 1)}
+        onCompanyResearchRefreshed={() => setCompanyRefreshTick((t) => t + 1)}
         onReportNotice={setNotice}
-        onTrackerChanged={() => setStarsRefreshTick((t) => t + 1)}
+        onTrackerChanged={() => {
+          setStarsRefreshTick((t) => t + 1)
+          setCompanyRefreshTick((t) => t + 1)
+        }}
       />
 
       {aiConfirmDialog}

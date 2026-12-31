@@ -795,6 +795,246 @@ class ZhilianCompanyCardResearchTest {
         assertEquals(400, blankResp.getStatusCode().value());
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    void companyLookupIsolatesIndustryExactEntityBadgesDedupClosedOverseasSortingAndOverviewSkip(@TempDir Path tempDir) throws Exception {
+        SqlSessionTemplate sqlSession = initDb(tempDir);
+        CompanyResearchCacheMapper cacheMapper = sqlSession.getMapper(CompanyResearchCacheMapper.class);
+        JobEvaluationMapper evalMapper = sqlSession.getMapper(JobEvaluationMapper.class);
+
+        WebSearchService webSearch = mock(WebSearchService.class);
+        when(webSearch.isConfigured()).thenReturn(false);
+        when(webSearch.getConfiguredProvider()).thenReturn(WebSearchService.PROVIDER_NONE);
+
+        CompanyResearchService researchService = new CompanyResearchService(
+                cacheMapper, evalMapper, webSearch);
+        ZhilianCompanyCardFetcher fetcher = mock(ZhilianCompanyCardFetcher.class);
+        researchService.setZhilianCompanyCardFetcherForTesting(fetcher);
+
+        var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+        // 1. 回归 C3 + C2：同城同行业同时存在「甲乙科技」（高危）与「甲乙科技有限公司」，以及近似别家公司「甲乙科技传媒有限公司」
+        CompanyResearchCacheEntity exactRisk = new CompanyResearchCacheEntity();
+        exactRisk.setResearchKey(researchService.getCachedCompanyResearch("甲乙科技", "软件/IT服务", "北京").researchKey());
+        exactRisk.setCompanyName("甲乙科技");
+        exactRisk.setIndustry("软件/IT服务");
+        exactRisk.setCityHint("北京");
+        exactRisk.setCacheVersion(1);
+        exactRisk.setSnapshotJson(mapper.writeValueAsString(CompanySnapshotDto.builder()
+                .companyName("甲乙科技").industry("软件/IT服务").cityHint("北京")
+                .webSearchEnabled(true).searchProvider("BOCHA").build()));
+        exactRisk.setEvidencesJson(mapper.writeValueAsString(List.of(EvidenceItemDto.builder()
+                .title("公开报道").url("https://news.example.com/ab").snippet("欠薪预警").verified(true).build())));
+        exactRisk.setRedFlagsJson(mapper.writeValueAsString(List.of(
+                com.zeqi.application.scoring.dto.Phase3Models.RedFlagDto.builder()
+                        .severity("HIGH").title("拖欠工资").detail("公开仲裁").verified(true).build())));
+        exactRisk.setUpdatedAt(LocalDateTime.now().minusMinutes(10));
+        exactRisk.setExpiresAt(LocalDateTime.now().plusDays(10));
+        cacheMapper.insert(exactRisk);
+
+        CompanyResearchCacheEntity aliasRow = new CompanyResearchCacheEntity();
+        aliasRow.setResearchKey(researchService.getCachedCompanyResearch("甲乙科技有限公司", "软件/IT服务", "北京").researchKey());
+        aliasRow.setCompanyName("甲乙科技有限公司");
+        aliasRow.setIndustry("软件/IT服务");
+        aliasRow.setCityHint("北京");
+        aliasRow.setCacheVersion(1);
+        aliasRow.setSnapshotJson(mapper.writeValueAsString(CompanySnapshotDto.builder()
+                .companyName("甲乙科技有限公司").industry("软件/IT服务").cityHint("北京")
+                .webSearchEnabled(true).searchProvider("BOCHA").build()));
+        aliasRow.setEvidencesJson(exactRisk.getEvidencesJson());
+        aliasRow.setRedFlagsJson("[]");
+        aliasRow.setUpdatedAt(LocalDateTime.now().minusMinutes(20));
+        aliasRow.setExpiresAt(LocalDateTime.now().plusDays(10));
+        cacheMapper.insert(aliasRow);
+
+        researchService.saveUserNotes("甲乙科技传媒有限公司", "广告传媒", "上海", "别家近似公司备注");
+
+        // C3：查询无行业「甲乙科技」，详情与列表徽章必须一致优先精确同名命中高危预警
+        var detail = researchService.getCachedCompanyResearch("甲乙科技", "", "北京");
+        assertEquals(1, detail.redFlags().size());
+        var listItem = ScoringModels.RecommendationItemDto.builder()
+                .id(11L).companyName("甲乙科技").industry("").location("北京·朝阳区").build();
+        researchService.attachResearchBadges(List.of(listItem));
+        assertNotNull(listItem.getCompanyResearchBadge(), "列表徽章不得漏掉详情已展示的高危预警");
+        assertEquals(1, listItem.getCompanyResearchBadge().getHighRiskCount());
+
+        // C2：模糊搜索保留近似公司；exactEntity=true 仅返回同主体（排除「甲乙科技传媒有限公司」）
+        var fuzzyRecent = researchService.listRecentCompanyResearches(10, "甲乙科技", false);
+        assertEquals(3, fuzzyRecent.size());
+        var strictRecent = researchService.listRecentCompanyResearches(10, "甲乙科技", true);
+        assertEquals(2, strictRecent.size());
+        assertTrue(strictRecent.stream().noneMatch(it -> it.companyName().contains("传媒")));
+
+        // 2. 回归 C1 + C5 + C6 + C7 + C8 + C9
+        ZhilianJobDataEntity zSoft = new ZhilianJobDataEntity();
+        zSoft.setId(801L);
+        zSoft.setJobId("CC200000001J0001");
+        zSoft.setJobTitle("后端开发");
+        zSoft.setCompanyName("甲乙科技");
+        zSoft.setCompanyNumber("CZ200000001");
+        zSoft.setSalary("10-20K");
+        zSoft.setLocation("北京·海淀区");
+        zSoft.setIndustry("金融");
+        zSoft.setDeliveryStatus("未投递");
+        zSoft.setJobLink("https://www.zhaopin.com/jobdetail/CC200000001J0001.htm");
+
+        // 同 jobKey 历史重复行（C7）
+        var zSoftCanonNew = ZhilianPlatformJobAdapter.toCanonical(zSoft);
+        zSoftCanonNew.setLastSeenAt(LocalDateTime.of(2026, 12, 31, 10, 0));
+        var zSoftCanonOld = ZhilianPlatformJobAdapter.toCanonical(zSoft);
+        zSoftCanonOld.setId(800L);
+        zSoftCanonOld.setSalary("40-50K");
+        zSoftCanonOld.setLastSeenAt(LocalDateTime.of(2026, 12, 20, 10, 0));
+
+        // 同智联平台上的新加坡海外岗（C8：不得混入国内人民币月薪中位数）
+        var zOverseas = com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .id(802L)
+                .jobKey("CC200000001J0002")
+                .companyName("甲乙科技")
+                .companyNumber("CZ200000001")
+                .jobName("新加坡运维")
+                .salary("30-40K")
+                .location("新加坡")
+                .industry("软件/IT服务")
+                .deliveryStatus("未投递")
+                .lastSeenAt(LocalDateTime.of(2026, 12, 31, 9, 0))
+                .build();
+
+        // 上海教育岗位（C5：校验 industryCities 不乱拼北京）
+        var zShanghaiEdu = com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN)
+                .id(803L)
+                .jobKey("CC200000001J0003")
+                .companyName("甲乙科技")
+                .companyNumber("CZ200000001")
+                .jobName("教研专家")
+                .salary("10-20K")
+                .location("上海·徐汇区")
+                .industry("教育")
+                .deliveryStatus("未投递")
+                .lastSeenAt(LocalDateTime.of(2026, 12, 31, 8, 0))
+                .build();
+
+        // 额外构造 31 条更新的未投未星标在招岗 + 1 条更旧的已投岗 + 1 条更旧的已星标岗（验证 C9 截取前 30 条不挤掉已投/星标）
+        List<com.zeqi.application.scoring.platform.CanonicalJob> zAll = new ArrayList<>();
+        zAll.add(zSoftCanonOld);
+        zAll.add(zSoftCanonNew);
+        zAll.add(zOverseas);
+        zAll.add(zShanghaiEdu);
+        zAll.add(com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN).id(850L).jobKey("old-delivered")
+                .companyName("甲乙科技").companyNumber("CZ200000001").jobName("旧已投岗")
+                .salary("10-20K").location("北京").industry("软件/IT服务")
+                .deliveryStatus("已投递").lastSeenAt(LocalDateTime.of(2026, 12, 1, 8, 0)).build());
+        zAll.add(com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_ZHILIAN).id(851L).jobKey("old-starred")
+                .companyName("甲乙科技").companyNumber("CZ200000001").jobName("旧星标岗")
+                .salary("10-20K").location("北京").industry("软件/IT服务")
+                .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 2, 8, 0)).build());
+        for (int i = 0; i < 31; i++) {
+            zAll.add(com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                    .platform(ScoringModels.PLATFORM_ZHILIAN).id(900L + i).jobKey("fresh-" + i)
+                    .companyName("甲乙科技").companyNumber("CZ200000001").jobName("新岗-" + i)
+                    .salary("10-20K").location("北京").industry("软件/IT服务")
+                    .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 12, 0).plusMinutes(i)).build());
+        }
+
+        // C6：央国企已过报名截止（CLOSED_CONFIRMED + 已过报名截止）+ 普通已停招岗，均须计入 closedCount
+        var soeExpired = com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_SOE).id(990L).jobKey("soe-expired")
+                .companyName("甲乙科技").jobName("央国企截止岗")
+                .observationStatus(com.zeqi.application.service.BossService.OBS_CLOSED_CONFIRMED)
+                .recruitmentStatus("已过报名截止")
+                .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
+        var bossStopped = com.zeqi.application.scoring.platform.CanonicalJob.builder()
+                .platform(ScoringModels.PLATFORM_BOSS).id(991L).jobKey("boss-stopped")
+                .companyName("甲乙科技").jobName("停招测试岗")
+                .recruitmentStatus("已停招")
+                .deliveryStatus("未投递").lastSeenAt(LocalDateTime.of(2026, 12, 31, 18, 0)).build();
+
+        PlatformJobAdapter zhilianAdapter = mock(PlatformJobAdapter.class);
+        when(zhilianAdapter.platform()).thenReturn(ScoringModels.PLATFORM_ZHILIAN);
+        when(zhilianAdapter.listAllJobs()).thenReturn(zAll);
+
+        PlatformJobAdapter soeAdapter = mock(PlatformJobAdapter.class);
+        when(soeAdapter.platform()).thenReturn(ScoringModels.PLATFORM_SOE);
+        when(soeAdapter.listAllJobs()).thenReturn(List.of(soeExpired));
+
+        PlatformJobAdapter bossAdapter = mock(PlatformJobAdapter.class);
+        when(bossAdapter.platform()).thenReturn(ScoringModels.PLATFORM_BOSS);
+        when(bossAdapter.listAllJobs()).thenReturn(List.of(bossStopped));
+
+        PlatformJobAdapterRegistry registry = mock(PlatformJobAdapterRegistry.class);
+        when(registry.find(anyString())).thenReturn(java.util.Optional.empty());
+        when(registry.find(ScoringModels.PLATFORM_ZHILIAN)).thenReturn(java.util.Optional.of(zhilianAdapter));
+        when(registry.find(ScoringModels.PLATFORM_SOE)).thenReturn(java.util.Optional.of(soeAdapter));
+        when(registry.find(ScoringModels.PLATFORM_BOSS)).thenReturn(java.util.Optional.of(bossAdapter));
+
+        com.zeqi.application.scoring.service.StarredJobService starredService =
+                mock(com.zeqi.application.scoring.service.StarredJobService.class);
+        when(starredService.loadStarredTimeMap(anyString())).thenReturn(Map.of());
+        when(starredService.loadStarredTimeMap(ScoringModels.PLATFORM_ZHILIAN))
+                .thenReturn(Map.of("old-starred", LocalDateTime.of(2026, 12, 30, 10, 0)));
+
+        ScoringController controller = new ScoringController(
+                null, null, null, null, null, null, null, null, webSearch, researchService, null, null, null, null, registry);
+        org.springframework.test.util.ReflectionTestUtils.setField(controller, "starredJobService", starredService);
+
+        // C1：同名不同行业（服装纺织 vs 本机只有金融/软件/教育）不得匹配智联企业号
+        var diffIndResp = controller.getCompanyResearch("甲乙科技", "服装纺织", "北京", null, null, null, null, null);
+        assertEquals(Boolean.FALSE, diffIndResp.getBody().get("zhilianCardSupported"),
+                "同名异业不得匹配本机其他行业的智联企业号");
+        var sameIndResp = controller.getCompanyResearch("甲乙科技", "软件/IT服务", "北京", null, null, null, null, null);
+        assertEquals(Boolean.TRUE, sameIndResp.getBody().get("zhilianCardSupported"));
+
+        // C6 + C7 + C8 + C9 + C5
+        var localResp = controller.listLocalCompanyJobs("甲乙科技", null);
+        Map<String, Object> body = localResp.getBody();
+        assertNotNull(body);
+        // 智联 36 条（37 去重 1） + 央国企 1 + Boss 1 = 38
+        assertEquals(38, body.get("totalCount"), "同 jobKey 历史行必须先去重再计数");
+        assertEquals(36, body.get("activeCount"));
+        assertEquals(2, body.get("closedCount"), "已过报名截止的央国企岗与已停招岗均须归入已停招");
+        assertEquals(15.0, body.get("salaryMedianK"), "国内平台上的新加坡海外岗不得拉高国内人民币月薪中位数");
+
+        Map<String, List<String>> industryCities = (Map<String, List<String>>) body.get("industryCities");
+        assertEquals(List.of("上海"), industryCities.get("教育"), "行业快捷按钮应映射到实际存在的城市");
+        assertEquals(List.of("北京"), industryCities.get("金融"));
+
+        List<Map<String, Object>> items = (List<Map<String, Object>>) body.get("items");
+        assertEquals(30, items.size());
+        assertEquals("old-delivered", items.get(0).get("jobKey"), "在招且已投岗位应排在首位不被截断");
+        assertEquals("old-starred", items.get(1).get("jobKey"), "在招且已星标岗位应紧随已投排在第二位不被截断");
+
+        // C12：首页 listPlatformUndeliveredForOverview 不得在各平台查询阶段重复调 attachResearchBadges
+        CompanyResearchService spyResearch = mock(CompanyResearchService.class);
+        com.zeqi.application.service.BossService bossServiceMock = mock(com.zeqi.application.service.BossService.class);
+        PreScreenScoringService preScreenMock = mock(PreScreenScoringService.class);
+        when(preScreenMock.isRescoringInProgress(anyLong())).thenReturn(false);
+        when(preScreenMock.rescoreJobsConsistent(anyString(), any(), anyLong()))
+                .thenReturn(new PreScreenScoringService.RescoreSummary(0, 0, 0, false));
+        com.zeqi.application.scoring.service.BossRecommendationService recService =
+                new com.zeqi.application.scoring.service.BossRecommendationService(
+                        bossServiceMock, mock(PreferenceProfileService.class), preScreenMock, evalMapper);
+        org.springframework.test.util.ReflectionTestUtils.setField(recService, "companyResearchService", spyResearch);
+        BossJobDataEntity sampleJob = new BossJobDataEntity();
+        sampleJob.setId(1L);
+        sampleJob.setEncryptId("e1");
+        sampleJob.setCompanyName("甲乙科技");
+        sampleJob.setJobName("Java工程师");
+        sampleJob.setDeliveryStatus("未投递");
+        var overviewResult = recService.listPlatformUndeliveredForOverview(
+                ScoringModels.PLATFORM_BOSS,
+                null,
+                List.of(sampleJob),
+                List.of(),
+                Map.of(),
+                ScoringModels.PreferenceProfileDto.builder().build()
+        );
+        assertEquals(1, overviewResult.getItems().size());
+        verify(spyResearch, never()).attachResearchBadges(anyList());
+    }
+
     private static SqlSessionTemplate initDb(Path tempDir) {
         SQLiteDataSource ds = new SQLiteDataSource();
         ds.setUrl("jdbc:sqlite:" + tempDir.resolve("zhilian-card.db").toAbsolutePath().toString().replace('\\', '/'));
