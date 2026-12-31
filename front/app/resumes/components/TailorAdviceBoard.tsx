@@ -160,6 +160,8 @@ export default function TailorAdviceBoard({
   onOpenZoomImage,
   onOpenBossGreeting,
   onMasterAdopted,
+  initialBoardTab,
+  initialEditMode = false,
 }: {
   resume: ResumeSummary
   tailorReport: ResumeTailorWorkbenchResult | null
@@ -180,10 +182,10 @@ export default function TailorAdviceBoard({
   onCancelEditTitle: () => void
   onSaveGreeting: (greeting: string) => Promise<void>
   onSaveTailoredMarkdown?: (markdown: string) => Promise<void>
-  onComposeWithAi?: (adoptedIndexes: number[]) => Promise<void>
+  onComposeWithAi?: (adoptedIndexes: number[], hasUnsavedDraft?: boolean) => Promise<void>
   onRenderTailoredImage?: (markdown: string) => Promise<void>
   onNotice?: (n: { type: 'success' | 'error' | 'warning' | 'info'; text: string }) => void
-  onRegenerate: () => Promise<void>
+  onRegenerate: (hasUnsavedDraft?: boolean) => Promise<void>
   onDeleteResume?: () => Promise<void>
   onJumpMaster: (masterId: number) => void
   onTriggerImageUpload: () => void
@@ -191,6 +193,8 @@ export default function TailorAdviceBoard({
   onOpenZoomImage: () => void
   onOpenBossGreeting?: (resume: ResumeSummary, greetingText: string) => void
   onMasterAdopted?: () => void
+  initialBoardTab?: TailorBoardTab
+  initialEditMode?: boolean
 }) {
   const savedGreeting = summaryText ?? tailorReport?.tailoredGreeting ?? ''
   const [greetingDraft, setGreetingDraft] = useState(savedGreeting)
@@ -202,8 +206,12 @@ export default function TailorAdviceBoard({
     savedTailoredMarkdown,
     reportVersion: tailorReport?.generatedAt ?? JSON.stringify(tailorReport?.rewriteSuggestions ?? []),
   })
-  const [tailoredViewMode, setTailoredViewMode] = useState<'preview' | 'edit'>('preview')
-  const [activeBoardTab, setActiveBoardTab] = useState<TailorBoardTab>('diagnosis')
+  const [tailoredViewMode, setTailoredViewMode] = useState<'preview' | 'edit'>(() =>
+    initialEditMode ? 'edit' : 'preview'
+  )
+  const [activeBoardTab, setActiveBoardTab] = useState<TailorBoardTab>(
+    () => initialBoardTab ?? (initialEditMode ? 'deliverables' : 'diagnosis')
+  )
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [confirmDeleteImageOpen, setConfirmDeleteImageOpen] = useState(false)
   const [confirmDeleteResumeOpen, setConfirmDeleteResumeOpen] = useState(false)
@@ -565,7 +573,7 @@ export default function TailorAdviceBoard({
                   size="sm"
                   variant="outline"
                   disabled={regenerating}
-                  onClick={() => void onRegenerate()}
+                  onClick={() => void onRegenerate(tailoredDirty)}
                   className="h-8 rounded-xl text-xs px-3 border-border/90 shadow-none"
                 >
                   {regenerating ? (
@@ -1091,7 +1099,7 @@ export default function TailorAdviceBoard({
                     type="button"
                     size="sm"
                     disabled={regenerating}
-                    onClick={() => void onRegenerate()}
+                    onClick={() => void onRegenerate(tailoredDirty)}
                     className="h-8 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs"
                   >
                     {regenerating ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Sparkles className="mr-1 h-3 w-3" />}
@@ -1180,7 +1188,7 @@ export default function TailorAdviceBoard({
                         size="sm"
                         variant="outline"
                         disabled={!aiConfigured || composingAi || saving || regenerating}
-                        onClick={() => void onComposeWithAi(doneIndexes)}
+                        onClick={() => void onComposeWithAi(doneIndexes, tailoredDirty)}
                         className="h-8 rounded-xl px-2.5 text-xs shadow-none border-primary/35 text-primary hover:bg-primary/10"
                       >
                         {composingAi ? (
@@ -1267,18 +1275,23 @@ export default function TailorAdviceBoard({
                     />
                     <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                       <span>修改后点「保存微调」持久化到本机；导出 PDF / .md 会立即使用当前内容</span>
-                      {onSaveTailoredMarkdown && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          disabled={saving || !tailoredDirty}
-                          onClick={() => void onSaveTailoredMarkdown(tailoredDraft.trim())}
-                          className="h-8 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
-                        >
-                          {saving ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
-                          保存微调
-                        </Button>
-                      )}
+                      <div className="flex items-center gap-2.5">
+                        <span className={`tabular-nums ${tailoredDraft.length > 12000 ? 'text-rose-600 dark:text-rose-400 font-medium' : ''}`}>
+                          {tailoredDraft.length} / 12000 字{tailoredDraft.length > 12000 ? '（超出上限）' : ''}
+                        </span>
+                        {onSaveTailoredMarkdown && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            disabled={saving || !tailoredDirty || tailoredDraft.trim().length > 12000}
+                            onClick={() => void onSaveTailoredMarkdown(tailoredDraft.trim())}
+                            className="h-8 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
+                          >
+                            {saving ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <Save className="mr-1 h-3 w-3" />}
+                            保存微调
+                          </Button>
+                        )}
+                      </div>
                     </div>
                   </div>
                 )}

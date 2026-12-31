@@ -74,6 +74,7 @@ export type ResumeSummary = {
   rewriteCount?: number
   createdAt?: string
   updatedAt?: string
+  manuallyEditedText?: boolean
 }
 
 export type TailorJobCandidate = {

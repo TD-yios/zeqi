@@ -2809,15 +2809,39 @@ public class AiDeepAnalysisService {
             md.append("> ").append(String.join(" | ", metaParts)).append("\n\n");
         }
 
-        // 预先划分改写建议：已锚定到真实结构化项目的保留原项目归属，其余非项目类/未匹配建议按章节归位，绝不静默丢弃
-        List<ResumeRewriteItemDto> allRewrites = pack.getRewriteSuggestions() != null
-                ? pack.getRewriteSuggestions() : Collections.emptyList();
-        Set<Integer> anchoredRewriteIndexes = new LinkedHashSet<>();
+        // 预先解析母版章节与纯工作经历条目：用于避免工作经历重复进入「核心项目经历」，并确保工作类改写准确合入工作经历
+        ParsedMotherResume parsedMother = parseMotherResume(sanitizedResume);
+        List<MotherSection> pureMotherWorkSections = collectMotherWorkSections(parsedMother, false);
+        boolean hasMotherPureWorkSection = !pureMotherWorkSections.isEmpty();
+        List<WorkEntry> motherPureWorkEntries = extractWorkEntriesFromSections(pureMotherWorkSections);
+
+        boolean hadLegacyBlankTemplate = false;
+        List<ParsedResumeProjectDto> cleanProjects = new ArrayList<>();
         if (structuredProjects != null && !structuredProjects.isEmpty()) {
             for (ParsedResumeProjectDto proj : structuredProjects) {
                 if (proj == null || !isNonBlank(proj.getName())) continue;
-                anchoredRewriteIndexes.addAll(findAnchoredRewriteIndexes(proj.getName(), allRewrites));
+                if (isLegacyBlankTemplateProject(proj)) {
+                    hadLegacyBlankTemplate = true;
+                    continue;
+                }
+                cleanProjects.add(proj);
             }
+        }
+
+        // 预先划分改写建议：已锚定到真实结构化项目的保留原项目归属，其余非项目类/未匹配建议按章节归位，绝不静默丢弃
+        List<ResumeRewriteItemDto> allRewrites = pack.getRewriteSuggestions() != null
+                ? pack.getRewriteSuggestions() : Collections.emptyList();
+        List<ParsedResumeProjectDto> projectCandidates = new ArrayList<>();
+        Set<Integer> anchoredRewriteIndexes = new LinkedHashSet<>();
+        for (ParsedResumeProjectDto proj : cleanProjects) {
+            List<Integer> matched = findAnchoredRewriteIndexes(proj.getName(), allRewrites, hasMotherPureWorkSection);
+            boolean duplicateOfPureWork = isDuplicateOfWorkEntries(proj, motherPureWorkEntries);
+            // 与母版纯工作经历重复的结构化块不重复进入项目区，也绝不把陈旧画像里的旧亮点反向灌回工作经历（防复活正文已删内容）
+            if (duplicateOfPureWork && matched.isEmpty()) {
+                continue;
+            }
+            projectCandidates.add(proj);
+            anchoredRewriteIndexes.addAll(matched);
         }
 
         List<ResumeRewriteItemDto> summaryRewrites = new ArrayList<>();
@@ -2867,6 +2891,12 @@ public class AiDeepAnalysisService {
 
         // 2. 核心技能（仅基于真实技能，按 JD 命中/建议突出词优先前置排序，绝不添加 GAP 缺口词）
         List<String> orderedSkills = buildPrioritizedRealSkills(profile, pack);
+        if (hadLegacyBlankTemplate && !orderedSkills.isEmpty()) {
+            String resumeLower = sanitizedResume != null ? sanitizedResume.toLowerCase(Locale.ROOT) : "";
+            orderedSkills = orderedSkills.stream()
+                    .filter(s -> !isLegacyBlankTemplatePollutedSkill(s, resumeLower))
+                    .toList();
+        }
         boolean hasSkills = !orderedSkills.isEmpty() || !skillRewrites.isEmpty();
         if (hasSkills) {
             md.append("## 核心技能\n\n");
@@ -2884,11 +2914,10 @@ public class AiDeepAnalysisService {
 
         // 3. 锚定项目块合并改写（优先前置已命中本岗改写建议的真实项目；未匹配到结构化项目的项目类改写也干净纳入）
         List<ParsedResumeProjectDto> orderedProjects = new ArrayList<>();
-        if (structuredProjects != null && !structuredProjects.isEmpty()) {
+        if (!projectCandidates.isEmpty()) {
             List<ParsedResumeProjectDto> remainingProjects = new ArrayList<>();
-            for (ParsedResumeProjectDto proj : structuredProjects) {
-                if (proj == null || !isNonBlank(proj.getName())) continue;
-                boolean hasAnchoredRewrite = !findAnchoredRewriteIndexes(proj.getName(), allRewrites).isEmpty();
+            for (ParsedResumeProjectDto proj : projectCandidates) {
+                boolean hasAnchoredRewrite = !findAnchoredRewriteIndexes(proj.getName(), allRewrites, hasMotherPureWorkSection).isEmpty();
                 if (hasAnchoredRewrite) {
                     orderedProjects.add(proj);
                 } else {
@@ -2909,7 +2938,7 @@ public class AiDeepAnalysisService {
                 if (proj.getTechStack() != null && !proj.getTechStack().isEmpty()) {
                     md.append("- **涉及技能/工具**：").append(String.join("、", proj.getTechStack())).append("\n");
                 }
-                List<Integer> matchedIdxs = findAnchoredRewriteIndexes(proj.getName(), allRewrites);
+                List<Integer> matchedIdxs = findAnchoredRewriteIndexes(proj.getName(), allRewrites, hasMotherPureWorkSection);
                 List<ResumeRewriteItemDto> matchedRewrites = new ArrayList<>();
                 for (Integer rwIdx : matchedIdxs) {
                     ResumeRewriteItemDto rw = allRewrites.get(rwIdx);
@@ -2936,7 +2965,7 @@ public class AiDeepAnalysisService {
         }
 
         // 4. 从母版提取未重复的客观事实章节（工作经历、实习经历、教育背景、荣誉证书等），并将非项目类改写无损合并到对应章节
-        appendPreservedMotherSections(md, sanitizedResume, hasSummary, hasSkills, hasProjects, sectionRewrites);
+        appendPreservedMotherSections(md, parsedMother, sanitizedResume, hasSummary, hasSkills, hasProjects, orderedProjects, sectionRewrites);
 
         return md.toString().trim();
     }
@@ -3367,14 +3396,16 @@ public class AiDeepAnalysisService {
                 || norm.equals("技能") || norm.equals("专业能力")) {
             return "SKILLS";
         }
+        if (norm.contains("工作经历") || norm.contains("工作经验") || norm.contains("工作履历")
+                || norm.contains("职业经历") || norm.contains("任职经历") || norm.contains("从业经历")
+                || norm.contains("工作背景") || norm.contains("实习经历") || norm.contains("工作与实习")
+                || norm.contains("工作实习") || norm.contains("工作及实习")
+                || norm.equals("工作") || norm.equals("实习") || norm.equals("履历")) {
+            return "WORK";
+        }
         if (norm.contains("项目经历") || norm.contains("项目经验") || norm.contains("核心项目")
                 || norm.contains("代表项目") || norm.contains("主要项目") || norm.equals("项目")) {
             return "PROJECT";
-        }
-        if (norm.contains("工作经历") || norm.contains("工作履历") || norm.contains("职业经历")
-                || norm.contains("任职经历") || norm.contains("实习经历") || norm.contains("工作与实习")
-                || norm.equals("工作") || norm.equals("实习") || norm.equals("履历")) {
-            return "WORK";
         }
         if (norm.contains("教育背景") || norm.contains("教育经历") || norm.contains("学历背景")
                 || norm.contains("校园经历") || norm.contains("在校经历") || norm.equals("教育")) {
@@ -3453,63 +3484,868 @@ public class AiDeepAnalysisService {
     }
 
     private static final java.util.regex.Pattern PLAIN_RESUME_HEADING = java.util.regex.Pattern.compile(
-            "^[【\\[]?(个人简历|基本信息|个人资料|个人信息|求职意向|联系方式|联系信息|个人优势|个人总结|自我评价|核心优势|个人简介|职业概述|"
-                    + "核心技能|专业技能|技能特长|技能清单|技术栈|擅长技能|"
+            "^[【\\[]?(个人简历|基本信息|个人资料|个人信息|求职意向|联系方式|联系信息|个人优势|个人总结|个人概要|自我评价|核心优势|个人简介|职业概述|"
+                    + "核心技能|专业技能|技能特长|技能清单|技能标签|技术栈|擅长技能|"
                     + "项目经历|项目经验|核心项目|核心项目经历|代表项目|主要项目|"
-                    + "工作经历|工作履历|职业经历|任职经历|实习经历|工作与实习经历|"
+                    + "工作经历|工作经验|工作履历|职业经历|任职经历|从业经历|工作背景|实习经历|工作与实习经历|工作[/／]实习经历|工作及实习经历|"
+                    + "核心项目与工作经历|工作与项目经历|工作及项目经历|"
                     + "教育背景|教育经历|学历背景|校园经历|在校经历|"
                     + "荣誉奖项|获奖情况|荣誉证书|资格证书|专业证书|证书|语言能力|作品集|出版物|社会实践|培训经历|其他信息)[】\\]]?[:：]?$"
     );
+
+    private static final java.util.regex.Pattern LEADING_SECTION_NUMBER_PATTERN = java.util.regex.Pattern.compile(
+            "^(?:[一二三四五六七八九十]+[、.．\\s]+|\\d{1,2}[、.．)\\）\\s]+)"
+    );
+
+    private static final java.util.regex.Pattern WORK_PERIOD_IN_PARENS = java.util.regex.Pattern.compile(
+            "[（(]\\s*((?:19|20)\\d{2}(?:[./年-]\\h*(?:0?[1-9]|1[0-2])\\h*月?)?\\h*(?:[-—–~～]+|至|到)\\h*(?:至今|现在|今|(?:19|20)\\d{2}(?:[./年-]\\h*(?:0?[1-9]|1[0-2])\\h*月?)?))\\s*[）)]"
+    );
+
+    private static final java.util.regex.Pattern WORK_ENTRY_DATE_LINE = java.util.regex.Pattern.compile(
+            "(?<!\\d)(?:19|20)\\d{2}(?:[./年-]\\h*(?:0?[1-9]|1[0-2])\\h*月?)?\\h*(?:[-—–~～]+|至|到)\\h*(?:至今|现在|今|(?:19|20)\\d{2}(?:[./年-]\\h*(?:0?[1-9]|1[0-2])\\h*月?)?)"
+    );
+
+    private static final java.util.regex.Pattern YEAR_TOKEN_PATTERN = java.util.regex.Pattern.compile("(?:19|20)\\d{2}|至今|现在");
 
     private static final java.util.regex.Pattern CONTACT_OR_META_SEGMENT = java.util.regex.Pattern.compile(
             "^(?:\\[已脱敏[^\\]]+]|(?:姓名|电话|手机|手机号|联系电话|联系方式|邮箱|电子邮箱|email|e-mail|微信|微信号|wechat|qq|性别|年龄|出生年月|现居|居住地|所在地|城市|意向城市|求职意向|期望职位|期望薪资|政治面貌|籍贯|到岗时间)\\s*[:：].*)$",
             java.util.regex.Pattern.CASE_INSENSITIVE
     );
 
+    private record MotherSection(String title, boolean isH1, List<String> lines) {}
+    private record ParsedMotherResume(List<MotherSection> sections, boolean sawH2OrPlainHeading) {}
+    private record WorkEntry(String header, List<String> rawLines, String name, String role, String period, boolean fromComposite) {}
+
+    public record WorkExperienceCheckResult(String markdown, boolean restored, boolean exceededMaxLen) {}
+
+    /**
+     * 精确识别旧版「新建空白模板」残留的默认示例项目块（兼容 v1.2.11 实际解析拆出的「公司 / 项目名称（职位」形态）。
+     */
+    public static boolean isLegacyBlankTemplateProject(ParsedResumeProjectDto proj) {
+        if (proj == null || !isNonBlank(proj.getName())) return false;
+        String normName = proj.getName().replaceAll("\\s+", "");
+        boolean templateName = normName.startsWith("公司/项目名称")
+                || "公司名称".equals(normName)
+                || "代表项目名称".equals(normName);
+        if (!templateName) {
+            return false;
+        }
+        List<String> hls = proj.getHighlights();
+        if (hls == null || hls.isEmpty()) {
+            return normName.startsWith("公司/项目名称");
+        }
+        for (String h : hls) {
+            if (!isNonBlank(h)) continue;
+            String t = h.trim();
+            if (!t.equals("负责的核心业务与职责")
+                    && !t.startsWith("取得的可量化成果（如 GMV")
+                    && !t.startsWith("取得的可量化成果（如业绩增长")
+                    && !t.equals("项目背景、核心职责与落地结果")) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    public static boolean isLegacyBlankTemplatePollutedSkill(String skill, String motherResumeLower) {
+        if (!isNonBlank(skill)) return false;
+        String norm = skill.trim().toLowerCase(Locale.ROOT);
+        if (!"gmv".equals(norm) && !"转化率".equals(norm)) return false;
+        return motherResumeLower == null || !motherResumeLower.contains(norm);
+    }
+
+    private static boolean isBlankTemplatePlaceholderBullet(String line) {
+        String t = stripBulletPrefix(line != null ? line.trim() : "");
+        if (t.isEmpty()) return true;
+        return t.equals("负责的核心业务与职责")
+                || t.startsWith("取得的可量化成果（如 GMV")
+                || t.startsWith("取得的可量化成果（如业绩增长")
+                || t.equals("项目背景、核心职责与落地结果")
+                || t.equals("本科 / 专业（毕业年份）");
+    }
+
+    private static List<String> stripUntouchedBlankTemplateBlocks(List<String> lines) {
+        if (lines == null || lines.isEmpty()) return Collections.emptyList();
+        boolean hasH3 = lines.stream().anyMatch(l -> l != null && l.trim().startsWith("### "));
+        if (!hasH3) {
+            boolean allPlaceholder = lines.stream().allMatch(AiDeepAnalysisService::isBlankTemplatePlaceholderBullet);
+            return allPlaceholder ? Collections.emptyList() : lines;
+        }
+        List<String> out = new ArrayList<>();
+        String curHeader = null;
+        List<String> curBlock = new ArrayList<>();
+        for (String raw : lines) {
+            String t = raw != null ? raw.trim() : "";
+            if (t.startsWith("### ")) {
+                if (curHeader != null && !isUntouchedBlankTemplateBlock(curHeader, curBlock)) {
+                    out.addAll(curBlock);
+                }
+                curHeader = t.substring(4).trim();
+                curBlock = new ArrayList<>();
+                curBlock.add(raw);
+            } else if (curHeader == null) {
+                if (!isBlankTemplatePlaceholderBullet(t)) {
+                    out.add(raw);
+                }
+            } else {
+                curBlock.add(raw);
+            }
+        }
+        if (curHeader != null && !isUntouchedBlankTemplateBlock(curHeader, curBlock)) {
+            out.addAll(curBlock);
+        }
+        return trimBlankEdges(out);
+    }
+
+    private static boolean isUntouchedBlankTemplateBlock(String header, List<String> blockLines) {
+        if (!isLegacyBlankTemplateHeader(header)) return false;
+        for (int i = 1; i < blockLines.size(); i++) {
+            if (!isBlankTemplatePlaceholderBullet(blockLines.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String joinSectionLines(List<MotherSection> sections) {
+        if (sections == null || sections.isEmpty()) return "";
+        StringBuilder sb = new StringBuilder();
+        for (MotherSection sec : sections) {
+            for (String line : sec.lines()) {
+                sb.append(line).append("\n");
+            }
+        }
+        return sb.toString();
+    }
+
+    private static List<String> cleanMotherBodyLines(MotherSection sec, List<ParsedResumeProjectDto> emittedProjects) {
+        List<String> cleaned = new ArrayList<>();
+        for (String line : trimBlankEdges(sec.lines())) {
+            String t = line.trim();
+            if (t.contains("[投递前请补回") || isContactOrMetaLine(t)) continue;
+            cleaned.add(line);
+        }
+        cleaned = stripUntouchedBlankTemplateBlocks(cleaned);
+        if (isCompositeWorkAndProjectTitle(sec.title())) {
+            cleaned = filterCompositeBodyByEmittedProjects(cleaned, emittedProjects);
+        }
+        return cleaned;
+    }
+
+    public static List<ParsedResumeProjectDto> filterProjectsNotDuplicatedInWork(
+            List<ParsedResumeProjectDto> projects,
+            String existingMarkdown
+    ) {
+        if (projects == null || projects.isEmpty()) return Collections.emptyList();
+        ParsedMotherResume parsed = parseMotherResume(existingMarkdown);
+        List<WorkEntry> pureWorkEntries = extractWorkEntriesFromSections(collectMotherWorkSections(parsed, false));
+        List<ParsedResumeProjectDto> out = new ArrayList<>();
+        for (ParsedResumeProjectDto p : projects) {
+            if (p == null || !isNonBlank(p.getName()) || isLegacyBlankTemplateProject(p)) continue;
+            if (!isDuplicateOfWorkEntries(p, pureWorkEntries)) {
+                out.add(p);
+            }
+        }
+        return out;
+    }
+
+    private static boolean isLegacyBlankTemplateHeader(String header) {
+        if (!isNonBlank(header)) return false;
+        String norm = header.replaceAll("\\s+", "");
+        return norm.startsWith("公司/项目名称")
+                || norm.startsWith("公司名称·职位（2023.01-至今）")
+                || norm.startsWith("代表项目名称（担任角色·2023.06-2024.12）");
+    }
+
+    private static ParsedMotherResume parseMotherResume(String markdown) {
+        List<MotherSection> sections = new ArrayList<>();
+        if (!isNonBlank(markdown)) {
+            return new ParsedMotherResume(sections, false);
+        }
+        String[] rawLines = markdown.replace("\r\n", "\n").replace('\r', '\n').split("\n");
+        String currentTitle = null;
+        boolean currentIsH1 = false;
+        List<String> currentLines = new ArrayList<>();
+        boolean sawH2OrPlainHeading = false;
+
+        for (String rawLine : rawLines) {
+            String trimmed = rawLine.trim();
+            if (trimmed.matches("^---+$")) {
+                continue;
+            }
+            boolean isH1Line = trimmed.startsWith("# ") && !trimmed.startsWith("##");
+            String detectedHeading = detectMotherSectionHeading(trimmed);
+            if (detectedHeading != null) {
+                if (!isH1Line) {
+                    sawH2OrPlainHeading = true;
+                }
+                if (currentTitle != null || !currentLines.isEmpty()) {
+                    sections.add(new MotherSection(currentTitle, currentIsH1, currentLines));
+                }
+                currentTitle = detectedHeading;
+                currentIsH1 = isH1Line;
+                currentLines = new ArrayList<>();
+                continue;
+            }
+            currentLines.add(rawLine);
+        }
+        if (currentTitle != null || !currentLines.isEmpty()) {
+            sections.add(new MotherSection(currentTitle, currentIsH1, currentLines));
+        }
+        return new ParsedMotherResume(sections, sawH2OrPlainHeading);
+    }
+
+    private static boolean isWorkHeadingTitle(String title) {
+        if (!isNonBlank(title)) return false;
+        String norm = title.replaceAll("[\\s·•・()（）【】\\[\\]：:/／_-]+", "").toLowerCase(Locale.ROOT);
+        return norm.contains("工作经历") || norm.contains("工作经验") || norm.contains("工作履历")
+                || norm.contains("职业经历") || norm.contains("任职经历") || norm.contains("从业经历")
+                || norm.contains("工作背景") || norm.contains("实习经历")
+                || norm.contains("工作与实习") || norm.contains("工作实习") || norm.contains("工作及实习")
+                || norm.contains("工作与项目") || norm.contains("工作及项目")
+                || norm.equals("工作") || norm.equals("实习");
+    }
+
+    private static boolean isProjectHeadingTitle(String title) {
+        if (!isNonBlank(title)) return false;
+        String norm = title.replaceAll("[\\s·•・()（）【】\\[\\]：:/／_-]+", "").toLowerCase(Locale.ROOT);
+        return norm.contains("项目经历") || norm.contains("项目经验")
+                || norm.contains("核心项目") || norm.contains("代表项目") || norm.contains("主要项目");
+    }
+
+    private static boolean isCompositeWorkAndProjectTitle(String title) {
+        return isWorkHeadingTitle(title) && isProjectHeadingTitle(title);
+    }
+
+    private static List<MotherSection> collectMotherWorkSections(ParsedMotherResume parsed, boolean includeComposite) {
+        List<MotherSection> out = new ArrayList<>();
+        if (parsed == null || parsed.sections().isEmpty()) return out;
+        for (MotherSection sec : parsed.sections()) {
+            if (sec.isH1() || !isWorkHeadingTitle(sec.title())) continue;
+            if (!includeComposite && isCompositeWorkAndProjectTitle(sec.title())) continue;
+            if (!trimBlankEdges(sec.lines()).isEmpty()) {
+                out.add(sec);
+            }
+        }
+        return out;
+    }
+
+    private static List<WorkEntry> extractWorkEntriesFromSections(List<MotherSection> workSections) {
+        List<WorkEntry> entries = new ArrayList<>();
+        if (workSections == null || workSections.isEmpty()) return entries;
+        for (MotherSection sec : workSections) {
+            boolean composite = isCompositeWorkAndProjectTitle(sec.title());
+            List<String> body = trimBlankEdges(sec.lines());
+            if (body.isEmpty()) continue;
+            boolean hasH3 = body.stream().anyMatch(l -> l != null && l.trim().startsWith("### "));
+            if (hasH3) {
+                String curHeader = null;
+                List<String> curLines = new ArrayList<>();
+                for (String raw : body) {
+                    String t = raw != null ? raw.trim() : "";
+                    if (t.startsWith("### ")) {
+                        if (curHeader != null && !isLegacyBlankTemplateHeader(curHeader)) {
+                            entries.add(buildWorkEntry(curHeader, curLines, composite));
+                        }
+                        curHeader = t.substring(4).trim();
+                        curLines = new ArrayList<>();
+                        curLines.add(raw);
+                    } else if (curHeader != null) {
+                        curLines.add(raw);
+                    }
+                }
+                if (curHeader != null && !isLegacyBlankTemplateHeader(curHeader)) {
+                    entries.add(buildWorkEntry(curHeader, curLines, composite));
+                }
+            } else {
+                boolean hasPlainDateHeader = body.stream().anyMatch(raw -> {
+                    String t = raw != null ? raw.trim() : "";
+                    boolean isBullet = t.startsWith("-") || t.startsWith("*") || t.startsWith("•") || t.startsWith("·");
+                    return !t.isEmpty() && !isBullet && WORK_ENTRY_DATE_LINE.matcher(t).find() && t.length() <= 120;
+                });
+                String curHeader = null;
+                List<String> curLines = new ArrayList<>();
+                for (String raw : body) {
+                    String t = raw != null ? raw.trim() : "";
+                    if (t.isEmpty()) continue;
+                    boolean isBullet = t.startsWith("-") || t.startsWith("*") || t.startsWith("•") || t.startsWith("·");
+                    String stripped = isBullet ? stripBulletPrefix(t) : t;
+                    boolean isEntryStart = (hasPlainDateHeader ? !isBullet : true)
+                            && WORK_ENTRY_DATE_LINE.matcher(stripped).find() && stripped.length() <= 120;
+                    if (isEntryStart) {
+                        if (curHeader != null && !isLegacyBlankTemplateHeader(curHeader)) {
+                            entries.add(buildWorkEntry(curHeader, curLines, composite));
+                        }
+                        curHeader = stripped;
+                        curLines = new ArrayList<>();
+                        curLines.add(raw);
+                    } else if (curHeader != null) {
+                        curLines.add(raw);
+                    }
+                }
+                if (curHeader != null && !isLegacyBlankTemplateHeader(curHeader)) {
+                    entries.add(buildWorkEntry(curHeader, curLines, composite));
+                }
+            }
+        }
+        return entries;
+    }
+
+    private static WorkEntry buildWorkEntry(String rawHeader, List<String> rawLines, boolean fromComposite) {
+        String header = stripBulletPrefix(rawHeader != null ? rawHeader.trim() : "");
+        String period = "";
+        Matcher pm = WORK_PERIOD_IN_PARENS.matcher(header);
+        if (pm.find()) {
+            period = pm.group(1).trim();
+            header = (header.substring(0, pm.start()) + header.substring(pm.end())).trim();
+        } else {
+            Matcher dm = WORK_ENTRY_DATE_LINE.matcher(header);
+            if (dm.find()) {
+                period = dm.group().trim();
+                header = (header.substring(0, dm.start()) + " " + header.substring(dm.end())).trim();
+            }
+        }
+        header = header.replaceAll("^[·•|｜\\-—\\s]+|[·•|｜\\-—\\s]+$", "").trim();
+        String[] parts = header.split("\\s*(?:[·•|｜/／]|\\s{2,})\\s*");
+        if (parts.length == 1 && header.matches(".*[\\p{IsHan}].*\\s+.*[\\p{IsHan}].*")) {
+            parts = header.split("\\s+");
+        }
+        String name = parts.length >= 1 ? parts[0].trim() : header;
+        String role = parts.length >= 2 ? parts[1].trim() : "";
+        return new WorkEntry(rawHeader != null ? rawHeader.trim() : "", new ArrayList<>(rawLines), name, role, period, fromComposite);
+    }
+
+    private static boolean matchesWorkEntryIdentity(
+            String projName, String projRole, String projPeriod,
+            WorkEntry entry, int sameNameEntryCount
+    ) {
+        String normProjName = normalizeCompactText(projName);
+        String normEntryName = normalizeCompactText(entry.name());
+        if (normProjName.isEmpty() || normEntryName.isEmpty()) return false;
+        boolean nameMatched = normProjName.equals(normEntryName)
+                || (Math.min(normProjName.length(), normEntryName.length()) >= 3
+                && (normProjName.contains(normEntryName) || normEntryName.contains(normProjName)));
+        if (!nameMatched) return false;
+
+        String normProjPeriod = normalizePeriodTokens(projPeriod);
+        String normEntryPeriod = normalizePeriodTokens(entry.period());
+        if (!normProjPeriod.isEmpty() && !normEntryPeriod.isEmpty() && !normProjPeriod.equals(normEntryPeriod)) {
+            return false;
+        }
+        String normProjRole = normalizeCompactText(projRole);
+        String normEntryRole = normalizeCompactText(entry.role());
+        if (!normProjRole.isEmpty() && !normEntryRole.isEmpty()
+                && !normProjRole.equals(normEntryRole)
+                && !normProjRole.contains(normEntryRole)
+                && !normEntryRole.contains(normProjRole)) {
+            return false;
+        }
+        // 同一公司存在多段任职（如晋升）且当前对比信息不足以区分职位/时间时，宁可保留，绝不误删
+        if (sameNameEntryCount > 1 && normProjRole.isEmpty() && normProjPeriod.isEmpty()) {
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean isDuplicateOfWorkEntries(ParsedResumeProjectDto proj, List<WorkEntry> workEntries) {
+        if (proj == null || workEntries == null || workEntries.isEmpty()) return false;
+        String normProj = normalizeCompactText(proj.getName());
+        if (normProj.isEmpty()) return false;
+        int sameNameCount = 0;
+        for (WorkEntry e : workEntries) {
+            String ne = normalizeCompactText(e.name());
+            if (!ne.isEmpty() && (ne.equals(normProj) || ne.contains(normProj) || normProj.contains(ne))) {
+                sameNameCount++;
+            }
+        }
+        for (WorkEntry e : workEntries) {
+            if (matchesWorkEntryIdentity(proj.getName(), proj.getRole(), proj.getPeriod(), e, sameNameCount)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static List<String> filterCompositeBodyByEmittedProjects(
+            List<String> bodyLines,
+            List<ParsedResumeProjectDto> emittedProjects
+    ) {
+        if (bodyLines == null || bodyLines.isEmpty()) return Collections.emptyList();
+        boolean hasH3 = bodyLines.stream().anyMatch(l -> l != null && l.trim().startsWith("### "));
+        if (!hasH3) {
+            return bodyLines;
+        }
+        List<String> kept = new ArrayList<>();
+        List<String> preamble = new ArrayList<>();
+        List<WorkEntry> blocks = new ArrayList<>();
+        String curHeader = null;
+        List<String> curLines = new ArrayList<>();
+        for (String raw : bodyLines) {
+            String t = raw != null ? raw.trim() : "";
+            if (t.startsWith("### ")) {
+                if (curHeader != null) {
+                    blocks.add(buildWorkEntry(curHeader, curLines, true));
+                }
+                curHeader = t.substring(4).trim();
+                curLines = new ArrayList<>();
+                curLines.add(raw);
+            } else if (curHeader == null) {
+                preamble.add(raw);
+            } else {
+                curLines.add(raw);
+            }
+        }
+        if (curHeader != null) {
+            blocks.add(buildWorkEntry(curHeader, curLines, true));
+        }
+        kept.addAll(preamble);
+        for (WorkEntry blk : blocks) {
+            if (isLegacyBlankTemplateHeader(blk.header())) {
+                continue;
+            }
+            int sameNameCount = 0;
+            String normBlk = normalizeCompactText(blk.name());
+            for (WorkEntry other : blocks) {
+                String no = normalizeCompactText(other.name());
+                if (!normBlk.isEmpty() && !no.isEmpty() && (no.equals(normBlk) || no.contains(normBlk) || normBlk.contains(no))) {
+                    sameNameCount++;
+                }
+            }
+            boolean alreadyEmitted = false;
+            if (emittedProjects != null) {
+                for (ParsedResumeProjectDto proj : emittedProjects) {
+                    if (proj != null && matchesWorkEntryIdentity(proj.getName(), proj.getRole(), proj.getPeriod(), blk, sameNameCount)) {
+                        alreadyEmitted = true;
+                        break;
+                    }
+                }
+            }
+            if (!alreadyEmitted) {
+                kept.addAll(blk.rawLines());
+            }
+        }
+        return trimBlankEdges(kept);
+    }
+
+    private static String normalizePeriodTokens(String period) {
+        if (!isNonBlank(period)) return "";
+        Matcher m = YEAR_TOKEN_PATTERN.matcher(period);
+        List<String> tokens = new ArrayList<>();
+        while (m.find()) {
+            String tok = m.group();
+            tokens.add("现在".equals(tok) ? "至今" : tok);
+        }
+        return String.join("-", tokens);
+    }
+
+    private static boolean containsAllPeriodYears(String text, String period) {
+        if (!isNonBlank(text) || !isNonBlank(period)) return false;
+        Matcher m = YEAR_TOKEN_PATTERN.matcher(period);
+        int matched = 0;
+        while (m.find()) {
+            String tok = m.group();
+            matched++;
+            if ("至今".equals(tok) || "现在".equals(tok)) {
+                if (!text.contains("至今") && !text.contains("现在")) return false;
+            } else if (!text.contains(tok)) {
+                return false;
+            }
+        }
+        return matched > 0;
+    }
+
+    private static boolean containsAnyPeriodYear(String text, String period) {
+        if (!isNonBlank(text) || !isNonBlank(period)) return false;
+        Matcher m = YEAR_TOKEN_PATTERN.matcher(period);
+        while (m.find()) {
+            String tok = m.group();
+            if ("至今".equals(tok) || "现在".equals(tok)) continue;
+            if (text.contains(tok)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * 供母版「从画像重排正文」复用：无损保留原正文中未被结构化画像托管的章节（工作经历、实习经历、教育背景、荣誉证书等），
+     * 杜绝重排或「沉淀到母版」把原有工作经历与教育背景洗空。
+     */
+    public static String extractPreservedNonProfileSections(
+            String existingMarkdown,
+            List<ParsedResumeProjectDto> rebuiltProjects
+    ) {
+        if (!isNonBlank(existingMarkdown)) return "";
+        ParsedMotherResume parsed = parseMotherResume(existingMarkdown);
+        if (!parsed.sawH2OrPlainHeading()) return "";
+        boolean hasProjects = rebuiltProjects != null && !rebuiltProjects.isEmpty();
+        StringBuilder out = new StringBuilder();
+        for (MotherSection sec : parsed.sections()) {
+            List<String> body = trimBlankEdges(sec.lines());
+            if (body.isEmpty() || shouldSkipMotherSection(sec.title(), sec.isH1(), body, true, true, hasProjects)) {
+                continue;
+            }
+            List<String> filteredBody = cleanMotherBodyLines(sec, rebuiltProjects);
+            if (filteredBody.isEmpty()) continue;
+            String outTitle = isCompositeWorkAndProjectTitle(sec.title()) && hasProjects ? "工作经历" : sec.title().trim();
+            out.append("## ").append(outTitle).append("\n");
+            for (String line : filteredBody) {
+                out.append(line.stripTrailing()).append("\n");
+            }
+            out.append("\n");
+        }
+        return out.toString().trim();
+    }
+
+    /**
+     * 供「AI 融合润色」与直接产出定制正文的分支调用：轻量校验工作经历完整性（防整块删章节、防保留标题但删光公司/职位/时间）。
+     * 若缺失则尝试从母版无损补回；若补回后会超过 MAX_STRUCTURED_MARKDOWN_LEN，绝不静默截断，返回 exceededMaxLen=true 交由调用方保护原稿。
+     */
+    public static WorkExperienceCheckResult ensureWorkExperienceIntegrity(String motherMarkdown, String candidateMarkdown) {
+        if (!isNonBlank(motherMarkdown) || !isNonBlank(candidateMarkdown)) {
+            return new WorkExperienceCheckResult(candidateMarkdown != null ? candidateMarkdown : "", false, false);
+        }
+        ParsedMotherResume motherParsed = parseMotherResume(motherMarkdown);
+        List<MotherSection> motherWorkSections = collectMotherWorkSections(motherParsed, true);
+        if (motherWorkSections.isEmpty()) {
+            return new WorkExperienceCheckResult(candidateMarkdown, false, false);
+        }
+        List<MotherSection> validMotherWorkSections = new ArrayList<>();
+        for (MotherSection sec : motherWorkSections) {
+            List<String> cleaned = cleanMotherBodyLines(sec, Collections.emptyList());
+            if (!cleaned.isEmpty()) {
+                validMotherWorkSections.add(new MotherSection(sec.title(), false, cleaned));
+            }
+        }
+        if (validMotherWorkSections.isEmpty()) {
+            return new WorkExperienceCheckResult(candidateMarkdown, false, false);
+        }
+
+        List<WorkEntry> motherEntries = extractWorkEntriesFromSections(validMotherWorkSections);
+        ParsedMotherResume candParsed = parseMotherResume(candidateMarkdown);
+        List<MotherSection> candWorkSections = collectMotherWorkSections(candParsed, true);
+
+        // 1. 整个工作经历章节丢失 -> 从母版无损补回
+        if (candWorkSections.isEmpty()) {
+            StringBuilder restoredBlock = new StringBuilder();
+            for (MotherSection sec : validMotherWorkSections) {
+                String heading = isCompositeWorkAndProjectTitle(sec.title()) ? "工作经历" : sec.title().trim();
+                restoredBlock.append("## ").append(heading).append("\n\n");
+                for (String line : sec.lines()) {
+                    restoredBlock.append(line.stripTrailing()).append("\n");
+                }
+                restoredBlock.append("\n");
+            }
+            String merged = insertWorkSectionCleanly(candidateMarkdown, restoredBlock.toString().trim());
+            if (merged.length() > com.zeqi.application.scoring.dto.ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN) {
+                return new WorkExperienceCheckResult(candidateMarkdown, false, true);
+            }
+            return new WorkExperienceCheckResult(merged, true, false);
+        }
+
+        // 2. 保留了「## 工作经历」标题，按每条任职记录独立核验对应候选子块（杜绝拿 B 公司的年份给 A 公司残缺记录背书）
+        if (motherEntries.isEmpty()) {
+            return new WorkExperienceCheckResult(candidateMarkdown, false, false);
+        }
+
+        List<List<String>> candWorkBlocks = splitSectionsIntoCandidateBlocks(candWorkSections);
+        List<List<String>> candAllBlocks = splitSectionsIntoCandidateBlocks(candParsed.sections());
+        Set<Integer> matchedWorkBlockIdx = new LinkedHashSet<>();
+        Set<Integer> matchedAllBlockIdx = new LinkedHashSet<>();
+
+        Map<String, Integer> motherNameCounts = new HashMap<>();
+        for (WorkEntry e : motherEntries) {
+            String n = normalizeCompactText(e.name());
+            if (n.length() >= 2) {
+                motherNameCounts.merge(n, 1, Integer::sum);
+            }
+        }
+
+        List<WorkEntry> missingEntries = new ArrayList<>();
+        for (WorkEntry entry : motherEntries) {
+            String normName = normalizeCompactText(entry.name());
+            if (normName.length() < 2) continue;
+            List<List<String>> pool = entry.fromComposite() ? candAllBlocks : candWorkBlocks;
+            Set<Integer> consumed = entry.fromComposite() ? matchedAllBlockIdx : matchedWorkBlockIdx;
+            boolean multiStint = motherNameCounts.getOrDefault(normName, 1) > 1;
+            int matchedIdx = findIntactCandidateWorkBlock(pool, consumed, entry, normName, multiStint);
+            if (matchedIdx >= 0) {
+                consumed.add(matchedIdx);
+            } else {
+                missingEntries.add(entry);
+            }
+        }
+        if (missingEntries.isEmpty()) {
+            return new WorkExperienceCheckResult(candidateMarkdown, false, false);
+        }
+
+        String merged = mergeMissingEntriesIntoCandidateWorkSection(candidateMarkdown, missingEntries, motherEntries);
+        if (merged.length() > com.zeqi.application.scoring.dto.ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN) {
+            return new WorkExperienceCheckResult(candidateMarkdown, false, true);
+        }
+        return new WorkExperienceCheckResult(merged, true, false);
+    }
+
+    private static List<List<String>> splitSectionsIntoCandidateBlocks(List<MotherSection> sections) {
+        List<List<String>> blocks = new ArrayList<>();
+        if (sections == null) return blocks;
+        for (MotherSection sec : sections) {
+            blocks.addAll(splitLinesIntoCandidateBlocks(trimBlankEdges(sec.lines())));
+        }
+        return blocks;
+    }
+
+    private static List<List<String>> splitLinesIntoCandidateBlocks(List<String> lines) {
+        List<List<String>> blocks = new ArrayList<>();
+        if (lines == null || lines.isEmpty()) return blocks;
+        boolean hasH3 = lines.stream().anyMatch(l -> {
+            String t = l != null ? l.trim() : "";
+            return t.startsWith("### ") || t.startsWith("#### ");
+        });
+        if (hasH3) {
+            List<String> current = new ArrayList<>();
+            for (String raw : lines) {
+                String t = raw != null ? raw.trim() : "";
+                if ((t.startsWith("### ") || t.startsWith("#### ")) && !current.isEmpty()) {
+                    blocks.add(current);
+                    current = new ArrayList<>();
+                }
+                current.add(raw);
+            }
+            if (!current.isEmpty()) blocks.add(current);
+            return blocks;
+        }
+        boolean hasDateLine = lines.stream().anyMatch(l -> {
+            String t = l != null ? stripBulletPrefix(l.trim()) : "";
+            return !t.isEmpty() && t.length() <= 120 && WORK_ENTRY_DATE_LINE.matcher(t).find();
+        });
+        if (hasDateLine) {
+            List<String> current = new ArrayList<>();
+            for (String raw : lines) {
+                String t = raw != null ? raw.trim() : "";
+                if (t.isEmpty()) {
+                    if (!current.isEmpty()) current.add(raw);
+                    continue;
+                }
+                String stripped = stripBulletPrefix(t);
+                boolean isDateHeader = stripped.length() <= 120 && WORK_ENTRY_DATE_LINE.matcher(stripped).find();
+                if (isDateHeader && !current.isEmpty()) {
+                    blocks.add(current);
+                    current = new ArrayList<>();
+                }
+                current.add(raw);
+            }
+            if (!current.isEmpty()) blocks.add(current);
+            return blocks;
+        }
+        for (String raw : lines) {
+            if (raw != null && !raw.trim().isEmpty()) {
+                blocks.add(new ArrayList<>(List.of(raw)));
+            }
+        }
+        return blocks;
+    }
+
+    private static int findIntactCandidateWorkBlock(
+            List<List<String>> blocks,
+            Set<Integer> consumed,
+            WorkEntry entry,
+            String normName,
+            boolean multiStint
+    ) {
+        String normRole = normalizeCompactText(entry.role());
+        String normPeriod = normalizeCompactText(entry.period());
+        boolean roleDistinct = normRole.length() >= 2;
+        boolean periodDistinct = !normPeriod.isEmpty();
+
+        for (int i = 0; i < blocks.size(); i++) {
+            if (consumed.contains(i)) continue;
+            String blockRaw = String.join("\n", blocks.get(i));
+            String blockNorm = normalizeCompactText(blockRaw);
+            if (!blockNorm.contains(normName)) continue;
+            boolean ok;
+            if (multiStint) {
+                if (roleDistinct && periodDistinct) {
+                    ok = blockNorm.contains(normRole)
+                            && (blockNorm.contains(normPeriod) || containsAllPeriodYears(blockRaw, entry.period()));
+                } else if (roleDistinct) {
+                    ok = blockNorm.contains(normRole);
+                } else if (periodDistinct) {
+                    ok = blockNorm.contains(normPeriod) || containsAllPeriodYears(blockRaw, entry.period());
+                } else {
+                    ok = true;
+                }
+            } else if (roleDistinct || periodDistinct) {
+                boolean roleHit = roleDistinct && blockNorm.contains(normRole);
+                boolean yearHit = periodDistinct && (blockNorm.contains(normPeriod) || containsAnyPeriodYear(blockRaw, entry.period()));
+                ok = roleHit || yearHit;
+            } else {
+                ok = true;
+            }
+            if (ok) return i;
+        }
+        return -1;
+    }
+
+    private static String mergeMissingEntriesIntoCandidateWorkSection(
+            String candidateMarkdown,
+            List<WorkEntry> missingEntries,
+            List<WorkEntry> allMotherEntries
+    ) {
+        String normalized = candidateMarkdown.replace("\r\n", "\n").replace('\r', '\n').trim();
+        String[] lines = normalized.split("\n", -1);
+        int workStart = -1;
+        int workEnd = lines.length;
+        for (int i = 0; i < lines.length; i++) {
+            String h = detectMotherSectionHeading(lines[i].trim());
+            if (h != null) {
+                if (workStart < 0 && isWorkHeadingTitle(h)) {
+                    workStart = i;
+                } else if (workStart >= 0) {
+                    workEnd = i;
+                    break;
+                }
+            }
+        }
+        if (workStart < 0) {
+            StringBuilder missingBuf = new StringBuilder();
+            for (WorkEntry entry : missingEntries) {
+                for (String line : entry.rawLines()) {
+                    missingBuf.append(line.stripTrailing()).append("\n");
+                }
+                missingBuf.append("\n");
+            }
+            return insertWorkSectionCleanly(normalized, "## 工作经历\n\n" + missingBuf.toString().trim());
+        }
+
+        List<String> sectionBody = new ArrayList<>();
+        for (int i = workStart + 1; i < workEnd; i++) {
+            sectionBody.add(lines[i]);
+        }
+        List<List<String>> candBlocks = splitLinesIntoCandidateBlocks(trimBlankEdges(sectionBody));
+
+        // 标记已被完整保留的母版任职块，防止把完整块误当残缺块替换
+        Set<Integer> intactBlockIdx = new LinkedHashSet<>();
+        Map<String, Integer> motherNameCounts = new HashMap<>();
+        for (WorkEntry e : allMotherEntries) {
+            String n = normalizeCompactText(e.name());
+            if (n.length() >= 2) motherNameCounts.merge(n, 1, Integer::sum);
+        }
+        for (WorkEntry e : allMotherEntries) {
+            if (missingEntries.contains(e)) continue;
+            String n = normalizeCompactText(e.name());
+            if (n.length() < 2) continue;
+            int hit = findIntactCandidateWorkBlock(candBlocks, intactBlockIdx, e, n, motherNameCounts.getOrDefault(n, 1) > 1);
+            if (hit >= 0) intactBlockIdx.add(hit);
+        }
+
+        Set<Integer> replacedBlockIdx = new LinkedHashSet<>();
+        List<WorkEntry> appendEntries = new ArrayList<>();
+        for (WorkEntry missing : missingEntries) {
+            String normName = normalizeCompactText(missing.name());
+            int partialIdx = -1;
+            for (int b = 0; b < candBlocks.size(); b++) {
+                if (intactBlockIdx.contains(b) || replacedBlockIdx.contains(b)) continue;
+                String bNorm = normalizeCompactText(String.join("\n", candBlocks.get(b)));
+                if (bNorm.contains(normName)) {
+                    partialIdx = b;
+                    break;
+                }
+            }
+            if (partialIdx >= 0) {
+                replacedBlockIdx.add(partialIdx);
+                List<String> oldBlock = candBlocks.get(partialIdx);
+                List<String> mergedBlock = new ArrayList<>();
+                if (!missing.rawLines().isEmpty()) {
+                    mergedBlock.add(missing.rawLines().get(0));
+                }
+                List<String> keptBullets = new ArrayList<>();
+                for (int k = 1; k < oldBlock.size(); k++) {
+                    if (isNonBlank(oldBlock.get(k))) {
+                        keptBullets.add(oldBlock.get(k));
+                    }
+                }
+                if (!keptBullets.isEmpty()) {
+                    mergedBlock.addAll(keptBullets);
+                } else {
+                    for (int k = 1; k < missing.rawLines().size(); k++) {
+                        mergedBlock.add(missing.rawLines().get(k));
+                    }
+                }
+                candBlocks.set(partialIdx, mergedBlock);
+            } else {
+                appendEntries.add(missing);
+            }
+        }
+
+        StringBuilder out = new StringBuilder(normalized.length() + 256);
+        for (int i = 0; i <= workStart; i++) {
+            out.append(lines[i]).append("\n");
+        }
+        out.append("\n");
+        for (List<String> blk : candBlocks) {
+            for (String l : trimBlankEdges(blk)) {
+                out.append(l.stripTrailing()).append("\n");
+            }
+            out.append("\n");
+        }
+        for (WorkEntry entry : appendEntries) {
+            for (String l : entry.rawLines()) {
+                out.append(l.stripTrailing()).append("\n");
+            }
+            out.append("\n");
+        }
+        if (workEnd < lines.length) {
+            for (int i = workEnd; i < lines.length; i++) {
+                out.append(lines[i]);
+                if (i < lines.length - 1) out.append("\n");
+            }
+        }
+        return out.toString().trim();
+    }
+
+    private static String insertWorkSectionCleanly(String candidateMarkdown, String workSectionBlock) {
+        String normalized = candidateMarkdown.replace("\r\n", "\n").replace('\r', '\n').trim();
+        String[] lines = normalized.split("\n", -1);
+        int insertLine = -1;
+        for (int i = 0; i < lines.length; i++) {
+            String h = detectMotherSectionHeading(lines[i].trim());
+            if (h != null) {
+                String bucket = classifyRewriteSection(h);
+                if ("EDUCATION".equals(bucket) || "AWARDS".equals(bucket)) {
+                    insertLine = i;
+                    break;
+                }
+            }
+        }
+        if (insertLine < 0) {
+            return normalized + "\n\n" + workSectionBlock;
+        }
+        StringBuilder out = new StringBuilder(normalized.length() + workSectionBlock.length() + 8);
+        for (int i = 0; i < insertLine; i++) {
+            out.append(lines[i]).append("\n");
+        }
+        if (!out.toString().endsWith("\n\n")) out.append("\n");
+        out.append(workSectionBlock).append("\n\n");
+        for (int i = insertLine; i < lines.length; i++) {
+            out.append(lines[i]);
+            if (i < lines.length - 1) out.append("\n");
+        }
+        return out.toString().trim();
+    }
+
     private static void appendPreservedMotherSections(
             StringBuilder out,
+            ParsedMotherResume parsedMother,
             String sanitizedResume,
             boolean hasSummary,
             boolean hasSkills,
             boolean hasProjects,
+            List<ParsedResumeProjectDto> emittedProjects,
             LinkedHashMap<String, List<ResumeRewriteItemDto>> sectionRewrites
     ) {
         Set<String> consumedBuckets = new LinkedHashSet<>();
-        if (isNonBlank(sanitizedResume)) {
-            String[] rawLines = sanitizedResume.replace("\r\n", "\n").replace('\r', '\n').split("\n");
-            record MotherSection(String title, boolean isH1, List<String> lines) {}
-            List<MotherSection> sections = new ArrayList<>();
-            String currentTitle = null;
-            boolean currentIsH1 = false;
-            List<String> currentLines = new ArrayList<>();
-            boolean sawH2OrPlainHeading = false;
-
-            for (String rawLine : rawLines) {
-                String trimmed = rawLine.trim();
-                if (trimmed.matches("^---+$")) {
-                    continue;
-                }
-                boolean isH1Line = trimmed.startsWith("# ") && !trimmed.startsWith("##");
-                String detectedHeading = detectMotherSectionHeading(trimmed);
-                if (detectedHeading != null) {
-                    if (!isH1Line) {
-                        sawH2OrPlainHeading = true;
-                    }
-                    if (currentTitle != null || !currentLines.isEmpty()) {
-                        sections.add(new MotherSection(currentTitle, currentIsH1, currentLines));
-                    }
-                    currentTitle = detectedHeading;
-                    currentIsH1 = isH1Line;
-                    currentLines = new ArrayList<>();
-                    continue;
-                }
-                currentLines.add(rawLine);
-            }
-            if (currentTitle != null || !currentLines.isEmpty()) {
-                sections.add(new MotherSection(currentTitle, currentIsH1, currentLines));
-            }
-
-            if (!sawH2OrPlainHeading) {
+        if (isNonBlank(sanitizedResume) && parsedMother != null) {
+            if (!parsedMother.sawH2OrPlainHeading()) {
+                String[] rawLines = sanitizedResume.replace("\r\n", "\n").replace('\r', '\n').split("\n");
                 List<String> cleanedPlain = new ArrayList<>();
                 for (String rawLine : rawLines) {
                     String t = rawLine.trim();
@@ -3526,18 +4362,14 @@ public class AiDeepAnalysisService {
                     out.append("\n");
                 }
             } else {
-                for (MotherSection sec : sections) {
+                for (MotherSection sec : parsedMother.sections()) {
                     List<String> body = trimBlankEdges(sec.lines());
                     if (body.isEmpty()) continue;
                     if (shouldSkipMotherSection(sec.title(), sec.isH1(), body, hasSummary, hasSkills, hasProjects)) {
                         continue;
                     }
-                    List<String> filteredBody = new ArrayList<>();
-                    for (String line : body) {
-                        String t = line.trim();
-                        if (t.contains("[投递前请补回") || isContactOrMetaLine(t)) continue;
-                        filteredBody.add(line);
-                    }
+                    boolean compositeWorkProject = isCompositeWorkAndProjectTitle(sec.title());
+                    List<String> filteredBody = cleanMotherBodyLines(sec, emittedProjects);
                     if (filteredBody.isEmpty()) continue;
 
                     String bucketKey = resolveMatchingRewriteBucket(sec.title(), sectionRewrites, consumedBuckets);
@@ -3549,7 +4381,8 @@ public class AiDeepAnalysisService {
                     }
 
                     if (isNonBlank(sec.title())) {
-                        out.append("## ").append(sec.title().trim()).append("\n\n");
+                        String displayTitle = compositeWorkProject && hasProjects ? "工作经历" : sec.title().trim();
+                        out.append("## ").append(displayTitle).append("\n\n");
                     }
                     if (matchedRewrites.isEmpty()) {
                         for (String line : filteredBody) {
@@ -3594,46 +4427,198 @@ public class AiDeepAnalysisService {
         return null;
     }
 
+    private static boolean isProtectedEntryHeaderLine(String trimmedLine) {
+        if (!isNonBlank(trimmedLine)) return false;
+        if (trimmedLine.startsWith("### ") || trimmedLine.startsWith("#### ")) {
+            return true;
+        }
+        String stripped = stripBulletPrefix(trimmedLine);
+        return stripped.length() <= 120 && WORK_ENTRY_DATE_LINE.matcher(stripped).find();
+    }
+
     private static void appendSectionBodyWithRewrites(
             StringBuilder out,
             List<String> body,
             List<ResumeRewriteItemDto> rewrites
     ) {
-        Set<Integer> emitted = new LinkedHashSet<>();
-        String bodyJoinedLower = String.join("\n", body).toLowerCase(Locale.ROOT);
+        // 按受保护的任职/项目标题行切分子块，保证每条改写精准归属到对应公司/任职块，绝不跨公司误追到末尾
+        List<List<String>> blocks = new ArrayList<>();
+        List<WorkEntry> blockEntries = new ArrayList<>();
+        List<String> current = new ArrayList<>();
         for (String line : body) {
-            String trimmed = line.trim();
-            int hitIdx = -1;
-            for (int i = 0; i < rewrites.size(); i++) {
-                if (emitted.contains(i)) continue;
-                if (isHighlightCoveredByRewrites(trimmed, List.of(rewrites.get(i)))) {
-                    hitIdx = i;
-                    break;
-                }
+            String trimmed = line != null ? line.trim() : "";
+            if (isProtectedEntryHeaderLine(trimmed) && !current.isEmpty()) {
+                blocks.add(current);
+                current = new ArrayList<>();
             }
-            if (hitIdx >= 0) {
-                emitted.add(hitIdx);
-                String cleanRewrite = sanitizeTailoredResumeText(rewrites.get(hitIdx).getSuggestedRewrite());
-                if (!cleanRewrite.isEmpty()) {
-                    out.append("- ").append(cleanRewrite).append("\n");
-                }
+            current.add(line);
+        }
+        if (!current.isEmpty()) {
+            blocks.add(current);
+        }
+        int namedBlockCount = 0;
+        for (List<String> blk : blocks) {
+            String first = blk.isEmpty() || blk.get(0) == null ? "" : blk.get(0).trim();
+            if (isProtectedEntryHeaderLine(first)) {
+                String hdr = first.startsWith("### ") || first.startsWith("#### ")
+                        ? first.replaceFirst("^#{3,4}\\s+", "").trim()
+                        : first;
+                blockEntries.add(buildWorkEntry(hdr, blk, false));
+                namedBlockCount++;
             } else {
-                out.append(line.stripTrailing()).append("\n");
+                blockEntries.add(null);
             }
         }
+
+        int[] explicitTargets = new int[rewrites.size()];
+        for (int i = 0; i < rewrites.size(); i++) {
+            explicitTargets[i] = findTargetSubBlockIndex(blocks, blockEntries, rewrites.get(i));
+        }
+
+        Set<Integer> emitted = new LinkedHashSet<>();
+        List<List<String>> renderedBlocks = new ArrayList<>();
+        for (int b = 0; b < blocks.size(); b++) {
+            List<String> rendered = new ArrayList<>();
+            for (String line : blocks.get(b)) {
+                String trimmed = line != null ? line.trim() : "";
+                // 任职/项目标题行（### 公司 · 职位 或日期任职抬头）绝不可被改写建议整行替换，防抹掉公司、职位与时间
+                if (isProtectedEntryHeaderLine(trimmed)) {
+                    rendered.add(line.stripTrailing());
+                    continue;
+                }
+                int hitIdx = -1;
+                for (int i = 0; i < rewrites.size(); i++) {
+                    if (emitted.contains(i)) continue;
+                    if (explicitTargets[i] >= 0 && explicitTargets[i] != b) continue;
+                    if (isHighlightCoveredByRewrites(trimmed, List.of(rewrites.get(i)))) {
+                        hitIdx = i;
+                        break;
+                    }
+                }
+                if (hitIdx >= 0) {
+                    emitted.add(hitIdx);
+                    String cleanRewrite = sanitizeTailoredResumeText(rewrites.get(hitIdx).getSuggestedRewrite());
+                    if (!cleanRewrite.isEmpty()) {
+                        rendered.add("- " + cleanRewrite);
+                    }
+                } else {
+                    rendered.add(line != null ? line.stripTrailing() : "");
+                }
+            }
+            renderedBlocks.add(rendered);
+        }
+
+        List<ResumeRewriteItemDto> orphanNamed = new ArrayList<>();
+        List<String> orphanGeneric = new ArrayList<>();
         for (int i = 0; i < rewrites.size(); i++) {
             if (emitted.contains(i)) continue;
             ResumeRewriteItemDto rw = rewrites.get(i);
-            if (isNonBlank(rw.getProjectName())
-                    && !bodyJoinedLower.contains(rw.getProjectName().trim().toLowerCase(Locale.ROOT))) {
-                out.append("### ").append(rw.getProjectName().trim()).append("\n");
-            }
             String cleanRewrite = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
-            if (!cleanRewrite.isEmpty()) {
-                out.append("- ").append(cleanRewrite).append("\n");
+            if (cleanRewrite.isEmpty()) continue;
+            int targetIdx = explicitTargets[i];
+            if (targetIdx >= 0) {
+                List<String> targetLines = renderedBlocks.get(targetIdx);
+                String blockJoined = String.join("\n", targetLines);
+                if (!isTextAlreadyCovered(cleanRewrite, blockJoined)) {
+                    int insertPos = targetLines.size();
+                    while (insertPos > 0 && targetLines.get(insertPos - 1).trim().isEmpty()) {
+                        insertPos--;
+                    }
+                    targetLines.add(insertPos, "- " + cleanRewrite);
+                }
+            } else if (isNonBlank(rw.getProjectName())) {
+                orphanNamed.add(rw);
+            } else {
+                orphanGeneric.add(cleanRewrite);
+            }
+        }
+
+        for (List<String> rendered : renderedBlocks) {
+            for (String line : rendered) {
+                out.append(line).append("\n");
+            }
+        }
+        for (ResumeRewriteItemDto rw : orphanNamed) {
+            String cleanRewrite = sanitizeTailoredResumeText(rw.getSuggestedRewrite());
+            if (cleanRewrite.isEmpty()) continue;
+            out.append("### ").append(rw.getProjectName().trim()).append("\n");
+            out.append("- ").append(cleanRewrite).append("\n");
+        }
+        if (!orphanGeneric.isEmpty()) {
+            if (namedBlockCount > 1) {
+                out.append("\n### 补充工作亮点\n");
+            }
+            for (String text : orphanGeneric) {
+                out.append("- ").append(text).append("\n");
             }
         }
         out.append("\n");
+    }
+
+    private static int findTargetSubBlockIndex(
+            List<List<String>> blocks,
+            List<WorkEntry> blockEntries,
+            ResumeRewriteItemDto rw
+    ) {
+        if (rw == null || blocks == null || blocks.isEmpty()) return -1;
+        int byProject = matchSubBlockByAnchor(blocks, blockEntries, rw.getProjectName(), rw.getOriginalFocus());
+        if (byProject >= 0) return byProject;
+        return matchSubBlockByAnchor(blocks, blockEntries, rw.getOriginalFocus(), rw.getSuggestedRewrite());
+    }
+
+    private static int matchSubBlockByAnchor(
+            List<List<String>> blocks,
+            List<WorkEntry> blockEntries,
+            String primaryAnchor,
+            String secondaryHint
+    ) {
+        String normAnchor = normalizeCompactText(primaryAnchor);
+        if (normAnchor.length() < 2) return -1;
+        String normHint = normalizeCompactText(secondaryHint);
+        List<Integer> matched = new ArrayList<>();
+        for (int i = 0; i < blockEntries.size(); i++) {
+            WorkEntry entry = blockEntries.get(i);
+            if (entry == null) continue;
+            String normName = normalizeCompactText(entry.name());
+            String normHeader = normalizeCompactText(entry.header());
+            if (normName.length() < 2) continue;
+            boolean hit = normAnchor.equals(normName)
+                    || normAnchor.contains(normName)
+                    || (normAnchor.length() >= 3 && (normName.contains(normAnchor) || normHeader.contains(normAnchor)));
+            if (hit) {
+                matched.add(i);
+            }
+        }
+        if (matched.isEmpty()) return -1;
+        if (matched.size() == 1) return matched.get(0);
+
+        // 同公司多段晋升：优先按职位 / 年份或原句内容消歧，避免挂错晋升阶段
+        int bestIdx = -1;
+        int bestScore = 0;
+        boolean tied = false;
+        String combinedRaw = (primaryAnchor != null ? primaryAnchor : "") + " " + (secondaryHint != null ? secondaryHint : "");
+        String combinedNorm = normAnchor + normHint;
+        for (int idx : matched) {
+            WorkEntry entry = blockEntries.get(idx);
+            int score = 0;
+            String normRole = normalizeCompactText(entry.role());
+            if (normRole.length() >= 2 && combinedNorm.contains(normRole)) score += 3;
+            String normPeriod = normalizeCompactText(entry.period());
+            if (!normPeriod.isEmpty() && (combinedNorm.contains(normPeriod) || containsAllPeriodYears(combinedRaw, entry.period()))) {
+                score += 2;
+            }
+            if (normHint.length() >= 4 && normalizeCompactText(String.join("\n", blocks.get(idx))).contains(normHint)) {
+                score += 2;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = idx;
+                tied = false;
+            } else if (score > 0 && score == bestScore) {
+                tied = true;
+            }
+        }
+        return bestScore > 0 && !tied ? bestIdx : -1;
     }
 
     private static String detectMotherSectionHeading(String trimmedLine) {
@@ -3642,10 +4627,35 @@ public class AiDeepAnalysisService {
             return trimmedLine.substring(2).trim();
         }
         if (trimmedLine.startsWith("## ") && !trimmedLine.startsWith("###")) {
-            return trimmedLine.substring(3).trim();
+            return trimmedLine.substring(3).replaceAll("\\s*#+\\s*$", "").trim();
         }
-        if (trimmedLine.length() <= 16 && PLAIN_RESUME_HEADING.matcher(trimmedLine).matches()) {
-            return trimmedLine.replaceAll("^[【\\[]|[】\\]]?[:：]?$", "").trim();
+        // 三级/四级标题（如 ### 工作经历）仅在明确匹配标准简历板块名时视为一级章节，绝不误切分「### 公司名 · 职位」子条目
+        if (trimmedLine.startsWith("### ") || trimmedLine.startsWith("#### ")) {
+            String strippedH3 = trimmedLine.replaceFirst("^#{3,4}\\s+", "").replaceAll("\\s*#+\\s*$", "").trim();
+            String plainFromH3 = matchPlainResumeHeading(strippedH3);
+            if (plainFromH3 != null) {
+                return plainFromH3;
+            }
+            return null;
+        }
+        if (trimmedLine.length() <= 24) {
+            return matchPlainResumeHeading(trimmedLine);
+        }
+        return null;
+    }
+
+    private static String matchPlainResumeHeading(String rawCandidate) {
+        if (rawCandidate == null || rawCandidate.isBlank()) return null;
+        String candidate = rawCandidate.trim();
+        // 剥离成对加粗 **...** / __...__
+        if ((candidate.startsWith("**") && candidate.endsWith("**") && candidate.length() > 4)
+                || (candidate.startsWith("__") && candidate.endsWith("__") && candidate.length() > 4)) {
+            candidate = candidate.substring(2, candidate.length() - 2).trim();
+        }
+        // 剥离简单中英文序号前缀（如「二、工作经历」「02. 工作经历」）
+        candidate = LEADING_SECTION_NUMBER_PATTERN.matcher(candidate).replaceFirst("").trim();
+        if (candidate.length() <= 20 && PLAIN_RESUME_HEADING.matcher(candidate).matches()) {
+            return candidate.replaceAll("^[【\\[]|[】\\]]?[:：]?$", "").trim();
         }
         return null;
     }
@@ -3664,11 +4674,11 @@ public class AiDeepAnalysisService {
         if (isPureContactOrMetaBlock(body)) {
             return true;
         }
-        String norm = title.replaceAll("[\\s·•・()（）【】\\[\\]：:_-]+", "").toLowerCase(Locale.ROOT);
+        String norm = title.replaceAll("[\\s·•・()（）【】\\[\\]：:/／_-]+", "").toLowerCase(Locale.ROOT);
         if (norm.contains("个人简历") || norm.endsWith("简历") || norm.contains("已脱敏姓名")
                 || norm.equals("基本信息") || norm.equals("个人资料") || norm.equals("个人信息")
-                || norm.equals("基本资料") || norm.equals("个人概况")
-                || norm.equals("求职意向") || norm.equals("联系方式") || norm.equals("联系信息")
+                || norm.equals("基本资料") || norm.equals("个人概况") || norm.equals("基本概况")
+                || norm.equals("求职意向") || norm.equals("求职期望") || norm.equals("联系方式") || norm.equals("联系信息")
                 || norm.contains("母版已脱敏底稿") || norm.contains("请合并至对应履历位置")) {
             return true;
         }
@@ -3676,18 +4686,18 @@ public class AiDeepAnalysisService {
         if (isH1) {
             return true;
         }
-        if (hasSummary && (norm.contains("个人优势") || norm.contains("个人总结")
+        if (hasSummary && (norm.contains("个人优势") || norm.contains("个人总结") || norm.contains("个人概要")
                 || norm.contains("自我评价") || norm.contains("核心优势")
                 || norm.contains("个人简介") || norm.contains("职业概述"))) {
             return true;
         }
         if (hasSkills && (norm.contains("核心技能") || norm.contains("专业技能")
-                || norm.contains("技能特长") || norm.contains("技能清单")
+                || norm.contains("技能特长") || norm.contains("技能清单") || norm.contains("技能标签")
                 || norm.contains("技术栈") || norm.contains("擅长技能"))) {
             return true;
         }
-        if (hasProjects && (norm.contains("项目经历") || norm.contains("项目经验")
-                || norm.contains("核心项目") || norm.contains("代表项目") || norm.contains("主要项目"))) {
+        // 仅跳过纯项目章节；同时包含「工作/实习」的复合章节（如「核心项目与工作经历」）绝不整块跳过，交由子块去重保留工作经历
+        if (hasProjects && isProjectHeadingTitle(title) && !isWorkHeadingTitle(title)) {
             return true;
         }
         return false;
@@ -3776,7 +4786,11 @@ public class AiDeepAnalysisService {
         return prioritized;
     }
 
-    private static List<Integer> findAnchoredRewriteIndexes(String projectName, List<ResumeRewriteItemDto> rewrites) {
+    private static List<Integer> findAnchoredRewriteIndexes(
+            String projectName,
+            List<ResumeRewriteItemDto> rewrites,
+            boolean hasMotherPureWorkSection
+    ) {
         List<Integer> matched = new ArrayList<>();
         if (!isNonBlank(projectName) || rewrites == null || rewrites.isEmpty()) {
             return matched;
@@ -3787,7 +4801,8 @@ public class AiDeepAnalysisService {
             if (rw == null || !isNonBlank(rw.getSuggestedRewrite())) continue;
             String bucket = classifyRewriteSection(rw.getSection());
             if ("SUMMARY".equals(bucket) || "SKILLS".equals(bucket)
-                    || "EDUCATION".equals(bucket) || "AWARDS".equals(bucket)) {
+                    || "EDUCATION".equals(bucket) || "AWARDS".equals(bucket)
+                    || (hasMotherPureWorkSection && "WORK".equals(bucket))) {
                 continue;
             }
             String targetName = rw.getProjectName() != null ? rw.getProjectName().trim().toLowerCase(Locale.ROOT) : "";

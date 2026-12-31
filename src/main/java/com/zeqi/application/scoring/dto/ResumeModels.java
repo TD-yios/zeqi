@@ -38,7 +38,7 @@ public final class ResumeModels {
     // 0 表示本地不设硬性份数上限（全部保存在用户本机磁盘）
     public static final int MAX_RESUME_COUNT = 0;
     public static final int MAX_TAILORED_RESUME_COUNT = 0;
-    public static final int MAX_STRUCTURED_MARKDOWN_LEN = 5500;
+    public static final int MAX_STRUCTURED_MARKDOWN_LEN = 12000;
 
     private ResumeModels() {}
 
@@ -147,7 +147,6 @@ public final class ResumeModels {
         private int rewriteCount;
         private LocalDateTime createdAt;
         private LocalDateTime updatedAt;
-        @com.fasterxml.jackson.annotation.JsonIgnore
         private boolean manuallyEditedText;
         @com.fasterxml.jackson.annotation.JsonIgnore
         private boolean manuallyEditedProfile;
@@ -213,6 +212,12 @@ public final class ResumeModels {
         private Long sourceResumeId;
         private String sourceResumeTitle;
         private LocalDateTime sourceResumeUpdatedAt;
+        /** 调用 AI 生成前记录的同岗已有定制版更新时间，用于落库及重试保存的并发乐观锁防覆盖 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+        private LocalDateTime expectedTailoredUpdatedAt;
+        /** 调用 AI 前该岗位尚无定制版，防生成等待期间被并发新建后静默覆盖 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean rejectExistingTailored;
         private String sourceJobInputHash;
         private String targetPlatform;
         private Long targetJobId;
@@ -368,6 +373,9 @@ public final class ResumeModels {
         /** 自由编辑后的正文优先于历史提取内容。 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
         private boolean manuallyEditedText;
+        /** 由「AI 融合润色」生成的完整正文（防历史自动净化覆盖，但不混同于用户手工微调）。 */
+        @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
+        private boolean aiComposedText;
         /** 自由编辑后的结构化画像/项目块/简介优先于版本升级自动重提。 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_DEFAULT)
         private boolean manuallyEditedProfile;

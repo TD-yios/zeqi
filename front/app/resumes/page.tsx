@@ -238,6 +238,7 @@ export default function ResumesCenterPage() {
     jobId?: number | null
     trackId?: number | null
   }>({})
+  const [urlEditResumeId, setUrlEditResumeId] = useState<number | null>(null)
 
   const [dragging, setDragging] = useState(false)
   const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
@@ -554,6 +555,10 @@ export default function ResumesCenterPage() {
       const ridRaw = params.get('resumeId')
       if (ridRaw && !Number.isNaN(Number(ridRaw)) && Number(ridRaw) > 0) {
         urlResumeId = Number(ridRaw)
+        const editParam = params.get('edit')
+        if (editParam === '1' || editParam === 'true') {
+          setUrlEditResumeId(urlResumeId)
+        }
       }
     }
     void loadList({ urlResumeId, urlTab, urlTrackId, hasUrlJobIntent })
@@ -1517,7 +1522,7 @@ export default function ResumesCenterPage() {
     setAdviceModalOpen(true)
   }
 
-  const handleRegenerateAdvice = async () => {
+  const handleRegenerateAdvice = async (hasUnsavedDraft = false) => {
     if (!selectedResume || regeneratingAdvice) return
     const sourceMasterId =
       (selectedResume.parentResumeId && masterById.has(selectedResume.parentResumeId)
@@ -1527,49 +1532,70 @@ export default function ResumesCenterPage() {
       setAdviceModalOpen(true)
       return
     }
-    setRegeneratingAdvice(true)
-    setNotice(null)
-    try {
-      const res = await fetch(`${API_BASE}/api/resumes/${sourceMasterId}/tailor`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          platform: selectedResume.targetPlatform || 'boss',
-          jobId: selectedResume.targetJobId,
-          trackId: selectedResume.targetTrackId,
-        }),
-      })
-      const data = await res.json().catch(() => ({}))
-      if (!res.ok || !data.success) {
-        if (data.code === 'SUGGESTION_SAVE_FAILED' && data.tailor) {
-          setPendingSuggestion(data.tailor)
-          setAdviceModalOpen(true)
+    const targetId = selectedResume.id
+    const targetPlatform = selectedResume.targetPlatform || 'boss'
+    const targetJobId = selectedResume.targetJobId
+    const targetTrackId = selectedResume.targetTrackId
+    const hasManualEdits = Boolean(selectedResume.manuallyEditedText || hasUnsavedDraft)
+
+    confirmAiAction({
+      title: hasManualEdits
+        ? '确认重新生成并覆盖手工微调内容？'
+        : '确认重新生成该岗位的 AI 简历优化方案？',
+      description: hasManualEdits
+        ? '检测到你已手工微调过这份定制简历正文（或存在未保存修改）。重新生成将按来源母版与最新 JD 重算并覆盖当前定制正文（来源母版不受影响）。'
+        : '将按来源母版与最新岗位 JD 重新调用大模型生成优化建议与定制版正文，覆盖当前记录（来源母版不受影响）。',
+      confirmLabel: hasManualEdits ? '确认覆盖并重新生成' : '确认重新生成',
+      onConfirm: async () => {
+        setRegeneratingAdvice(true)
+        setNotice(null)
+        try {
+          const res = await fetch(`${API_BASE}/api/resumes/${sourceMasterId}/tailor`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              platform: targetPlatform,
+              jobId: targetJobId,
+              trackId: targetTrackId,
+            }),
+          })
+          const data = await res.json().catch(() => ({}))
+          if (!res.ok || !data.success) {
+            if (data.code === 'SUGGESTION_SAVE_FAILED' && data.tailor) {
+              setPendingSuggestion(data.tailor)
+              setAdviceModalOpen(true)
+            }
+            setNotice({ type: 'error', text: data.message || '重新生成简历优化方案失败' })
+            return
+          }
+          const nextId: number = data.savedResumeId ?? targetId
+          await loadList({ selectTailoredId: nextId })
+          await loadDetail(nextId)
+          setNotice({ type: 'success', text: data.message || '已重新生成并覆盖保存该岗位的 AI 简历优化方案' })
+        } catch {
+          setNotice({ type: 'error', text: '重新生成简历优化方案时发生网络异常' })
+        } finally {
+          setRegeneratingAdvice(false)
         }
-        setNotice({ type: 'error', text: data.message || '重新生成简历优化方案失败' })
-        return
-      }
-      const nextId: number = data.savedResumeId ?? selectedResume.id
-      await loadList({ selectTailoredId: nextId })
-      await loadDetail(nextId)
-      setNotice({ type: 'success', text: data.message || '已重新生成并覆盖保存该岗位的 AI 简历优化方案' })
-    } catch {
-      setNotice({ type: 'error', text: '重新生成简历优化方案时发生网络异常' })
-    } finally {
-      setRegeneratingAdvice(false)
-    }
+      },
+    })
   }
 
-  const handleComposeTailoredMarkdown = async (adoptedIndexes: number[]) => {
+  const handleComposeTailoredMarkdown = async (adoptedIndexes: number[], hasUnsavedDraft = false) => {
     if (!selectedResume || composingTailoredAi) return
     const targetId = selectedResume.id
     const pickedCount = adoptedIndexes.length
+    const hasManualEdits = Boolean(selectedResume.manuallyEditedText || hasUnsavedDraft)
     confirmAiAction({
-      title: '使用 AI 零编造融合为完整简历？',
+      title: hasManualEdits ? '确认用 AI 融合润色覆盖手工微调内容？' : '使用 AI 零编造融合为完整简历？',
       description:
-        pickedCount > 0
-          ? `将基于来源母版完整履历与你已勾选的 ${pickedCount} 条改写建议，由 AI 融合润色为可直接投递的定制版正文（覆盖当前右侧草稿，来源母版不受影响）。`
-          : '将基于来源母版完整履历与全部改写建议，由 AI 融合润色为自然连贯、可直接投递的定制版正文（覆盖当前草稿，来源母版不受影响）。',
-      confirmLabel: '确认 AI 融合润色',
+        (pickedCount > 0
+          ? `将基于来源母版完整履历与你已勾选的 ${pickedCount} 条改写建议，由 AI 融合润色为可直接投递的定制版正文`
+          : '将基于来源母版完整履历与全部改写建议，由 AI 融合润色为自然连贯、可直接投递的定制版正文') +
+        (hasManualEdits
+          ? '。注意：检测到你已手工微调当前正文（或存在未保存修改），继续将直接覆盖你的手工编辑（来源母版不受影响）。'
+          : '（覆盖当前草稿，来源母版不受影响）。'),
+      confirmLabel: hasManualEdits ? '确认覆盖并 AI 融合' : '确认 AI 融合润色',
       onConfirm: async () => {
         setComposingTailoredAi(true)
         setNotice(null)
@@ -1742,7 +1768,7 @@ export default function ResumesCenterPage() {
               <Button
                 type="button"
                 size="sm"
-                disabled={savingContent || !markdownDirty}
+                disabled={savingContent || !markdownDirty || markdownDraft.trim().length > 12000}
                 onClick={() =>
                   void handleSaveContent(
                     { structuredMarkdown: markdownDraft.trim() },
@@ -1798,7 +1824,9 @@ export default function ResumesCenterPage() {
                   />
                   <div className="flex items-center justify-between text-[11px] text-muted-foreground">
                     <span>支持 # / ## / ### 标题、- 列表、**加粗** 与 &gt; 摘要块</span>
-                    <span className="tabular-nums">{markdownDraft.length} / 5500 字</span>
+                    <span className={`tabular-nums ${markdownDraft.length > 12000 ? 'text-rose-600 dark:text-rose-400 font-medium' : ''}`}>
+                      {markdownDraft.length} / 12000 字{markdownDraft.length > 12000 ? '（超出上限，请精简后再保存）' : ''}
+                    </span>
                   </div>
                 </div>
               )}
@@ -3169,6 +3197,8 @@ export default function ResumesCenterPage() {
                     tailorReport={detail.tailorReport}
                     summaryText={detail.summaryText}
                     fallbackMarkdown={detail.draft.structuredMarkdown || detail.sanitizedText || ''}
+                    initialBoardTab={urlEditResumeId === selectedResume.id ? 'deliverables' : undefined}
+                    initialEditMode={urlEditResumeId === selectedResume.id}
                     parentMaster={
                       selectedResume.parentResumeId
                         ? masterById.get(selectedResume.parentResumeId) ?? null

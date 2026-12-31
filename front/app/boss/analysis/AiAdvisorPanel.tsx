@@ -447,6 +447,7 @@ export default function AiAdvisorPanel({
       targetTrackId?: number | null
       hasImageResume?: boolean
       imagePredatesSuggestion?: boolean
+      manuallyEditedText?: boolean
       active?: boolean
     }>
   >([])
@@ -473,6 +474,7 @@ export default function AiAdvisorPanel({
           targetTrackId?: number | null
           hasImageResume?: boolean
           imagePredatesSuggestion?: boolean
+          manuallyEditedText?: boolean
           active?: boolean
         }>
         setCenterResumes(list)
@@ -860,10 +862,26 @@ export default function AiAdvisorPanel({
   }
 
   const requestGenerateResumeTailor = (jobId: number, force = false) => {
+    const existingSaved = centerResumes.find(
+      (r) =>
+        r.resumeKind === "TAILORED" &&
+        r.targetJobId === jobId &&
+        (r.targetTrackId ?? null) === effectiveTrackId &&
+        (!r.targetPlatform || r.targetPlatform.toLowerCase() === platform.toLowerCase())
+    )
+    const hasManualEdits = Boolean(existingSaved?.manuallyEditedText)
     confirmAiAction({
-      title: force ? "确认重新生成一岗一策简历优化方案？" : "确认生成一岗一策简历优化方案？",
-      description: `将结合所选简历母版（本机脱敏后）与「${selectedPoolItem?.jobName || "当前岗位"}」JD，调用大模型生成关键词对齐矩阵与改写建议（约 10–25 秒）。`,
-      confirmLabel: force ? "确认重新生成" : "确认生成",
+      title: force
+        ? hasManualEdits
+          ? "确认重新生成并覆盖简历中心手工微调内容？"
+          : "确认重新生成一岗一策简历优化方案？"
+        : "确认生成一岗一策简历优化方案？",
+      description:
+        `将结合所选简历母版（本机脱敏后）与「${selectedPoolItem?.jobName || "当前岗位"}」JD，调用大模型生成关键词对齐矩阵与改写建议（约 10–25 秒）。` +
+        (hasManualEdits
+          ? "注意：简历中心中该岗位的定制正文已手工微调过，重新生成并自动同步后将覆盖你的手工微调内容（来源母版不受影响）。"
+          : ""),
+      confirmLabel: force ? (hasManualEdits ? "确认覆盖并重新生成" : "确认重新生成") : "确认生成",
       onConfirm: () => void handleGenerateResumeTailor(jobId, force),
     })
   }
@@ -1064,20 +1082,13 @@ export default function AiAdvisorPanel({
     }
   }
 
-  const handleSaveStage3ToResumeCenter = async () => {
+  const executeSaveStage3ToResumeCenter = async (existingSavedId: number | null) => {
     if (!selectedPoolItem || !report?.resumeTailor || savingTailoredToCenter) return
     const md = (report.resumeTailor.tailoredResumeMarkdown || report.resumeTailor.markdownExport || "").trim()
     if (!md) {
       setNotice({ success: false, text: "当前微调方案缺少可保存的定制正文" })
       return
     }
-    const existingSaved = centerResumes.find(
-      (r) =>
-        r.resumeKind === "TAILORED" &&
-        r.targetJobId === selectedPoolItem.jobId &&
-        (r.targetTrackId ?? null) === effectiveTrackId &&
-        (!r.targetPlatform || r.targetPlatform.toLowerCase() === platform.toLowerCase())
-    )
     const parentId = report.resumeTailor.sourceResumeId ?? null
     const sourceGreeting = greetingEdit?.key === reportScope.key
       ? greetingEdit.text
@@ -1105,7 +1116,7 @@ export default function AiAdvisorPanel({
           tailoredMarkdown: md,
           summaryText: sourceGreeting.trim(),
           autoRenderImage: saveTailoredWithImage,
-          overwriteResumeId: existingSaved?.id ?? null,
+          overwriteResumeId: existingSavedId,
           tailorReport: {
             sourceResumeId: parentId,
             sourceResumeTitle: report.resumeTailor.sourceResumeTitle,
@@ -1148,6 +1159,28 @@ export default function AiAdvisorPanel({
     } finally {
       setSavingTailoredToCenter(false)
     }
+  }
+
+  const handleSaveStage3ToResumeCenter = async () => {
+    if (!selectedPoolItem || !report?.resumeTailor || savingTailoredToCenter) return
+    const existingSaved = centerResumes.find(
+      (r) =>
+        r.resumeKind === "TAILORED" &&
+        r.targetJobId === selectedPoolItem.jobId &&
+        (r.targetTrackId ?? null) === effectiveTrackId &&
+        (!r.targetPlatform || r.targetPlatform.toLowerCase() === platform.toLowerCase())
+    )
+    if (existingSaved?.manuallyEditedText) {
+      confirmAiAction({
+        title: "确认覆盖简历中心已手工微调的定制正文？",
+        description: `简历中心里的《${existingSaved.title || "当前岗位定制稿"}》存在手工微调内容，用当前 AI 参谋方案更新将会覆盖该定制正文（来源母版不受影响）。`,
+        note: "本次仅覆盖本地简历中心记录，不会调用外部大模型。",
+        confirmLabel: "确认覆盖更新",
+        onConfirm: () => void executeSaveStage3ToResumeCenter(existingSaved.id),
+      })
+      return
+    }
+    await executeSaveStage3ToResumeCenter(existingSaved?.id ?? null)
   }
 
   const handleOpenGreetingConfirm = async (overrideJob?: BossJob | null, overrideGreeting?: string, explicitTrackId?: number | null) => {
@@ -3171,6 +3204,18 @@ export default function AiAdvisorPanel({
                             type="button"
                             size="sm"
                             variant="outline"
+                            asChild
+                            className="h-7 px-2 text-[11px] bg-white dark:bg-black/25 border-violet-500/40 text-violet-700 dark:text-violet-200"
+                          >
+                            <Link href={`/resumes?resumeId=${savedJobTailored.id}&edit=1`}>
+                              <PenLine className="mr-1 h-3 w-3" />
+                              去微调正文
+                            </Link>
+                          </Button>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
                             onClick={() =>
                               void handlePrintCenterTailored(
                                 savedJobTailored.id,
@@ -3620,7 +3665,16 @@ export default function AiAdvisorPanel({
                                   点击展开预览
                                 </span>
                               </div>
-                              <div className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
+                              <div className="flex items-center gap-2.5" onClick={(e) => e.stopPropagation()}>
+                                {savedJobTailored && (
+                                  <Link
+                                    href={`/resumes?resumeId=${savedJobTailored.id}&edit=1`}
+                                    className="text-[11px] font-medium text-violet-700 dark:text-violet-300 hover:underline inline-flex items-center gap-1"
+                                  >
+                                    <PenLine className="h-3 w-3" />
+                                    去微调正文
+                                  </Link>
+                                )}
                                 <button
                                   type="button"
                                   onClick={() =>

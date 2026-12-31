@@ -516,12 +516,15 @@ public class ResumeController {
             resp.put("summaryText", detail.summaryText());
             resp.put("sanitizeSummary", detail.sanitizeSummary());
             resp.put("warnings", detail.warnings());
+            resp.put("tailorReport", detail.tailorReport());
             resp.put("message", "已保存简历修改");
             return ResponseEntity.ok(resp);
         } catch (NoSuchElementException e) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody(e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(errorBody(e.getMessage()));
         } catch (Exception e) {
             log.error("保存简历编辑内容失败 (id={})", id, e);
             return ResponseEntity.internalServerError().body(errorBody("保存编辑内容失败：" + e.getMessage()));
@@ -688,6 +691,16 @@ public class ResumeController {
     }
 
     private static ResponseEntity<Map<String, Object>> tailorSaveFailure(ResumeTailorService.SuggestionSaveException e) {
+        Throwable cause = e.getCause();
+        if (cause instanceof IllegalStateException) {
+            Map<String, Object> resp = errorBody(cause.getMessage());
+            resp.put("code", "TAILOR_VERSION_CONFLICT");
+            resp.put("tailor", e.result());
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(resp);
+        }
+        if (cause instanceof IllegalArgumentException) {
+            return ResponseEntity.badRequest().body(errorBody(cause.getMessage()));
+        }
         Map<String, Object> resp = errorBody(e.getMessage());
         resp.put("code", "SUGGESTION_SAVE_FAILED");
         resp.put("tailor", e.result());
@@ -719,6 +732,8 @@ public class ResumeController {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(errorBody(e.getMessage()));
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(errorBody(e.getMessage()));
+        } catch (IllegalStateException e) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(errorBody(e.getMessage()));
         } catch (Exception e) {
             log.error("保存岗位定制版简历失败 (parentId={})", id, e);
             return ResponseEntity.internalServerError().body(errorBody("保存岗位定制版失败：" + e.getMessage()));

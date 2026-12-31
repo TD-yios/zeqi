@@ -25,6 +25,70 @@ type Props = {
 
 type TargetMode = 'existing_project' | 'new_project' | 'summary'
 
+const normalizeCompactMatch = (value: string) =>
+  value.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, '')
+
+/**
+ * 在不重排母版全文的前提下，将本次刚沉淀的单条亮点精准插入母版正文对应公司/项目子块末尾；
+ * 仅在母版正文明确命中唯一对应子块时修改正文，绝不跨公司误插、也不复活已删旧内容。
+ */
+function insertHighlightIntoMasterMarkdown(
+  markdown: string,
+  targetName: string,
+  targetRole: string | undefined,
+  highlight: string
+): string | null {
+  if (!markdown.trim() || !targetName.trim() || !highlight.trim()) return null
+  const normHighlight = normalizeCompactMatch(highlight)
+  if (!normHighlight || normalizeCompactMatch(markdown).includes(normHighlight)) return null
+
+  const lines = markdown.replace(/\r\n/g, '\n').split('\n')
+  const normName = normalizeCompactMatch(targetName)
+  const normRole = normalizeCompactMatch(targetRole || '')
+  if (normName.length < 2) return null
+
+  const dateRe = /(?:19|20)\d{2}.*(?:[-—–~～]|至|到).*(?:至今|现在|今|(?:19|20)\d{2})/
+  const isEntryHeader = (line: string) => {
+    const t = line.trim()
+    if (!t || t.startsWith('## ')) return false
+    if (t.startsWith('### ') || t.startsWith('#### ')) return true
+    const stripped = t.replace(/^[-•·*]+\s+/, '')
+    return stripped.length <= 120 && dateRe.test(stripped)
+  }
+
+  const matchedStarts: number[] = []
+  for (let i = 0; i < lines.length; i++) {
+    if (!isEntryHeader(lines[i])) continue
+    const normLine = normalizeCompactMatch(lines[i])
+    if (normLine.includes(normName)) {
+      matchedStarts.push(i)
+    }
+  }
+  if (matchedStarts.length === 0) return null
+
+  let chosenStart = matchedStarts[0]
+  if (matchedStarts.length > 1) {
+    if (!normRole) return null
+    const roleMatches = matchedStarts.filter((idx) => normalizeCompactMatch(lines[idx]).includes(normRole))
+    if (roleMatches.length !== 1) return null
+    chosenStart = roleMatches[0]
+  }
+
+  let insertAt = lines.length
+  for (let i = chosenStart + 1; i < lines.length; i++) {
+    const t = lines[i].trim()
+    if (t.startsWith('# ') || t.startsWith('## ') || isEntryHeader(lines[i])) {
+      insertAt = i
+      break
+    }
+  }
+  while (insertAt > chosenStart + 1 && !lines[insertAt - 1].trim()) {
+    insertAt--
+  }
+  const nextLines = [...lines.slice(0, insertAt), `- ${highlight.trim()}`, ...lines.slice(insertAt)]
+  return nextLines.join('\n')
+}
+
 /**
  * 闭环 ⑤：将单岗 AI 改写出的优质表述一键沉淀回来源母版（严格零编造，先核对占位符再写入）。
  */
@@ -44,7 +108,7 @@ export default function AdoptRewriteToMasterModal({
   const [targetMode, setTargetMode] = useState<TargetMode>('existing_project')
   const [projectIndex, setProjectIndex] = useState('0')
   const [newProjectName, setNewProjectName] = useState('')
-  const [rebuildMarkdown, setRebuildMarkdown] = useState(true)
+  const [rebuildMarkdown, setRebuildMarkdown] = useState(false)
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
@@ -61,7 +125,7 @@ export default function AdoptRewriteToMasterModal({
     let cancelled = false
     setTextDraft(activeRewrite.suggestedRewrite || '')
     setNewProjectName(activeRewrite.projectName || activeRewrite.section || '新增重点项目')
-    setRebuildMarkdown(true)
+    setRebuildMarkdown(false)
     setSaveError(null)
     setLoadError(null)
     setLoadingMaster(true)
@@ -171,6 +235,7 @@ export default function AdoptRewriteToMasterModal({
           : `已将改写亮点沉淀至母版《${parentMaster.title}》的「打招呼精炼简介」`
       } else if (targetMode === 'existing_project' && projects.length > 0) {
         const idx = Math.max(0, Math.min(projects.length - 1, Number(projectIndex) || 0))
+        const targetProj = projects[idx]
         const nextProjects: ParsedResumeProject[] = projects.map((p, i) => {
           if (i !== idx) return p
           const existingHighlights = p.highlights || []
@@ -180,11 +245,21 @@ export default function AdoptRewriteToMasterModal({
             highlights: alreadyExists ? existingHighlights : [cleaned, ...existingHighlights].slice(0, 12),
           }
         })
+        const updatedMasterMd =
+          !rebuildMarkdown && masterDraft.structuredMarkdown && targetProj?.name
+            ? insertHighlightIntoMasterMarkdown(
+                masterDraft.structuredMarkdown,
+                targetProj.name,
+                targetProj.role,
+                cleaned
+              )
+            : null
         payload = {
           draft: { ...masterDraft, projects: nextProjects },
           rebuildMarkdownFromDraft: rebuildMarkdown,
+          ...(updatedMasterMd ? { structuredMarkdown: updatedMasterMd } : {}),
         }
-        msg = `已将改写亮点沉淀至母版项目「${projects[idx]?.name || '项目经历'}」`
+        msg = `已将改写亮点沉淀至母版项目「${targetProj?.name || '项目经历'}」`
       } else {
         const projName = newProjectName.trim() || rewrite.projectName || '核心项目经历'
         const newProj: ParsedResumeProject = {
@@ -379,7 +454,7 @@ export default function AdoptRewriteToMasterModal({
                 onChange={(e) => setRebuildMarkdown(e.target.checked)}
                 className="h-3.5 w-3.5 rounded accent-primary"
               />
-              <span>保存后同步按最新项目块重排母版 Markdown 正文</span>
+              <span>保存后同步按最新画像与项目块重排母版正文（保留原有工作经历与教育背景）</span>
             </label>
 
             {saveError && (

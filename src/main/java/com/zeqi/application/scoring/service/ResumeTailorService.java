@@ -462,15 +462,38 @@ public class ResumeTailorService {
         String focusNote = req.getUserFocusNote() != null
                 ? ResumeSanitizer.sanitizeForExternalAi(req.getUserFocusNote().trim())
                 : "";
-        List<ParsedResumeProjectDto> projects = draft != null && draft.getProjects() != null
-                ? draft.getProjects()
-                : Collections.emptyList();
+        // 调用大模型前记录该岗位已有定制版版本，防止漫长等待期间用户的手工微调被后返回的旧请求覆盖
+        LocalDateTime expectedTailoredUpdatedAt = null;
+        boolean rejectExistingTailored = false;
+        if (targetJobId != null && targetJobId > 0 && userResumeService != null) {
+            var existingBeforeCall = userResumeService.findTailoredResumeForJob(targetPlatform, targetJobId, targetTrackId);
+            if (existingBeforeCall != null) {
+                expectedTailoredUpdatedAt = existingBeforeCall.getUpdatedAt();
+            } else {
+                rejectExistingTailored = true;
+            }
+        }
+
+        // 过滤历史空白模板残余占位项目与污染技能，防止假示例进入模型 Prompt
+        boolean hadLegacyTemplateProject = false;
+        List<ParsedResumeProjectDto> cleanProjects = new ArrayList<>();
+        if (draft != null && draft.getProjects() != null) {
+            for (ParsedResumeProjectDto p : draft.getProjects()) {
+                if (p == null || p.getName() == null || p.getName().isBlank()) continue;
+                if (AiDeepAnalysisService.isLegacyBlankTemplateProject(p)) {
+                    hadLegacyTemplateProject = true;
+                    continue;
+                }
+                cleanProjects.add(p);
+            }
+        }
+        ParsedResumeDraftDto promptDraft = filterLegacyPollutedSkillsForPrompt(draft, sourceResumeMd, hadLegacyTemplateProject);
 
         String sysPrompt = buildSystemPrompt();
         String userPrompt = buildUserPrompt(
-                draft,
+                promptDraft,
                 sourceResumeMd,
-                projects,
+                cleanProjects,
                 targetJobTitle,
                 targetCompanyName,
                 targetSalary,
@@ -497,7 +520,7 @@ public class ResumeTailorService {
         List<String> trims = readStringArray(root.optJSONArray("trimSuggestions"), 5, 180);
 
         String tailoredMarkdown = ResumeSanitizer.sanitizeForExternalAi(
-                cleanStr(root.optString("tailoredMarkdown", ""), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN)
+                root.optString("tailoredMarkdown", "").trim()
         );
         List<String> warnings = new ArrayList<>();
         if (tailoredGreeting.isBlank() && !tailoredSummary.isBlank()) {
@@ -511,6 +534,8 @@ public class ResumeTailorService {
                 .sourceResumeId(resumeId)
                 .sourceResumeTitle(resumeSummary.getTitle())
                 .sourceResumeUpdatedAt(resumeSummary.getUpdatedAt())
+                .expectedTailoredUpdatedAt(expectedTailoredUpdatedAt)
+                .rejectExistingTailored(rejectExistingTailored)
                 .sourceJobInputHash(jobInputHash)
                 .targetPlatform(targetPlatform)
                 .targetJobId(targetJobId)
@@ -534,6 +559,25 @@ public class ResumeTailorService {
         if (tailoredMarkdown.length() < 80) {
             String synthesized = buildSynthesizedTailoredResumeMarkdown(dto, draft, sourceResumeMd);
             tailoredMarkdown = !synthesized.isBlank() ? synthesized : buildAdviceChecklistMarkdown(dto);
+        } else {
+            // 若模型直接输出了 tailoredMarkdown，同样校验母版工作经历完整性；缺漏时自动补回，超长绝不静默截断
+            var check = AiDeepAnalysisService.ensureWorkExperienceIntegrity(sourceResumeMd, tailoredMarkdown);
+            if (check.exceededMaxLen()) {
+                String synthesized = buildSynthesizedTailoredResumeMarkdown(dto, draft, sourceResumeMd);
+                if (!synthesized.isBlank() && synthesized.length() <= ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN) {
+                    tailoredMarkdown = synthesized;
+                } else {
+                    throw new IllegalArgumentException("AI 生成的定制简历补回工作经历后超出 "
+                            + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字上限，为避免截断末尾经历已取消保存，请先精简母版后重试");
+                }
+            } else if (check.restored()) {
+                tailoredMarkdown = check.markdown();
+                warnings.add("AI 返回的正文遗漏了部分工作经历，系统已从来源母版自动补回，投递前请核对。");
+            }
+        }
+        if (tailoredMarkdown.length() > ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN) {
+            throw new IllegalArgumentException("生成的定制简历正文超出 " + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
+                    + " 字上限（当前 " + tailoredMarkdown.length() + " 字），为避免截断末尾经历已取消保存，请先精简母版后重试");
         }
         dto.setTailoredMarkdown(tailoredMarkdown);
 
@@ -557,6 +601,8 @@ public class ResumeTailorService {
                             .summaryText(dto.getTailoredGreeting())
                             .autoRenderImage(false)
                             .tailorReport(dto)
+                            .expectedUpdatedAt(dto.getExpectedTailoredUpdatedAt())
+                            .rejectIfExisting(dto.isRejectExistingTailored())
                             .build()
             );
             dto.setSavedResumeId(saved.resume().getId());
@@ -745,7 +791,7 @@ public class ResumeTailorService {
                 sb.append("- 加分技能：").append(ResumeSanitizer.joinSanitizedFields(draft.getBonusSkills(), "、")).append("\n");
             }
         }
-        sb.append("- 脱敏简历正文：\n").append(truncate(sourceResumeMd, 5200)).append("\n\n");
+        sb.append("- 脱敏简历正文：\n").append(truncate(sourceResumeMd, 10000)).append("\n\n");
 
         if (projects != null && !projects.isEmpty()) {
             sb.append("### 一·B、结构化真实项目块（改写项目经历时请优先原样锚定项目名称）\n");
@@ -822,6 +868,7 @@ public class ResumeTailorService {
         }
         UserResumeService.ResumeDetailResult detail = userResumeService.getResumeDetail(tailoredResumeId);
         ResumeSummaryDto summary = detail.resume();
+        LocalDateTime expectedUpdatedAt = summary.getUpdatedAt();
         if (!ResumeModels.KIND_TAILORED.equalsIgnoreCase(summary.getResumeKind())) {
             throw new IllegalArgumentException("仅支持对「AI 岗位优化」定制记录执行 AI 融合润色");
         }
@@ -883,26 +930,41 @@ public class ResumeTailorService {
         String userInstruction = req != null && req.getUserInstruction() != null
                 ? ResumeSanitizer.sanitizeForExternalAi(req.getUserInstruction().trim())
                 : "";
+        boolean composeHadLegacyTemplate = sourceDraft != null && sourceDraft.getProjects() != null
+                && sourceDraft.getProjects().stream().anyMatch(AiDeepAnalysisService::isLegacyBlankTemplateProject);
+        ParsedResumeDraftDto cleanSourceDraft = filterLegacyPollutedSkillsForPrompt(
+                sourceDraft, sanitizedSourceMd, composeHadLegacyTemplate);
         String sysPrompt = buildComposeSystemPrompt();
-        String userPrompt = buildComposeUserPrompt(report, sourceDraft, sanitizedSourceMd, selectedRewrites, userInstruction);
+        String userPrompt = buildComposeUserPrompt(report, cleanSourceDraft, sanitizedSourceMd, selectedRewrites, userInstruction);
 
         AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
                 ? aiService.sendLongChatCompletion(AiScene.RESUME_OPTIMIZE, sysPrompt, userPrompt, false)
                 : llmCaller.call(sysPrompt, userPrompt, false, LLM_TIMEOUT_SECONDS);
         String composed = cleanComposedResumeMarkdown(chatResult != null ? chatResult.content() : "");
-        composed = truncate(ResumeSanitizer.sanitizeForExternalAi(composed), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+        composed = ResumeSanitizer.sanitizeForExternalAi(composed).trim();
         if (composed.length() < 60) {
             throw new IllegalStateException("AI 生成的定制成稿内容过短，已保留原内容，请稍后重试");
         }
+        var workCheck = AiDeepAnalysisService.ensureWorkExperienceIntegrity(sanitizedSourceMd, composed);
+        if (workCheck.exceededMaxLen()) {
+            throw new IllegalStateException("AI 融合润色遗漏了母版中的工作经历，自动补回后超出正文长度上限（"
+                    + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字），已保留原内容未覆盖，请先精简母版或直接手工微调");
+        }
+        if (workCheck.restored()) {
+            composed = workCheck.markdown();
+            log.info("AI 融合润色遗漏了母版中的部分工作经历，已自动无损补回: resumeId={}", tailoredResumeId);
+        } else if (composed.length() > ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN) {
+            throw new IllegalStateException("AI 融合润色生成的正文超出长度上限（"
+                    + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字），为防截断工作经历已保留原内容，请缩短补充要求或直接手工微调");
+        }
 
-        UserResumeService.ResumeDetailResult updated = userResumeService.updateResumeContent(
+        UserResumeService.ResumeDetailResult updated = userResumeService.updateComposedTailoredMarkdown(
                 tailoredResumeId,
-                ResumeModels.UpdateResumeContentRequest.builder()
-                        .structuredMarkdown(composed)
-                        .build()
+                composed,
+                expectedUpdatedAt
         );
-        log.info("已完成 AI 零编造融合定制版完整简历: resumeId={}, model={}, len={}",
-                tailoredResumeId, chatResult != null ? chatResult.modelUsed() : "", composed.length());
+        log.info("已完成 AI 零编造融合定制版完整简历: resumeId={}, model={}, len={}, workRestored={}",
+                tailoredResumeId, chatResult != null ? chatResult.modelUsed() : "", composed.length(), workCheck.restored());
         return updated;
     }
 
@@ -913,9 +975,10 @@ public class ResumeTailorService {
 
                 【严禁违反的硬性底线】
                 1. 严格零编造：只能基于母版中的真实公司、职位、时间、学历、项目和技能重组表达；严禁虚构任何未出现过的经历、证书、数字或「真实缺口(GAP)」技能；缺少量化数字时保留 `[待补充真实数据，如：...]` 占位符。
-                2. 严禁出现修改建议或底稿痕迹：输出正文必须是一份干净的正式简历，**绝对不要**出现「修改建议」「原表述」「建议改写」「定制优化表述」「请合并至对应履历位置」「母版底稿」「已为您优化」等解释性前后缀，不要重复罗列同一段经历的新旧两个版本。
-                3. 严禁泄露或臆造隐私：保留原文中的 `[已脱敏姓名]` / `[已脱敏手机号]` 等占位符（若原文未含联系方式则不要写“请补回联系方式”之类的提示语，由导出抬头自动补齐）。
-                4. 通用清晰排版：
+                2. 严禁删除任何工作/实习经历：必须完整保留母版中每一段真实工作经历与实习经历的公司/组织名称、职位和起止时间（包括同一公司的多段晋升经历）；「建议适度弱化/精简的内容」仅限压缩非核心细节描述，绝不可整段删去或抹去公司名/时间段。
+                3. 严禁出现修改建议或底稿痕迹：输出正文必须是一份干净的正式简历，**绝对不要**出现「修改建议」「原表述」「建议改写」「定制优化表述」「请合并至对应履历位置」「母版底稿」「已为您优化」等解释性前后缀，不要重复罗列同一段经历的新旧两个版本。
+                4. 严禁泄露或臆造隐私：保留原文中的 `[已脱敏姓名]` / `[已脱敏手机号]` 等占位符（若原文未含联系方式则不要写“请补回联系方式”之类的提示语，由导出抬头自动补齐）。
+                5. 通用清晰排版：
                    - 顶部一行 `# 个人简历 · <针对本岗的精炼定位>`，下一行用 `> 求职意向：... | 学历：... | 意向城市：...`（仅写已有真实字段，不要把目标公司名写进简历抬头）；
                    - 依次用标准 `## ` 组织真实存在的板块（如 `## 个人优势`、`## 核心技能`、`## 工作经历`、`## 核心项目经历`、`## 教育背景`、`## 荣誉证书` 等，严格贴合求职者真实行业，不要强行套用无关栏目）；
                    - 只输出纯 Markdown 简历正文，不要输出 ```markdown 代码块标记或额外说明。
@@ -945,7 +1008,7 @@ public class ResumeTailorService {
                 sb.append("- 真实加分技能：").append(ResumeSanitizer.joinSanitizedFields(sourceDraft.getBonusSkills(), "、")).append("\n");
             }
         }
-        sb.append("- 母版完整正文：\n").append(truncate(sanitizedSourceMd, 6000)).append("\n\n");
+        sb.append("- 母版完整正文：\n").append(truncate(sanitizedSourceMd, 10000)).append("\n\n");
 
         sb.append("### 二、目标岗位与待融入的定制优化要点\n");
         sb.append("- 目标岗位：").append(safe(report.getTargetJobTitle())).append("\n");
@@ -1054,7 +1117,40 @@ public class ResumeTailorService {
 
         String cleanSource = sourceSanitizedText != null ? sourceSanitizedText.trim() : "";
         String synthesized = AiDeepAnalysisService.buildTailoredResumeMarkdown(job, profile, cleanSource, pack, projects);
-        return truncate(ResumeSanitizer.sanitizeForExternalAi(synthesized), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+        return ResumeSanitizer.sanitizeForExternalAi(synthesized);
+    }
+
+    private static ParsedResumeDraftDto filterLegacyPollutedSkillsForPrompt(
+            ParsedResumeDraftDto draft,
+            String sourceResumeMd,
+            boolean hadLegacyTemplateProject
+    ) {
+        if (draft == null || !hadLegacyTemplateProject) {
+            return draft;
+        }
+        String lowerMd = sourceResumeMd != null ? sourceResumeMd.toLowerCase(Locale.ROOT) : "";
+        List<String> cleanCore = draft.getCoreSkills() == null ? Collections.emptyList()
+                : draft.getCoreSkills().stream()
+                .filter(s -> !AiDeepAnalysisService.isLegacyBlankTemplatePollutedSkill(s, lowerMd))
+                .toList();
+        List<String> cleanBonus = draft.getBonusSkills() == null ? Collections.emptyList()
+                : draft.getBonusSkills().stream()
+                .filter(s -> !AiDeepAnalysisService.isLegacyBlankTemplatePollutedSkill(s, lowerMd))
+                .toList();
+        return ParsedResumeDraftDto.builder()
+                .userDegree(draft.getUserDegree())
+                .yearsOfExperience(draft.getYearsOfExperience())
+                .homeCity(draft.getHomeCity())
+                .expectedSalaryMinK(draft.getExpectedSalaryMinK())
+                .expectedSalaryMaxK(draft.getExpectedSalaryMaxK())
+                .summaryText(draft.getSummaryText())
+                .structuredMarkdown(draft.getStructuredMarkdown())
+                .coreSkills(cleanCore)
+                .bonusSkills(cleanBonus)
+                .suggestedTargetRoles(draft.getSuggestedTargetRoles())
+                .suggestedTargetLevels(draft.getSuggestedTargetLevels())
+                .projects(draft.getProjects())
+                .build();
     }
 
     private List<BossJobDataEntity> loadPlatformJobs(String platform) {

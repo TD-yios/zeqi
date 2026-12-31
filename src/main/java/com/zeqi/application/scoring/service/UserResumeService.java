@@ -1147,24 +1147,37 @@ public class UserResumeService {
                 ## 核心技能
                 - 核心技能 1、核心技能 2、核心技能 3
 
-                ## 核心项目与工作经历
-                ### 公司 / 项目名称（职位 · 2023.01 - 至今）
+                ## 工作经历
+                ### 公司名称 · 职位（2023.01 - 至今）
                 - 负责的核心业务与职责
-                - 取得的可量化成果（如 GMV / 转化率 / 效率提升）
+                - 取得的可量化成果（如业绩增长 / 效率提升）
+
+                ## 项目经历
+                ### 代表项目名称（担任角色 · 2023.06 - 2024.12）
+                - 项目背景、核心职责与落地结果
 
                 ## 教育背景
                 - 本科 / 专业（毕业年份）
                 """.formatted(cleanTitle);
 
-        String inputMd = req != null && req.getStructuredMarkdown() != null && !req.getStructuredMarkdown().isBlank()
+        boolean usingDefaultTemplate = req == null
+                || req.getStructuredMarkdown() == null
+                || req.getStructuredMarkdown().isBlank();
+        String inputMd = !usingDefaultTemplate
                 ? req.getStructuredMarkdown().trim()
                 : defaultMd;
         ResumeSanitizer.SanitizeReport sanitizeReport = ResumeSanitizer.sanitizeResumeWithReport(inputMd);
-        String sanitizedMd = truncateLen(sanitizeReport.sanitizedText(), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+        String sanitizedMd = requireMarkdownWithinLimit(sanitizeReport.sanitizedText(), "新建简历");
 
         ParsedResumeDraftDto draft;
         if (req != null && req.getDraft() != null) {
             draft = normalizeUserDraft(req.getDraft(), sanitizedMd);
+        } else if (usingDefaultTemplate) {
+            // 默认空白模板仅提供写作骨架，不将占位示例解析进结构化项目块与技能标签，避免污染后续岗位定制
+            draft = ParsedResumeDraftDto.builder()
+                    .structuredMarkdown(sanitizedMd)
+                    .summaryText("")
+                    .build();
         } else {
             ResumeParserService.ParseResult localParse = parserService.parse(sanitizedMd, false);
             draft = localParse.draft();
@@ -2488,11 +2501,15 @@ public class UserResumeService {
 
         String nextMarkdown;
         if (req.isRebuildMarkdownFromDraft()) {
-            nextMarkdown = buildStructuredMarkdownFromDraft(nextTitle, nextDraft);
+            String preserveBase = firstNonBlank(existing.getStructuredMarkdown(), existing.getSanitizedText());
+            nextMarkdown = requireMarkdownWithinLimit(
+                    buildStructuredMarkdownFromDraft(nextTitle, nextDraft, preserveBase),
+                    "重排后的简历"
+            );
         } else if (req.getStructuredMarkdown() != null) {
-            nextMarkdown = truncateLen(
+            nextMarkdown = requireMarkdownWithinLimit(
                     ResumeSanitizer.sanitizeForExternalAi(req.getStructuredMarkdown().trim()),
-                    ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
+                    "简历"
             );
         } else {
             nextMarkdown = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown() : "";
@@ -2511,21 +2528,12 @@ public class UserResumeService {
                 ? new ArrayList<>(stored.getWarnings())
                 : new ArrayList<>();
 
-        StoredParsePayload nextPayload = StoredParsePayload.builder()
-                .draft(nextDraft)
-                .sanitizeSummary(nextSanitizeSummary)
-                .parserVersion(stored != null ? stored.getParserVersion() : ResumeParserService.CURRENT_PARSER_VERSION)
-                .warnings(existingWarnings)
-                .manuallyEditedText((stored != null && stored.isManuallyEditedText())
-                        || (req.getStructuredMarkdown() != null && !req.isRebuildMarkdownFromDraft()))
-                .manuallyEditedProfile((stored != null && stored.isManuallyEditedProfile())
-                        || req.getDraft() != null || req.getSummaryText() != null || req.isRebuildMarkdownFromDraft())
-                .manuallyEditedTitle((stored != null && stored.isManuallyEditedTitle())
-                        || (req.getTitle() != null && !Objects.equals(nextTitle, existing.getTitle())))
-                .manuallyEditedRoleTags((stored != null && stored.isManuallyEditedRoleTags())
-                        || (req.getRoleTags() != null && !Objects.equals(nextTagsJson, existing.getRoleTagsJson())))
-                .build();
-        String nextPayloadJson = toJson(nextPayload);
+        String prevMarkdown = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown().trim() : "";
+        boolean markdownChanged = !Objects.equals(prevMarkdown, nextMarkdown.trim());
+        boolean nextManualText = (stored != null && stored.isManuallyEditedText())
+                || (req.getStructuredMarkdown() != null && !req.isRebuildMarkdownFromDraft() && markdownChanged);
+        boolean nextAiComposed = !nextManualText && stored != null && stored.isAiComposedText();
+        LocalDateTime preservedMarkdownUpdatedAt = stored != null ? stored.getMarkdownUpdatedAt() : null;
 
         final String finalTitle = nextTitle;
         final String finalSummary = nextSummary;
@@ -2539,12 +2547,31 @@ public class UserResumeService {
                     if (!Objects.equals(existing.getUpdatedAt(), cur.getUpdatedAt())) {
                         throw new IllegalArgumentException("简历在保存期间已更新，请刷新后重新保存");
                     }
+                    LocalDateTime nextAt = nextUpdatedAt(cur.getUpdatedAt());
+                    LocalDateTime nextMarkdownAt = markdownChanged
+                            ? resolveMarkdownUpdatedAtAfterImage(cur, nextAt)
+                            : preservedMarkdownUpdatedAt;
+                    StoredParsePayload nextPayload = StoredParsePayload.builder()
+                            .draft(nextDraft)
+                            .sanitizeSummary(nextSanitizeSummary)
+                            .parserVersion(stored != null ? stored.getParserVersion() : ResumeParserService.CURRENT_PARSER_VERSION)
+                            .warnings(existingWarnings)
+                            .manuallyEditedText(nextManualText)
+                            .aiComposedText(nextAiComposed)
+                            .manuallyEditedProfile((stored != null && stored.isManuallyEditedProfile())
+                                    || req.getDraft() != null || req.getSummaryText() != null || req.isRebuildMarkdownFromDraft())
+                            .manuallyEditedTitle((stored != null && stored.isManuallyEditedTitle())
+                                    || (req.getTitle() != null && !Objects.equals(finalTitle, existing.getTitle())))
+                            .manuallyEditedRoleTags((stored != null && stored.isManuallyEditedRoleTags())
+                                    || (req.getRoleTags() != null && !Objects.equals(finalTagsJson, existing.getRoleTagsJson())))
+                            .markdownUpdatedAt(nextMarkdownAt)
+                            .build();
                     cur.setTitle(finalTitle);
                     cur.setSummaryText(finalSummary);
                     cur.setStructuredMarkdown(finalMarkdown);
                     cur.setRoleTagsJson(finalTagsJson);
-                    cur.setParsedProfileJson(nextPayloadJson);
-                    cur.setUpdatedAt(nextUpdatedAt(cur.getUpdatedAt()));
+                    cur.setParsedProfileJson(toJson(nextPayload));
+                    cur.setUpdatedAt(nextAt);
                     userResumeMapper.updateById(cur);
                     return cur;
                 }
@@ -2554,6 +2581,92 @@ public class UserResumeService {
                 nextDraft.getProjects() != null ? nextDraft.getProjects().size() : 0,
                 finalMarkdown.length());
         return buildDetailResult(updated, getCurrentProfileActiveResumeId());
+    }
+
+    /**
+     * 供「AI 融合润色」写入完整定制版正文：记录 aiComposedText 保护免受旧自动升级覆盖，
+     * 刷新 markdownUpdatedAt 提醒配套图片过期，且不将 AI 生成结果误标为 manuallyEditedText。
+     * 通过调用大模型前记录的 expectedUpdatedAt 做乐观锁校验，防止润色等待期间的新手改被旧请求覆盖。
+     */
+    ResumeDetailResult updateComposedTailoredMarkdown(
+            Long id,
+            String composedMarkdown,
+            LocalDateTime expectedUpdatedAt
+    ) throws IOException {
+        if (composedMarkdown == null || composedMarkdown.isBlank()) {
+            throw new IllegalArgumentException("融合后的简历正文不能为空");
+        }
+        UserResumeEntity existing = requireResume(id);
+        LocalDateTime lockVersion = expectedUpdatedAt != null ? expectedUpdatedAt : existing.getUpdatedAt();
+        if (!Objects.equals(lockVersion, existing.getUpdatedAt())) {
+            throw new IllegalStateException("AI 融合润色期间你已保存了新的修改，为避免覆盖最新手改内容已保留当前正文，请按需重新融合");
+        }
+        StoredParsePayload stored = parseStoredPayload(existing.getParsedProfileJson());
+        ParsedResumeDraftDto currentDraft = stored != null && stored.getDraft() != null
+                ? stored.getDraft()
+                : ParsedResumeDraftDto.builder()
+                        .structuredMarkdown(existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown() : "")
+                        .summaryText(existing.getSummaryText() != null ? existing.getSummaryText() : "")
+                        .build();
+        String finalMarkdown = requireMarkdownWithinLimit(
+                ResumeSanitizer.sanitizeForExternalAi(composedMarkdown.trim()),
+                "融合后的简历"
+        );
+        currentDraft.setStructuredMarkdown(finalMarkdown);
+
+        SanitizeSummaryDto nextSanitizeSummary = stored != null && stored.getSanitizeSummary() != null
+                ? stored.getSanitizeSummary()
+                : ResumeSanitizer.sanitizeResumeWithReport(existing.getRawText()).summary();
+        List<String> existingWarnings = stored != null && stored.getWarnings() != null
+                ? new ArrayList<>(stored.getWarnings())
+                : new ArrayList<>();
+
+        UserResumeEntity updated = ScoringWriteLock.executeInWriteTransaction(
+                transactionManager,
+                this::primeResumeWriteLock,
+                () -> {
+                    UserResumeEntity cur = requireResume(id);
+                    if (!Objects.equals(lockVersion, cur.getUpdatedAt())) {
+                        throw new IllegalStateException("AI 融合润色期间你已保存了新的修改，为避免覆盖最新手改内容已保留当前正文，请按需重新融合");
+                    }
+                    LocalDateTime nextAt = nextUpdatedAt(cur.getUpdatedAt());
+                    LocalDateTime nextMarkdownAt = resolveMarkdownUpdatedAtAfterImage(cur, nextAt);
+                    StoredParsePayload nextPayload = StoredParsePayload.builder()
+                            .draft(currentDraft)
+                            .sanitizeSummary(nextSanitizeSummary)
+                            .parserVersion(stored != null ? stored.getParserVersion() : ResumeParserService.CURRENT_PARSER_VERSION)
+                            .warnings(existingWarnings)
+                            .manuallyEditedText(false)
+                            .aiComposedText(true)
+                            .manuallyEditedProfile(stored != null && stored.isManuallyEditedProfile())
+                            .manuallyEditedTitle(stored != null && stored.isManuallyEditedTitle())
+                            .manuallyEditedRoleTags(stored != null && stored.isManuallyEditedRoleTags())
+                            .markdownUpdatedAt(nextMarkdownAt)
+                            .build();
+                    cur.setStructuredMarkdown(finalMarkdown);
+                    cur.setParsedProfileJson(toJson(nextPayload));
+                    cur.setUpdatedAt(nextAt);
+                    userResumeMapper.updateById(cur);
+                    return cur;
+                }
+        );
+        return buildDetailResult(updated, getCurrentProfileActiveResumeId());
+    }
+
+    private LocalDateTime resolveMarkdownUpdatedAtAfterImage(UserResumeEntity entity, LocalDateTime baseline) {
+        LocalDateTime candidate = baseline != null ? baseline : currentTime();
+        Optional<Path> imgOpt = resolveResumeImagePath(entity);
+        if (imgOpt.isPresent()) {
+            try {
+                LocalDateTime imgAt = LocalDateTime.ofInstant(
+                        Files.getLastModifiedTime(imgOpt.get()).toInstant(), ZoneId.systemDefault());
+                if (!candidate.isAfter(imgAt)) {
+                    return imgAt.plus(1, ChronoUnit.MILLIS);
+                }
+            } catch (IOException ignored) {
+            }
+        }
+        return candidate;
     }
 
     /**
@@ -2605,10 +2718,10 @@ public class UserResumeService {
                 : (parent != null ? parent.getTitle() + "（岗位优化建议）" : "岗位优化建议");
         String cleanTitle = resolveTitle(req.getTitle(), defaultTitle);
 
-        String sanitizedMd = truncateLen(
-                ResumeSanitizer.sanitizeForExternalAi(rawMd),
-                ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
-        );
+        String sanitizedRawMd = ResumeSanitizer.sanitizeForExternalAi(rawMd);
+        String sanitizedMd = historicalImport
+                ? truncateLen(sanitizedRawMd, ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN)
+                : requireMarkdownWithinLimit(sanitizedRawMd, "岗位定制简历");
         String tailorReportJson = req.getTailorReport() != null ? toJson(req.getTailorReport()) : null;
         String sanitizedSummary = req.getSummaryText() != null
                 ? truncateLen(ResumeSanitizer.sanitizeForExternalAi(req.getSummaryText().trim()), 500)
@@ -2693,6 +2806,10 @@ public class UserResumeService {
                                     ParsedResumeDraftDto mergedDraft = prevStored.getDraft() != null
                                             ? copyDraftWithMarkdown(prevStored.getDraft(), sanitizedMd, sanitizedSummary)
                                             : inheritedDraft;
+                                    boolean prevMdChanged = !Objects.equals(
+                                            existingTailored.getStructuredMarkdown() != null ? existingTailored.getStructuredMarkdown().trim() : "",
+                                            sanitizedMd.trim()
+                                    );
                                     StoredParsePayload mergedPayload = StoredParsePayload.builder()
                                             .draft(mergedDraft)
                                             .sanitizeSummary(sanitizeReport.summary())
@@ -2701,9 +2818,13 @@ public class UserResumeService {
                                                     ? new ArrayList<>(prevStored.getWarnings())
                                                     : new ArrayList<>())
                                             .manuallyEditedText(prevStored.isManuallyEditedText())
+                                            .aiComposedText(prevStored.isAiComposedText())
                                             .manuallyEditedProfile(prevStored.isManuallyEditedProfile())
                                             .manuallyEditedTitle(prevStored.isManuallyEditedTitle())
                                             .manuallyEditedRoleTags(prevStored.isManuallyEditedRoleTags())
+                                            .markdownUpdatedAt(prevMdChanged
+                                                    ? resolveMarkdownUpdatedAtAfterImage(existingTailored, nextUpdatedAt(existingTailored.getUpdatedAt()))
+                                                    : prevStored.getMarkdownUpdatedAt())
                                             .build();
                                     effectivePayloadJson = toJson(mergedPayload);
                                 }
@@ -2880,6 +3001,13 @@ public class UserResumeService {
      * 将结构化画像与项目块一键重排为清晰规范的脱敏 Markdown 正文。
      */
     public static String buildStructuredMarkdownFromDraft(String title, ParsedResumeDraftDto draft) {
+        return buildStructuredMarkdownFromDraft(title, draft, null);
+    }
+
+    /**
+     * 将结构化画像与项目块重排为规范 Markdown 正文，并无损保留原正文中未被画像托管的章节（工作经历、实习经历、教育背景、荣誉证书等）。
+     */
+    public static String buildStructuredMarkdownFromDraft(String title, ParsedResumeDraftDto draft, String existingMarkdown) {
         StringBuilder sb = new StringBuilder();
         String heading = title != null && !title.isBlank() ? title.trim() : "个人简历";
         sb.append("# ").append(heading).append("\n\n");
@@ -2920,12 +3048,17 @@ public class UserResumeService {
             sb.append("\n");
         }
 
-        if (draft.getProjects() != null && !draft.getProjects().isEmpty()) {
-            sb.append("## 核心项目与工作经历\n");
-            for (ParsedResumeProjectDto p : draft.getProjects()) {
-                if (p == null) continue;
-                String name = p.getName() != null ? p.getName().trim() : "";
-                if (name.isEmpty()) continue;
+        List<ParsedResumeProjectDto> cleanProjects = AiDeepAnalysisService.filterProjectsNotDuplicatedInWork(
+                draft.getProjects(), existingMarkdown);
+        String preservedSections = AiDeepAnalysisService.extractPreservedNonProfileSections(existingMarkdown, cleanProjects);
+        boolean preservedHasWork = !preservedSections.isBlank()
+                && (preservedSections.contains("## 工作经历") || preservedSections.contains("## 工作经验")
+                || preservedSections.contains("## 实习经历") || preservedSections.contains("## 工作/实习经历"));
+
+        if (!cleanProjects.isEmpty()) {
+            sb.append(preservedHasWork ? "## 核心项目经历\n" : "## 核心项目与工作经历\n");
+            for (ParsedResumeProjectDto p : cleanProjects) {
+                String name = p.getName().trim();
                 sb.append("### ").append(name);
                 List<String> sub = new ArrayList<>();
                 if (p.getRole() != null && !p.getRole().isBlank()) sub.add(p.getRole().trim());
@@ -2947,7 +3080,20 @@ public class UserResumeService {
                 sb.append("\n");
             }
         }
-        return truncateLen(ResumeSanitizer.sanitizeForExternalAi(sb.toString().trim()), ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN);
+
+        if (!preservedSections.isBlank()) {
+            sb.append(preservedSections).append("\n");
+        }
+        return ResumeSanitizer.sanitizeForExternalAi(sb.toString().trim());
+    }
+
+    private static String requireMarkdownWithinLimit(String sanitizedMarkdown, String sceneLabel) {
+        String text = sanitizedMarkdown != null ? sanitizedMarkdown : "";
+        if (text.length() > ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN) {
+            throw new IllegalArgumentException(sceneLabel + "正文超出 " + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
+                    + " 字上限（当前 " + text.length() + " 字），为避免截断末尾工作经历或教育背景已取消保存，请先精简后再试");
+        }
+        return text;
     }
 
     public Long getCurrentProfileActiveResumeId() {
@@ -3735,7 +3881,7 @@ public class UserResumeService {
                 tailorReport.setSavedResumeId(entity.getId());
             }
             String storedMd = entity.getStructuredMarkdown() != null ? entity.getStructuredMarkdown().trim() : "";
-            if (payload != null && payload.isManuallyEditedText()) {
+            if (payload != null && (payload.isManuallyEditedText() || payload.isAiComposedText())) {
                 tailorReport.setTailoredMarkdown(storedMd);
             } else if (!storedMd.isBlank() && !ResumeTailorService.needsLegacySynthesisUpgrade(storedMd)) {
                 tailorReport.setTailoredMarkdown(storedMd);
@@ -3904,7 +4050,7 @@ public class UserResumeService {
                             }
                         }
                         StoredParsePayload curPayload = parseStoredPayload(current.getParsedProfileJson());
-                        if (curPayload != null && curPayload.isManuallyEditedText()) {
+                        if (curPayload != null && (curPayload.isManuallyEditedText() || curPayload.isAiComposedText())) {
                             return null;
                         }
                         String curStoredMd = current.getStructuredMarkdown() != null ? current.getStructuredMarkdown().trim() : "";
@@ -4043,6 +4189,8 @@ public class UserResumeService {
                 .rewriteCount(rewriteCnt)
                 .createdAt(entity.getCreatedAt())
                 .updatedAt(entity.getUpdatedAt())
+                .manuallyEditedText(summaryPayload != null && summaryPayload.isManuallyEditedText())
+                .manuallyEditedProfile(summaryPayload != null && summaryPayload.isManuallyEditedProfile())
                 .build();
     }
 
