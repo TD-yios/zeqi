@@ -425,6 +425,13 @@ public class UserResumeService {
                 aiFailed = parseResult.aiFailed();
                 draft = parseResult.draft();
                 allWarnings.addAll(parseResult.warnings());
+                int rawSanitizedLen = sanitizeReport.sanitizedText() != null ? sanitizeReport.sanitizedText().trim().length() : 0;
+                if (rawSanitizedLen > ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
+                        && allWarnings.stream().noneMatch(w -> w != null && w.contains("上限"))) {
+                    allWarnings.add("简历正文共 " + rawSanitizedLen + " 字，超出 "
+                            + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字上限，解析正文仅保留前 "
+                            + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字；请先精简过长描述，避免末尾经历缺失。");
+                }
             } else {
                 parseMode = ResumeModels.PARSE_RAW_ONLY;
                 draft = ParsedResumeDraftDto.builder()
@@ -608,6 +615,13 @@ public class UserResumeService {
                 aiFailed = parseResult.aiFailed();
                 draft = parseResult.draft();
                 allWarnings.addAll(parseResult.warnings());
+                int rawSanitizedLen = sanitizeReport.sanitizedText() != null ? sanitizeReport.sanitizedText().trim().length() : 0;
+                if (rawSanitizedLen > ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
+                        && allWarnings.stream().noneMatch(w -> w != null && w.contains("上限"))) {
+                    allWarnings.add("简历正文共 " + rawSanitizedLen + " 字，超出 "
+                            + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字上限，解析正文仅保留前 "
+                            + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字；请先精简过长描述，避免末尾经历缺失。");
+                }
             } else {
                 parseMode = ResumeModels.PARSE_RAW_ONLY;
                 draft = ParsedResumeDraftDto.builder()
@@ -2499,9 +2513,19 @@ public class UserResumeService {
         }
         nextDraft.setSummaryText(nextSummary != null ? nextSummary : "");
 
+        String prevMarkdown = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown().trim() : "";
         String nextMarkdown;
         if (req.isRebuildMarkdownFromDraft()) {
-            String preserveBase = firstNonBlank(existing.getStructuredMarkdown(), existing.getSanitizedText());
+            String preserveBase = firstNonBlank(
+                    req.getStructuredMarkdown() != null
+                            ? ResumeSanitizer.sanitizeForExternalAi(req.getStructuredMarkdown().trim())
+                            : null,
+                    existing.getStructuredMarkdown(),
+                    existing.getSanitizedText()
+            );
+            if (req.getDraft() != null) {
+                preserveBase = mergeNewlyAddedProfileHighlightsIntoBase(currentDraft, nextDraft, preserveBase);
+            }
             nextMarkdown = requireMarkdownWithinLimit(
                     buildStructuredMarkdownFromDraft(nextTitle, nextDraft, preserveBase),
                     "重排后的简历"
@@ -2511,6 +2535,9 @@ public class UserResumeService {
                     ResumeSanitizer.sanitizeForExternalAi(req.getStructuredMarkdown().trim()),
                     "简历"
             );
+            if (req.getDraft() == null && !Objects.equals(prevMarkdown, nextMarkdown.trim())) {
+                nextDraft = syncDraftProjectsAfterMarkdownEdit(nextDraft, prevMarkdown, nextMarkdown);
+            }
         } else {
             nextMarkdown = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown() : "";
         }
@@ -2528,13 +2555,13 @@ public class UserResumeService {
                 ? new ArrayList<>(stored.getWarnings())
                 : new ArrayList<>();
 
-        String prevMarkdown = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown().trim() : "";
         boolean markdownChanged = !Objects.equals(prevMarkdown, nextMarkdown.trim());
         boolean nextManualText = (stored != null && stored.isManuallyEditedText())
                 || (req.getStructuredMarkdown() != null && !req.isRebuildMarkdownFromDraft() && markdownChanged);
         boolean nextAiComposed = !nextManualText && stored != null && stored.isAiComposedText();
         LocalDateTime preservedMarkdownUpdatedAt = stored != null ? stored.getMarkdownUpdatedAt() : null;
 
+        final ParsedResumeDraftDto finalDraft = nextDraft;
         final String finalTitle = nextTitle;
         final String finalSummary = nextSummary;
         final String finalMarkdown = nextMarkdown;
@@ -2552,7 +2579,7 @@ public class UserResumeService {
                             ? resolveMarkdownUpdatedAtAfterImage(cur, nextAt)
                             : preservedMarkdownUpdatedAt;
                     StoredParsePayload nextPayload = StoredParsePayload.builder()
-                            .draft(nextDraft)
+                            .draft(finalDraft)
                             .sanitizeSummary(nextSanitizeSummary)
                             .parserVersion(stored != null ? stored.getParserVersion() : ResumeParserService.CURRENT_PARSER_VERSION)
                             .warnings(existingWarnings)
@@ -3094,6 +3121,193 @@ public class UserResumeService {
                     + " 字上限（当前 " + text.length() + " 字），为避免截断末尾工作经历或教育背景已取消保存，请先精简后再试");
         }
         return text;
+    }
+
+    /**
+     * 当用户仅编辑保存了 Markdown 正文（未同步提交结构化画像）时，将正文中已删除或改写的经历同步到 draft.projects：
+     * - 原本出现在旧正文、但在新正文已删除的任职/项目立即移除，彻底杜绝已删经历在模型输入或定制成稿中复活；
+     * - 原本出现在旧正文且新正文已改写职责/职位/日期的条目用新正文解析结果刷新，避免旧职责顶掉新内容；
+     * - 原本就不在旧正文里的手工独立画像项目保持不动。
+     */
+    private ParsedResumeDraftDto syncDraftProjectsAfterMarkdownEdit(
+            ParsedResumeDraftDto currentDraft,
+            String prevMarkdown,
+            String nextMarkdown
+    ) {
+        if (currentDraft == null || currentDraft.getProjects() == null || currentDraft.getProjects().isEmpty()) {
+            return currentDraft;
+        }
+        String normPrev = compactForSync(prevMarkdown);
+        String normNext = compactForSync(nextMarkdown);
+        List<ParsedResumeProjectDto> freshProjects = parserService != null
+                ? parserService.parseWithLocalRules(nextMarkdown, null).draft().getProjects()
+                : Collections.emptyList();
+        if (freshProjects == null) freshProjects = Collections.emptyList();
+
+        Map<String, Integer> oldNameCounts = new LinkedHashMap<>();
+        for (ParsedResumeProjectDto p : currentDraft.getProjects()) {
+            String n = p != null ? compactForSync(p.getName()) : "";
+            if (n.length() >= 2) oldNameCounts.merge(n, 1, Integer::sum);
+        }
+
+        Set<Integer> usedFreshIdx = new LinkedHashSet<>();
+        List<ParsedResumeProjectDto> synced = new ArrayList<>();
+        for (ParsedResumeProjectDto oldProj : currentDraft.getProjects()) {
+            if (oldProj == null || oldProj.getName() == null || oldProj.getName().isBlank()) continue;
+            String normName = compactForSync(oldProj.getName());
+            if (normName.length() < 2 || !normPrev.contains(normName)) {
+                synced.add(oldProj);
+                continue;
+            }
+            if (!normNext.contains(normName)) {
+                // 正文中已完整删除该公司/项目，同步从结构化画像清除
+                continue;
+            }
+            int freshIdx = matchFreshProjectForSync(oldProj, freshProjects, usedFreshIdx, oldNameCounts.getOrDefault(normName, 1) > 1);
+            if (freshIdx >= 0) {
+                usedFreshIdx.add(freshIdx);
+                ParsedResumeProjectDto fresh = freshProjects.get(freshIdx);
+                List<String> keptTech = new ArrayList<>();
+                if (fresh.getTechStack() != null && !fresh.getTechStack().isEmpty()) {
+                    keptTech.addAll(fresh.getTechStack());
+                } else if (oldProj.getTechStack() != null) {
+                    for (String t : oldProj.getTechStack()) {
+                        String nt = compactForSync(t);
+                        if (!nt.isEmpty() && normNext.contains(nt)) keptTech.add(t);
+                    }
+                }
+                synced.add(ParsedResumeProjectDto.builder()
+                        .name(fresh.getName())
+                        .role(fresh.getRole())
+                        .period(fresh.getPeriod())
+                        .techStack(keptTech)
+                        .highlights(fresh.getHighlights() != null ? new ArrayList<>(fresh.getHighlights()) : new ArrayList<>())
+                        .build());
+                continue;
+            }
+            String normRole = compactForSync(oldProj.getRole());
+            String normPeriod = compactForSync(oldProj.getPeriod());
+            boolean roleWasInPrev = normRole.length() >= 2 && normPrev.contains(normRole);
+            boolean periodWasInPrev = !normPeriod.isEmpty() && normPrev.contains(normPeriod);
+            if (oldNameCounts.getOrDefault(normName, 1) > 1
+                    && (roleWasInPrev || periodWasInPrev)
+                    && !(roleWasInPrev && normNext.contains(normRole))
+                    && !(periodWasInPrev && normNext.contains(normPeriod))) {
+                // 同公司多段晋升中仅删掉了其中一段
+                continue;
+            }
+            List<String> keptHighlights = new ArrayList<>();
+            if (oldProj.getHighlights() != null) {
+                for (String hl : oldProj.getHighlights()) {
+                    String nh = compactForSync(hl);
+                    if (!nh.isEmpty() && normNext.contains(nh)) {
+                        keptHighlights.add(hl);
+                    }
+                }
+            }
+            synced.add(ParsedResumeProjectDto.builder()
+                    .name(oldProj.getName())
+                    .role(oldProj.getRole())
+                    .period(oldProj.getPeriod())
+                    .techStack(oldProj.getTechStack() != null ? new ArrayList<>(oldProj.getTechStack()) : new ArrayList<>())
+                    .highlights(keptHighlights)
+                    .build());
+        }
+
+        return ParsedResumeDraftDto.builder()
+                .userDegree(currentDraft.getUserDegree())
+                .yearsOfExperience(currentDraft.getYearsOfExperience())
+                .suggestedTargetLevels(currentDraft.getSuggestedTargetLevels() != null ? new ArrayList<>(currentDraft.getSuggestedTargetLevels()) : new ArrayList<>())
+                .suggestedTargetRoles(currentDraft.getSuggestedTargetRoles() != null ? new ArrayList<>(currentDraft.getSuggestedTargetRoles()) : new ArrayList<>())
+                .coreSkills(currentDraft.getCoreSkills() != null ? new ArrayList<>(currentDraft.getCoreSkills()) : new ArrayList<>())
+                .bonusSkills(currentDraft.getBonusSkills() != null ? new ArrayList<>(currentDraft.getBonusSkills()) : new ArrayList<>())
+                .homeCity(currentDraft.getHomeCity())
+                .expectedSalaryMinK(currentDraft.getExpectedSalaryMinK())
+                .expectedSalaryMaxK(currentDraft.getExpectedSalaryMaxK())
+                .summaryText(currentDraft.getSummaryText())
+                .structuredMarkdown(nextMarkdown)
+                .projects(synced)
+                .build();
+    }
+
+    private static int matchFreshProjectForSync(
+            ParsedResumeProjectDto oldProj,
+            List<ParsedResumeProjectDto> freshProjects,
+            Set<Integer> usedFreshIdx,
+            boolean multiSameName
+    ) {
+        String oldName = compactForSync(oldProj.getName());
+        String oldRole = compactForSync(oldProj.getRole());
+        String oldPeriod = compactForSync(oldProj.getPeriod());
+        int fallbackIdx = -1;
+        for (int i = 0; i < freshProjects.size(); i++) {
+            if (usedFreshIdx.contains(i)) continue;
+            ParsedResumeProjectDto f = freshProjects.get(i);
+            if (f == null || f.getName() == null) continue;
+            String fn = compactForSync(f.getName());
+            if (fn.length() < 2) continue;
+            boolean nameMatch = fn.equals(oldName) || (Math.min(fn.length(), oldName.length()) >= 3 && (fn.contains(oldName) || oldName.contains(fn)));
+            if (!nameMatch) continue;
+            String fr = compactForSync(f.getRole());
+            String fp = compactForSync(f.getPeriod());
+            boolean roleMatch = !oldRole.isEmpty() && !fr.isEmpty() && (oldRole.equals(fr) || oldRole.contains(fr) || fr.contains(oldRole));
+            boolean periodMatch = !oldPeriod.isEmpty() && !fp.isEmpty() && oldPeriod.equals(fp);
+            if (roleMatch || periodMatch) {
+                return i;
+            }
+            if (!multiSameName && fallbackIdx < 0) {
+                fallbackIdx = i;
+            }
+        }
+        return fallbackIdx;
+    }
+
+    private static String mergeNewlyAddedProfileHighlightsIntoBase(
+            ParsedResumeDraftDto oldDraft,
+            ParsedResumeDraftDto newDraft,
+            String preserveBase
+    ) {
+        if (newDraft == null || newDraft.getProjects() == null || preserveBase == null || preserveBase.isBlank()) {
+            return preserveBase;
+        }
+        List<ParsedResumeProjectDto> oldProjects = oldDraft != null && oldDraft.getProjects() != null
+                ? oldDraft.getProjects()
+                : Collections.emptyList();
+        String updatedBase = preserveBase;
+        for (ParsedResumeProjectDto np : newDraft.getProjects()) {
+            if (np == null || np.getName() == null || np.getName().isBlank() || np.getHighlights() == null) continue;
+            String nn = compactForSync(np.getName());
+            String nr = compactForSync(np.getRole());
+            Set<String> oldHighlights = new LinkedHashSet<>();
+            for (ParsedResumeProjectDto op : oldProjects) {
+                if (op == null || op.getName() == null) continue;
+                String on = compactForSync(op.getName());
+                String or = compactForSync(op.getRole());
+                boolean nameHit = nn.equals(on) || (Math.min(nn.length(), on.length()) >= 3 && (nn.contains(on) || on.contains(nn)));
+                boolean roleConflict = !nr.isEmpty() && !or.isEmpty() && !nr.equals(or) && !nr.contains(or) && !or.contains(nr);
+                if (nameHit && !roleConflict && op.getHighlights() != null) {
+                    for (String oh : op.getHighlights()) {
+                        String noh = compactForSync(oh);
+                        if (!noh.isEmpty()) oldHighlights.add(noh);
+                    }
+                }
+            }
+            for (String nh : np.getHighlights()) {
+                if (nh == null || nh.isBlank()) continue;
+                String compactH = compactForSync(nh);
+                if (!compactH.isEmpty() && !oldHighlights.contains(compactH)) {
+                    updatedBase = AiDeepAnalysisService.insertHighlightIntoMatchingWorkBlock(
+                            updatedBase, np.getName(), np.getRole(), nh);
+                }
+            }
+        }
+        return updatedBase;
+    }
+
+    private static String compactForSync(String raw) {
+        if (raw == null) return "";
+        return raw.toLowerCase(Locale.ROOT)
+                .replaceAll("[\\s\\p{Punct}，。、；：！？（）【】《》“”‘’·•—-]+", "");
     }
 
     public Long getCurrentProfileActiveResumeId() {

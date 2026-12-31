@@ -246,7 +246,7 @@ export default function AdoptRewriteToMasterModal({
           }
         })
         const updatedMasterMd =
-          !rebuildMarkdown && masterDraft.structuredMarkdown && targetProj?.name
+          masterDraft.structuredMarkdown && targetProj?.name
             ? insertHighlightIntoMasterMarkdown(
                 masterDraft.structuredMarkdown,
                 targetProj.name,

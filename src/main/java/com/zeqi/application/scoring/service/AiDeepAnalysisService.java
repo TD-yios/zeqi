@@ -722,9 +722,26 @@ public class AiDeepAnalysisService {
             }
         }
 
-        List<ParsedResumeProjectDto> structuredProjects = chosenResume.projects();
+        List<ParsedResumeProjectDto> structuredProjects = chosenResume.projects() != null
+                ? chosenResume.projects().stream()
+                        .filter(p -> p != null && !isLegacyBlankTemplateProject(p))
+                        .toList()
+                : Collections.emptyList();
         // Stage 1 的经历证据来自当时参与研判的简历。显式选择另一份母版时只使用所选母版的事实。
         boolean useStageOneDetails = !explicitSource && allowsStageOneProse(inputs.companyUserNotes(), sourceSnapshot);
+
+        // 调用大模型前记录简历中心同岗定制版基线，防止等待期间的手改稿被 Stage 3 自动同步静默覆盖
+        Long syncTargetTrackId = jobTrackService != null ? effectiveTrackId : null;
+        LocalDateTime expectedTailoredUpdatedAt = null;
+        boolean rejectExistingTailored = false;
+        if (userResumeService != null && job.getId() != null) {
+            var existingTailoredBeforeCall = userResumeService.findTailoredResumeForJob(normPlatform, job.getId(), syncTargetTrackId);
+            if (existingTailoredBeforeCall != null) {
+                expectedTailoredUpdatedAt = existingTailoredBeforeCall.getUpdatedAt();
+            } else {
+                rejectExistingTailored = true;
+            }
+        }
 
         String sysPrompt = buildResumeTailorSystemPrompt();
         String userPrompt = buildResumeTailorUserPrompt(job, resumeFacts, sanitizedResume, structuredProjects, eval,
@@ -781,8 +798,11 @@ public class AiDeepAnalysisService {
                 job.getId(), job.getCompanyName(), job.getJobName(),
                 pack.getRewriteSuggestions().size(), pack.getKeywordAlignments().size());
 
-        // 自动无感同步落盘至「简历中心 → AI 岗位定制版」（同岗位原地更新，同步生成 Boss 配套图片简历）
-        autoSyncStage3ToResumeCenter(normPlatform, job, eval, pack, effectiveTrackId);
+        // 自动无感同步落盘至「简历中心 → AI 岗位定制版」（同岗位原地更新，复用乐观锁保护手改稿）
+        autoSyncStage3ToResumeCenter(
+                normPlatform, job, eval, pack, effectiveTrackId,
+                expectedTailoredUpdatedAt, rejectExistingTailored, forceRegenerate
+        );
         return pack;
     }
 
@@ -792,6 +812,19 @@ public class AiDeepAnalysisService {
             JobEvaluationEntity eval,
             ResumeTailorPackDto pack,
             long effectiveTrackId
+    ) {
+        autoSyncStage3ToResumeCenter(normPlatform, job, eval, pack, effectiveTrackId, null, false, false);
+    }
+
+    private void autoSyncStage3ToResumeCenter(
+            String normPlatform,
+            BossJobDataEntity job,
+            JobEvaluationEntity eval,
+            ResumeTailorPackDto pack,
+            long effectiveTrackId,
+            LocalDateTime expectedTailoredUpdatedAt,
+            boolean rejectExistingTailored,
+            boolean allowOverwriteManualEdit
     ) {
         if (userResumeService == null || job == null || job.getId() == null || pack == null) {
             return;
@@ -804,6 +837,24 @@ public class AiDeepAnalysisService {
         }
         try {
             Long targetTrackId = jobTrackService != null ? effectiveTrackId : null;
+            LocalDateTime lockUpdatedAt = expectedTailoredUpdatedAt;
+            boolean lockRejectExisting = rejectExistingTailored;
+            var currentTailored = userResumeService.findTailoredResumeForJob(normPlatform, job.getId(), targetTrackId);
+            if (currentTailored != null) {
+                var currentDetail = userResumeService.getResumeDetail(currentTailored.getId());
+                boolean manuallyEdited = currentDetail != null && currentDetail.resume() != null
+                        && currentDetail.resume().isManuallyEditedText();
+                if (manuallyEdited && !allowOverwriteManualEdit) {
+                    log.info("Stage 3 跳过自动覆盖已手工微调的定制简历 (platform={}, jobId={}, resumeId={})",
+                            normPlatform, job.getId(), currentTailored.getId());
+                    return;
+                }
+                if (lockUpdatedAt == null && !lockRejectExisting) {
+                    lockUpdatedAt = currentTailored.getUpdatedAt();
+                }
+            } else if (lockUpdatedAt == null) {
+                lockRejectExisting = true;
+            }
             String summary = !pack.isExplicitSourceResume() && eval != null
                     ? Objects.toString(eval.getTailoredGreeting(), "") : "";
             var reportDto = com.zeqi.application.scoring.dto.ResumeModels.ResumeTailorWorkbenchDto.builder()
@@ -841,6 +892,8 @@ public class AiDeepAnalysisService {
                             .summaryText(summary)
                             .autoRenderImage(false)
                             .tailorReport(reportDto)
+                            .expectedUpdatedAt(lockUpdatedAt)
+                            .rejectIfExisting(lockRejectExisting)
                             .build()
             );
         } catch (Exception e) {
@@ -2889,8 +2942,10 @@ public class AiDeepAnalysisService {
             md.append("\n");
         }
 
-        // 2. 核心技能（仅基于真实技能，按 JD 命中/建议突出词优先前置排序，绝不添加 GAP 缺口词）
-        List<String> orderedSkills = buildPrioritizedRealSkills(profile, pack);
+        // 2. 核心技能（仅基于真实技能，按 JD 命中/建议突出词优先前置排序，绝不添加 GAP 缺口词与空白模板示例技能）
+        List<String> orderedSkills = buildPrioritizedRealSkills(profile, pack).stream()
+                .filter(s -> s != null && !s.trim().matches("核心技能\\s*[123]"))
+                .toList();
         if (hadLegacyBlankTemplate && !orderedSkills.isEmpty()) {
             String resumeLower = sanitizedResume != null ? sanitizedResume.toLowerCase(Locale.ROOT) : "";
             orderedSkills = orderedSkills.stream()
@@ -3550,6 +3605,7 @@ public class AiDeepAnalysisService {
     public static boolean isLegacyBlankTemplatePollutedSkill(String skill, String motherResumeLower) {
         if (!isNonBlank(skill)) return false;
         String norm = skill.trim().toLowerCase(Locale.ROOT);
+        if (norm.matches("核心技能\\s*[123]")) return true;
         if (!"gmv".equals(norm) && !"转化率".equals(norm)) return false;
         return motherResumeLower == null || !motherResumeLower.contains(norm);
     }
@@ -3561,7 +3617,64 @@ public class AiDeepAnalysisService {
                 || t.startsWith("取得的可量化成果（如 GMV")
                 || t.startsWith("取得的可量化成果（如业绩增长")
                 || t.equals("项目背景、核心职责与落地结果")
-                || t.equals("本科 / 专业（毕业年份）");
+                || t.equals("本科 / 专业（毕业年份）")
+                || t.equals("核心技能 1、核心技能 2、核心技能 3")
+                || t.startsWith("在这里写下你的核心优势、从业经验与量化成果");
+    }
+
+    /**
+     * 在母版正文精确找到唯一对应的工作/项目子块并将单条新亮点插入其末尾（不重排其他章节，不跨公司误插）。
+     */
+    public static String insertHighlightIntoMatchingWorkBlock(
+            String markdown,
+            String targetName,
+            String targetRole,
+            String highlight
+    ) {
+        if (!isNonBlank(markdown) || !isNonBlank(targetName) || !isNonBlank(highlight)) return markdown;
+        String normHighlight = normalizeCompactText(highlight);
+        if (normHighlight.isEmpty() || normalizeCompactText(markdown).contains(normHighlight)) {
+            return markdown;
+        }
+        String normName = normalizeCompactText(targetName);
+        if (normName.length() < 2) return markdown;
+        String normRole = normalizeCompactText(targetRole);
+
+        String[] rawLines = markdown.replace("\r\n", "\n").replace('\r', '\n').split("\n", -1);
+        List<Integer> matchedStarts = new ArrayList<>();
+        for (int i = 0; i < rawLines.length; i++) {
+            String t = rawLines[i] != null ? rawLines[i].trim() : "";
+            if (!isProtectedEntryHeaderLine(t)) continue;
+            if (normalizeCompactText(t).contains(normName)) {
+                matchedStarts.add(i);
+            }
+        }
+        if (matchedStarts.isEmpty()) return markdown;
+        int chosenStart = matchedStarts.get(0);
+        if (matchedStarts.size() > 1) {
+            if (normRole.length() < 2) return markdown;
+            List<Integer> roleMatches = matchedStarts.stream()
+                    .filter(idx -> normalizeCompactText(rawLines[idx]).contains(normRole))
+                    .toList();
+            if (roleMatches.size() != 1) return markdown;
+            chosenStart = roleMatches.get(0);
+        }
+        int insertAt = rawLines.length;
+        for (int i = chosenStart + 1; i < rawLines.length; i++) {
+            String t = rawLines[i] != null ? rawLines[i].trim() : "";
+            if (detectMotherSectionHeading(t) != null || isProtectedEntryHeaderLine(t)) {
+                insertAt = i;
+                break;
+            }
+        }
+        while (insertAt > chosenStart + 1 && rawLines[insertAt - 1].trim().isEmpty()) {
+            insertAt--;
+        }
+        List<String> out = new ArrayList<>(rawLines.length + 1);
+        for (int i = 0; i < insertAt; i++) out.add(rawLines[i]);
+        out.add("- " + highlight.trim());
+        for (int i = insertAt; i < rawLines.length; i++) out.add(rawLines[i]);
+        return String.join("\n", out);
     }
 
     private static List<String> stripUntouchedBlankTemplateBlocks(List<String> lines) {
@@ -4174,9 +4287,9 @@ public class AiDeepAnalysisService {
                     ok = true;
                 }
             } else if (roleDistinct || periodDistinct) {
-                boolean roleHit = roleDistinct && blockNorm.contains(normRole);
-                boolean yearHit = periodDistinct && (blockNorm.contains(normPeriod) || containsAnyPeriodYear(blockRaw, entry.period()));
-                ok = roleHit || yearHit;
+                boolean roleHit = !roleDistinct || blockNorm.contains(normRole);
+                boolean yearHit = !periodDistinct || blockNorm.contains(normPeriod) || containsAnyPeriodYear(blockRaw, entry.period());
+                ok = roleHit && yearHit;
             } else {
                 ok = true;
             }

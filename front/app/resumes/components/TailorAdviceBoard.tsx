@@ -1241,7 +1241,7 @@ export default function TailorAdviceBoard({
                     <Button
                       type="button"
                       size="sm"
-                      disabled={saving}
+                      disabled={saving || tailoredDraft.trim().length > 12000}
                       onClick={() => void onSaveTailoredMarkdown(tailoredDraft.trim())}
                       className="h-8 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
                     >

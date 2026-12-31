@@ -327,10 +327,9 @@ public class ResumeParserService {
      * Level 1：0-Key 本地规则兜底解析引擎。
      */
     public ParseResult parseWithLocalRules(String sanitizedText, String warningMessage) {
-        String cleanMarkdown = truncate(
-                ResumeSanitizer.sanitizeForExternalAi(sanitizedText),
-                ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN
-        ).trim();
+        String fullSanitizedMd = ResumeSanitizer.sanitizeForExternalAi(sanitizedText).trim();
+        boolean markdownTruncated = fullSanitizedMd.length() > ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN;
+        String cleanMarkdown = truncate(fullSanitizedMd, ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN).trim();
 
         String degree = extractDegreeLocal(sanitizedText);
         Integer years = extractYearsLocal(sanitizedText);
@@ -370,6 +369,11 @@ public class ResumeParserService {
         List<String> warnings = new ArrayList<>();
         if (isNonBlank(warningMessage)) {
             warnings.add(warningMessage);
+        }
+        if (markdownTruncated) {
+            warnings.add("简历正文共 " + fullSanitizedMd.length() + " 字，超出 "
+                    + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字上限，解析正文仅保留前 "
+                    + ResumeModels.MAX_STRUCTURED_MARKDOWN_LEN + " 字；请先精简过长描述，避免末尾经历缺失。");
         }
         return new ParseResult(ResumeModels.PARSE_LOCAL_RULE, null, draft, warnings, false);
     }
