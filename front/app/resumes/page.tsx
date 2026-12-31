@@ -745,10 +745,20 @@ export default function ResumesCenterPage() {
           text: '已在本机提取并脱敏保存，请在弹窗中核对正文后再确认是否交给 AI 整理。',
         })
       } else {
-        setNotice({
-          type: 'success',
-          text: data.message || '已保存简历原版，可随时编辑。',
-        })
+        const uploadWarnings = Array.isArray(data.warnings)
+          ? (data.warnings as string[]).filter((w) => typeof w === 'string' && w.trim().length > 0)
+          : []
+        if (uploadWarnings.length > 0) {
+          setNotice({
+            type: 'warning',
+            text: `${data.message || '已保存简历原版'}。注意：${uploadWarnings[0]}`,
+          })
+        } else {
+          setNotice({
+            type: 'success',
+            text: data.message || '已保存简历原版，可随时编辑。',
+          })
+        }
       }
     } catch {
       setNotice({ type: 'error', text: '网络异常，无法连接后端简历服务。' })

@@ -2899,6 +2899,59 @@ class ResumeCenterTest {
                 .build());
         assertFalse(afterDeleteDetail.draft().getProjects().stream().anyMatch(p -> p.getName().contains("青屿商贸")),
                 "正文删除青屿商贸后，draft.projects 必须同步清除");
+        assertFalse(afterDeleteDetail.summaryText().contains("青屿商贸"),
+                "未手改简介时，正文删除青屿商贸后自动生成的 summaryText 也必须同步刷新");
+
+        // 删公司后再点「从画像重排」，旧公司不得通过自动生成的个人概要回到母版
+        var rebuiltAfterDelete = resumeService.updateResumeContent(twoCompId, ResumeModels.UpdateResumeContentRequest.builder()
+                .draft(afterDeleteDetail.draft())
+                .rebuildMarkdownFromDraft(true)
+                .build());
+        assertFalse(rebuiltAfterDelete.draft().getStructuredMarkdown().contains("青屿商贸"),
+                "删除公司后再从画像重排，旧公司不得借自动概要复活回母版");
+
+        // 保护手工简介：若用户显式手改过 summaryText，后续修改正文不得覆盖用户手写简介
+        resumeService.updateResumeContent(twoCompId, ResumeModels.UpdateResumeContentRequest.builder()
+                .summaryText("我手写的专属打招呼简介，不可被自动刷新覆盖。")
+                .build());
+        var afterSecondMdEdit = resumeService.updateResumeContent(twoCompId, ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown(deletedQingyuMd + "\n- 补充一条日常排班记录")
+                .build());
+        assertEquals("我手写的专属打招呼简介，不可被自动刷新覆盖。", afterSecondMdEdit.summaryText(),
+                "用户手工维护过的简介在后续改正文时必须保留");
+
+        // 1g-2. 纯手填空白模板（draft.projects 为空）在未勾选重排时沉淀亮点到同名公司 -> 下一岗定制正文完整保留该亮点
+        var pureBlankMaster = resumeService.createBlankResume(ResumeModels.CreateBlankResumeRequest.builder()
+                .title("纯手填空白母版")
+                .build());
+        resumeService.updateResumeContent(pureBlankMaster.resume().getId(), ResumeModels.UpdateResumeContentRequest.builder()
+                .structuredMarkdown(twoCompanyMasterMd)
+                .build());
+        var pureBlankBeforeAdopt = resumeService.getResumeDetail(pureBlankMaster.resume().getId());
+        assertTrue(pureBlankBeforeAdopt.draft().getProjects().isEmpty(), "纯手填空白模板初始应无结构化项目");
+        var pureBlankAfterAdopt = resumeService.updateResumeContent(pureBlankMaster.resume().getId(),
+                ResumeModels.UpdateResumeContentRequest.builder()
+                        .draft(ParsedResumeDraftDto.builder()
+                                .projects(List.of(ParsedResumeProjectDto.builder()
+                                        .name("青屿商贸")
+                                        .highlights(List.of("纯手填沉淀亮点：搭建华东巡店SOP使人效提升 25%"))
+                                        .build()))
+                                .build())
+                        .rebuildMarkdownFromDraft(false)
+                        .build());
+        assertTrue(pureBlankAfterAdopt.draft().getStructuredMarkdown().contains("纯手填沉淀亮点：搭建华东巡店SOP使人效提升 25%"),
+                "纯手填模板不勾选重排沉淀亮点时，也必须写入对应公司块");
+        String pureBlankNextJob = ResumeTailorService.buildSynthesizedTailoredResumeMarkdown(
+                ResumeModels.ResumeTailorWorkbenchDto.builder()
+                        .targetJobTitle("区域经理")
+                        .tailoredSummary("5年零售实战。")
+                        .build(),
+                pureBlankAfterAdopt.draft(),
+                pureBlankAfterAdopt.draft().getStructuredMarkdown()
+        );
+        assertTrue(pureBlankNextJob.contains("纯手填沉淀亮点：搭建华东巡店SOP使人效提升 25%"),
+                "纯手填模板沉淀的亮点必须出现在下一岗定制正文中");
+        assertEquals(1, pureBlankNextJob.split("青屿商贸", -1).length - 1, "青屿商贸不应在核心项目经历中重复出现");
 
         java.util.concurrent.atomic.AtomicReference<String> afterDeletePrompt = new java.util.concurrent.atomic.AtomicReference<>();
         tailorService.setLlmCaller((sys, usr, expectJson, timeout) -> {

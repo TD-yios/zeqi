@@ -2536,10 +2536,33 @@ public class UserResumeService {
                     "简历"
             );
             if (req.getDraft() == null && !Objects.equals(prevMarkdown, nextMarkdown.trim())) {
-                nextDraft = syncDraftProjectsAfterMarkdownEdit(nextDraft, prevMarkdown, nextMarkdown);
+                ResumeParserService.ParseResult freshResult = parserService != null
+                        ? parserService.parse(nextMarkdown, false)
+                        : null;
+                ParsedResumeDraftDto freshLocal = freshResult != null ? freshResult.draft() : null;
+                nextDraft = syncDraftProjectsAfterMarkdownEdit(nextDraft, prevMarkdown, nextMarkdown, freshLocal);
+                boolean isMasterResume = !ResumeModels.KIND_TAILORED.equalsIgnoreCase(existing.getResumeKind());
+                if (isMasterResume && req.getSummaryText() == null
+                        && (stored == null || !stored.isManuallyEditedProfile())
+                        && freshLocal != null) {
+                    nextSummary = truncateLen(
+                            ResumeSanitizer.sanitizeForExternalAi(
+                                    freshLocal.getSummaryText() != null ? freshLocal.getSummaryText().trim() : ""),
+                            500
+                    );
+                    nextDraft.setSummaryText(nextSummary);
+                }
             }
         } else {
-            nextMarkdown = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown() : "";
+            String baseMd = existing.getStructuredMarkdown() != null ? existing.getStructuredMarkdown() : "";
+            if (req.getDraft() != null && !baseMd.isBlank()) {
+                nextMarkdown = requireMarkdownWithinLimit(
+                        mergeNewlyAddedProfileHighlightsIntoBase(currentDraft, nextDraft, baseMd),
+                        "简历"
+                );
+            } else {
+                nextMarkdown = baseMd;
+            }
         }
         nextDraft.setStructuredMarkdown(nextMarkdown);
 
@@ -3132,17 +3155,17 @@ public class UserResumeService {
     private ParsedResumeDraftDto syncDraftProjectsAfterMarkdownEdit(
             ParsedResumeDraftDto currentDraft,
             String prevMarkdown,
-            String nextMarkdown
+            String nextMarkdown,
+            ParsedResumeDraftDto freshLocal
     ) {
         if (currentDraft == null || currentDraft.getProjects() == null || currentDraft.getProjects().isEmpty()) {
             return currentDraft;
         }
         String normPrev = compactForSync(prevMarkdown);
         String normNext = compactForSync(nextMarkdown);
-        List<ParsedResumeProjectDto> freshProjects = parserService != null
-                ? parserService.parseWithLocalRules(nextMarkdown, null).draft().getProjects()
+        List<ParsedResumeProjectDto> freshProjects = freshLocal != null && freshLocal.getProjects() != null
+                ? freshLocal.getProjects()
                 : Collections.emptyList();
-        if (freshProjects == null) freshProjects = Collections.emptyList();
 
         Map<String, Integer> oldNameCounts = new LinkedHashMap<>();
         for (ParsedResumeProjectDto p : currentDraft.getProjects()) {

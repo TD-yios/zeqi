@@ -269,9 +269,19 @@ export default function AdoptRewriteToMasterModal({
           techStack: [],
           highlights: [cleaned],
         }
+        const updatedMasterMd =
+          masterDraft.structuredMarkdown && projName
+            ? insertHighlightIntoMasterMarkdown(
+                masterDraft.structuredMarkdown,
+                projName,
+                '',
+                cleaned
+              )
+            : null
         payload = {
           draft: { ...masterDraft, projects: [newProj, ...projects] },
           rebuildMarkdownFromDraft: rebuildMarkdown,
+          ...(updatedMasterMd ? { structuredMarkdown: updatedMasterMd } : {}),
         }
         msg = `已将改写亮点作为新项目「${projName}」沉淀至母版《${parentMaster.title}》`
       }
