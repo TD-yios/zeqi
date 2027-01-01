@@ -1,19 +1,24 @@
 package com.zeqi.application.agent;
 
+import com.zeqi.application.scoring.service.ResumeDocumentExtractor;
 import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.service.AiChatStreamClient;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -24,12 +29,38 @@ import static com.zeqi.application.agent.AgentModels.*;
 @Slf4j
 @RestController
 @RequestMapping("/api/agent")
-@RequiredArgsConstructor
 public class AgentController {
+    private static final int MAX_EXTRACTED_ATTACHMENT_CHARS = 6000;
+
     private final AgentStore store;
     private final AgentWorkbenchService workbench;
     private final AgentRuntimeService runtime;
     private final AgentProposalService proposals;
+    private final ResumeDocumentExtractor documentExtractor;
+
+    public AgentController(
+            AgentStore store,
+            AgentWorkbenchService workbench,
+            AgentRuntimeService runtime,
+            AgentProposalService proposals
+    ) {
+        this(store, workbench, runtime, proposals, new ResumeDocumentExtractor());
+    }
+
+    @Autowired
+    public AgentController(
+            AgentStore store,
+            AgentWorkbenchService workbench,
+            AgentRuntimeService runtime,
+            AgentProposalService proposals,
+            ResumeDocumentExtractor documentExtractor
+    ) {
+        this.store = store;
+        this.workbench = workbench;
+        this.runtime = runtime;
+        this.proposals = proposals;
+        this.documentExtractor = documentExtractor != null ? documentExtractor : new ResumeDocumentExtractor();
+    }
 
     private final ConcurrentHashMap<String, AiChatStreamClient.RequestCancelScope> activeRuns = new ConcurrentHashMap<>();
     private final ExecutorService streamExecutor = Executors.newVirtualThreadPerTaskExecutor();
@@ -100,8 +131,8 @@ public class AgentController {
             } catch (BudgetExceededException be) {
                 sendEvent(emitter, "error", Map.of("code", "BUDGET_EXCEEDED", "message", be.getMessage()));
                 emitter.complete();
-            } catch (IllegalArgumentException iae) {
-                sendEvent(emitter, "error", Map.of("code", "BAD_REQUEST", "message", iae.getMessage()));
+            } catch (IllegalArgumentException | IllegalStateException bad) {
+                sendEvent(emitter, "error", Map.of("code", "BAD_REQUEST", "message", Objects.toString(bad.getMessage(), "请求无法处理")));
                 emitter.complete();
             } catch (Exception e) {
                 log.warn("参谋流式回复异常: {}", e.getMessage());
@@ -157,7 +188,57 @@ public class AgentController {
         } catch (Exception ignore) {}
     }
 
-    @ExceptionHandler({IllegalArgumentException.class, ConflictException.class, BudgetExceededException.class})
+    /**
+     * 本机临时提取并脱敏对话文档附件（支持 PDF / DOCX / TXT / MD）：
+     * 绝不写入用户简历库，临时文件提取完毕即删除。
+     */
+    @PostMapping(value = "/attachments/extract", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ExtractedAttachmentDto extractAttachment(@RequestParam("file") MultipartFile file) {
+        if (file == null || file.isEmpty()) {
+            throw new IllegalArgumentException("请选择要附带的文档文件");
+        }
+        if (file.getSize() > ResumeDocumentExtractor.MAX_FILE_SIZE_BYTES) {
+            throw new IllegalArgumentException("文档大小不能超过 10MB");
+        }
+        String rawName = Objects.toString(file.getOriginalFilename(), "文档.txt");
+        String safeName = AgentRuntimeService.sanitizeAttachmentName(rawName, "文档");
+        String suffix = safeName.contains(".") ? safeName.substring(safeName.lastIndexOf('.')) : ".tmp";
+        if (suffix.length() > 10 || !suffix.matches("^\\.[A-Za-z0-9]+$")) {
+            suffix = ".tmp";
+        }
+        Path tempFile = null;
+        try {
+            tempFile = Files.createTempFile("zeqi-agent-att-", suffix);
+            file.transferTo(tempFile);
+            ResumeDocumentExtractor.ExtractionResult extracted = documentExtractor.validateAndExtract(tempFile, safeName);
+            String sanitized = AgentEgressSanitizer.sanitizeResume(extracted.rawText(), safeName);
+            if (sanitized.isBlank()) {
+                throw new IllegalArgumentException("未从该文档中提取到可读文字；如果是纯图片扫描件，可以直接截图粘贴到输入框让参谋看图。");
+            }
+            List<String> warnings = new ArrayList<>();
+            if (extracted.warnings() != null) {
+                warnings.addAll(extracted.warnings());
+            }
+            String clipped = sanitized;
+            if (sanitized.codePointCount(0, sanitized.length()) > MAX_EXTRACTED_ATTACHMENT_CHARS) {
+                clipped = AgentEgressSanitizer.clip(sanitized, MAX_EXTRACTED_ATTACHMENT_CHARS);
+                warnings.add("文档较长，已自动截取前 " + MAX_EXTRACTED_ATTACHMENT_CHARS + " 字供参谋参考");
+            }
+            int charCount = clipped.codePointCount(0, clipped.length());
+            return new ExtractedAttachmentDto(safeName, extracted.fileExt(), charCount, clipped, List.copyOf(warnings));
+        } catch (IllegalArgumentException e) {
+            throw e;
+        } catch (IOException e) {
+            log.warn("提取参谋附件文档失败: {}", e.getMessage());
+            throw new IllegalArgumentException("文档读取失败，请确认文件未损坏且未加密后重试");
+        } finally {
+            if (tempFile != null) {
+                try { Files.deleteIfExists(tempFile); } catch (IOException ignore) {}
+            }
+        }
+    }
+
+    @ExceptionHandler({IllegalArgumentException.class, IllegalStateException.class, ConflictException.class, BudgetExceededException.class})
     public ResponseEntity<Map<String, String>> handleError(RuntimeException e) {
         int status = e instanceof ConflictException ? 409 : e instanceof BudgetExceededException ? 429 : 400;
         return ResponseEntity.status(status).body(Map.of("message", Objects.toString(e.getMessage(), "请求失败")));

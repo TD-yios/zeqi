@@ -9,7 +9,7 @@ export type ToolTrace = {
 }
 
 export type AgentCard = {
-  type: 'JOB_RECOMMENDATIONS' | 'TAILOR_CANDIDATE' | 'MEMORY_PROPOSAL' | 'UI_HANDOFF' | string
+  type: 'JOB_RECOMMENDATIONS' | 'TAILOR_CANDIDATE' | 'MEMORY_PROPOSAL' | 'UI_HANDOFF' | 'USER_ATTACHMENTS' | string
   payload: Record<string, unknown>
 }
 

@@ -84,6 +84,22 @@ public final class AgentModels {
             String warning
     ) {}
 
+    public record ChatAttachmentInput(
+            String kind,
+            String name,
+            String mimeType,
+            String dataUrl,
+            String text
+    ) {}
+
+    public record ExtractedAttachmentDto(
+            String fileName,
+            String fileExt,
+            int charCount,
+            String text,
+            List<String> warnings
+    ) {}
+
     public record ChatRequest(
             String sessionId,
             String message,
@@ -94,11 +110,19 @@ public final class AgentModels {
             Long resumeId,
             Long workspaceId,
             String expectedUpdatedAt,
-            String questionId
+            String questionId,
+            List<ChatAttachmentInput> attachments
     ) {
         public ChatRequest(String sessionId, String message, String sceneHint,
                            String platform, Long jobId, Long trackId, Long resumeId) {
-            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId, null, null, null);
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId, null, null, null, null);
+        }
+
+        public ChatRequest(String sessionId, String message, String sceneHint,
+                           String platform, Long jobId, Long trackId, Long resumeId,
+                           Long workspaceId, String expectedUpdatedAt, String questionId) {
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
+                    workspaceId, expectedUpdatedAt, questionId, null);
         }
     }
 

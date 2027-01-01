@@ -1327,13 +1327,19 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(settingsPayloads[1].agentEnabled, true)
     assert.equal(settingsPayloads[2].dailyTokenBudget, 100000)
 
-    // 2. 参谋页统一 FloatingTabBar 原地切换「我的资料」、无多余齿轮按钮，控制台「关联」与 Markdown 富文本正常
-    const ctxPage = await openPage(t, '/assistant', (path) => {
+    // 2. 参谋页统一 FloatingTabBar 原地切换「我的资料」、无多余齿轮按钮，控制台「关联」、传图/文档附件与 Markdown 富文本正常
+    const chatPayloads = []
+    const ctxPage = await openPage(t, '/assistant', (path, req) => {
       if (path === '/api/agent/workbench') return brief
       if (path === '/api/career') return careerWorkspace()
       if (path === '/api/resumes') return { success: true, resumes: [{ id: 1, title: '电商运营主管', active: true, resumeKind: 'MASTER' }] }
       if (path === '/api/resumes/tailor-jobs') return { success: true, jobs: [{ platform: 'boss', jobId: 88, jobName: '电商主管', companyName: '青禾零售', salary: '14-18K', grade: 'S' }] }
+      if (path === '/api/agent/attachments/extract' && req.method() === 'POST') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        return { fileName: '外部运营JD.pdf', fileExt: 'pdf', charCount: 320, text: '负责天猫旗舰店年度增长与活动排班。', warnings: [] }
+      }
       if (path === '/api/agent/chat/stream') {
+        chatPayloads.push(req.postDataJSON())
         return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: 'event: done\ndata: {"runId":"r2","sessionId":"s2","messageId":"m2","reply":"### 结论\\n**青禾零售**值得优先投递。","modelUsed":"DeepSeek-V3","traces":[{"toolName":"list_recommended_jobs","label":"检索本地岗位库","authLevel":"L1_AUTO_READ","ok":true,"elapsedMs":18}],"cards":[]}\n\n' } }
       }
     })
@@ -1345,11 +1351,24 @@ describe('Workbench regressions in the embedded frontend', {
     await ctxPage.getByRole('button', { name: '关联本地岗位或简历' }).click()
     await ctxPage.getByText('电商主管').click()
     await ctxPage.getByText('已关联：青禾零售 · 电商主管').waitFor()
-    await ctxPage.getByLabel('向择栖参谋提问').fill('帮我评估这个岗位')
+    // 选传 1 张 PNG 截图 + 1 份 PDF 文档：预览缩略图、隐私提醒与脱敏字数芯片均正常出现，空文本亦可直接发送
+    const tinyPngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b0AAAAASUVORK5CYII=', 'base64')
+    await ctxPage.locator('input[type="file"][aria-label="选择截图或文档附件"]').setInputFiles([
+      { name: 'HR沟通截图.png', mimeType: 'image/png', buffer: tinyPngBytes },
+      { name: '外部运营JD.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 fake') },
+    ])
+    await ctxPage.getByText('HR沟通截图.png').waitFor()
+    await ctxPage.getByText(/320 字 · 已脱敏/).waitFor()
+    await ctxPage.getByText(/截图无法自动打码/).waitFor()
     await ctxPage.getByRole('button', { name: '发送' }).click()
     await ctxPage.locator('strong', { hasText: '青禾零售' }).waitFor()
     assert.equal(await ctxPage.getByText('**青禾零售**').count(), 0)
     await ctxPage.getByText(/已核对 1 项本地资料/).waitFor()
+    assert.equal(chatPayloads.length, 1)
+    assert.equal(chatPayloads[0].attachments.length, 2)
+    assert.equal(chatPayloads[0].attachments[0].kind, 'IMAGE')
+    assert.equal(chatPayloads[0].attachments[1].kind, 'DOCUMENT')
+    assert.equal(chatPayloads[0].attachments[1].name, '外部运营JD.pdf')
 
     // 3. 简历中心：0 份定制稿时点「针对岗位优化」原地弹窗，关闭后仍停留在「我的简历」且预览态无重复导出/预览按钮
     const resumePage = await openPage(t, '/resumes', resumeApi(true))

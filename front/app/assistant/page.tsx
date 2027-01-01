@@ -4,8 +4,8 @@ import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import {
-  ArrowUp, ArrowUpRight, BookUser, ClipboardCheck, FileText, History,
-  Plus, Sparkles, Square, Target, TrendingUp, Wand2, X,
+  ArrowUp, ArrowUpRight, BookUser, ClipboardCheck, FileText, History, Image as ImageIcon,
+  ImagePlus, Loader2, Plus, Sparkles, Square, Target, TrendingUp, Upload, Wand2, X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { InfoTip } from '@/components/ui/tooltip'
@@ -30,6 +30,11 @@ import {
   type AgentCard, type ChatContextAttachment, type ChatMessageDto,
   type ProposalDto, type SessionDetail, type ToolTrace, type TurnResult, type WorkbenchBrief,
 } from './advisor-types'
+import {
+  ACCEPTED_CHAT_FILE_TYPES, MAX_CHAT_DOCS, MAX_CHAT_IMAGES,
+  classifyChatFile, extractDocumentAttachment, prepareImageAttachment,
+  type PendingAttachment,
+} from './chat-attachments'
 
 const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
 
@@ -77,6 +82,9 @@ export default function AdvisorPage() {
 
   const [draft, setDraft] = useState('')
   const [context, setContext] = useState<ChatContextAttachment | null>(null)
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([])
+  const [uploadingAttachment, setUploadingAttachment] = useState(false)
+  const [dragActive, setDragActive] = useState(false)
   const [enablingAgent, setEnablingAgent] = useState(false)
 
   const [streaming, setStreaming] = useState(false)
@@ -89,6 +97,8 @@ export default function AdvisorPage() {
   const abortRef = useRef<AbortController | null>(null)
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const fileInputRef = useRef<HTMLInputElement>(null)
+  const dragDepthRef = useRef(0)
   const scrollBehaviorRef = useRef<'smooth' | 'auto'>('smooth')
 
   const loadWorkbench = useCallback(async () => {
@@ -158,8 +168,121 @@ export default function AdvisorPage() {
     setMessages([])
     setProposalsById({})
     setContext(null)
+    setAttachments([])
     setError('')
     setActiveTab('chat')
+  }
+
+  async function handleIncomingFiles(incoming: File[]) {
+    if (!incoming.length || streaming) return
+    setError('')
+    let imgCount = attachments.filter(a => a.kind === 'IMAGE').length
+    let docCount = attachments.filter(a => a.kind === 'DOCUMENT').length
+    const added: PendingAttachment[] = []
+    const errors: string[] = []
+    const needsDocUpload = incoming.some(f => classifyChatFile(f) === 'DOCUMENT')
+    if (needsDocUpload) setUploadingAttachment(true)
+    try {
+      for (const file of incoming) {
+        const kind = classifyChatFile(file)
+        if (kind === 'LEGACY_DOC') {
+          errors.push(`「${file.name}」为旧版 .doc 格式，请在 Word/WPS 中另存为 .docx 或 .pdf 后再拖入`)
+          continue
+        }
+        if (kind === 'UNSUPPORTED') {
+          errors.push(`暂不支持「${file.name || '该文件'}」，支持 PNG/JPG/WebP 截图与 PDF/DOCX/TXT/MD 文档`)
+          continue
+        }
+        if (kind === 'IMAGE') {
+          if (imgCount >= MAX_CHAT_IMAGES) {
+            errors.push(`单次最多附带 ${MAX_CHAT_IMAGES} 张截图`)
+            continue
+          }
+          try {
+            const img = await prepareImageAttachment(file)
+            added.push(img)
+            imgCount++
+          } catch (e) {
+            errors.push((e as Error)?.message || `图片「${file.name}」处理失败`)
+          }
+        } else {
+          if (docCount >= MAX_CHAT_DOCS) {
+            errors.push(`单次最多附带 ${MAX_CHAT_DOCS} 份文档`)
+            continue
+          }
+          try {
+            const doc = await extractDocumentAttachment(file)
+            added.push(doc)
+            docCount++
+          } catch (e) {
+            errors.push((e as Error)?.message || `文档「${file.name}」读取失败`)
+          }
+        }
+      }
+      if (added.length > 0) {
+        setAttachments(prev => [...prev, ...added])
+        inputRef.current?.focus()
+      }
+      if (errors.length > 0) {
+        setError(errors[0])
+      }
+    } finally {
+      if (needsDocUpload) setUploadingAttachment(false)
+    }
+  }
+
+  function handlePaste(e: React.ClipboardEvent<HTMLTextAreaElement>) {
+    const dt = e.clipboardData
+    if (!dt) return
+    const files: File[] = []
+    if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i]
+        if (item.kind === 'file') {
+          const f = item.getAsFile()
+          if (f) files.push(f)
+        }
+      }
+    } else if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) files.push(dt.files[i])
+    }
+    if (files.length === 0) return
+    const plainText = dt.getData('text/plain')
+    if (!plainText || !plainText.trim()) {
+      e.preventDefault()
+    }
+    void handleIncomingFiles(files)
+  }
+
+  function handleDragEnter(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current += 1
+    setDragActive(true)
+  }
+
+  function handleDragOver(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  function handleDragLeave(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1)
+    if (dragDepthRef.current === 0) setDragActive(false)
+  }
+
+  function handleDrop(e: React.DragEvent<HTMLDivElement>) {
+    if (!e.dataTransfer?.types?.includes('Files')) return
+    e.preventDefault()
+    dragDepthRef.current = 0
+    setDragActive(false)
+    const dropped = Array.from(e.dataTransfer.files || [])
+    if (dropped.length > 0) {
+      void handleIncomingFiles(dropped)
+    }
   }
 
   function cancelStreaming() {
@@ -192,14 +315,26 @@ export default function AdvisorPage() {
   }
 
   async function sendMessage(overrideText?: string, overrideCtx?: ChatContextAttachment | null) {
-    const text = (overrideText ?? draft).trim()
-    if (!text || streaming) return
-    const ctx = overrideCtx !== undefined ? overrideCtx : context
+    const rawText = (overrideText ?? draft).trim()
     const clearDraft = overrideText === undefined
+    const pendingAtts = clearDraft ? attachments : []
+    if ((!rawText && pendingAtts.length === 0) || streaming || uploadingAttachment) return
+
+    const hasImgs = pendingAtts.some(a => a.kind === 'IMAGE')
+    const hasDocs = pendingAtts.some(a => a.kind === 'DOCUMENT')
+    const text = rawText || (
+      hasImgs && hasDocs
+        ? '请结合附带的截图与文档内容，以及我的求职情况给出直接建议。'
+        : hasImgs
+          ? '请帮我分析附带截图中的关键信息，并结合我的求职情况给出建议。'
+          : '请帮我解读附带的文档内容，并结合我的简历与求职方向给出实用建议。'
+    )
+    const ctx = overrideCtx !== undefined ? overrideCtx : context
 
     setError('')
     if (clearDraft) {
       setDraft('')
+      setAttachments([])
       if (context) setContext(null)
     }
     setActiveTab('chat')
@@ -208,13 +343,26 @@ export default function AdvisorPage() {
     setStreamTraces([])
     setStreamCards([])
 
+    const optimisticCards: AgentCard[] = pendingAtts.length > 0
+      ? [{
+          type: 'USER_ATTACHMENTS',
+          payload: {
+            items: pendingAtts.map(a => (
+              a.kind === 'IMAGE'
+                ? { kind: 'IMAGE', name: a.name, previewUrl: a.dataUrl }
+                : { kind: 'DOCUMENT', name: a.name, charCount: a.charCount }
+            )),
+          },
+        }]
+      : []
+
     const optimisticUser: ChatMessageDto = {
       id: 'tmp-u-' + Date.now(),
       sessionId: sessionId || '',
       role: 'user',
       content: text,
       traces: [],
-      cards: [],
+      cards: optimisticCards,
       createdAt: new Date().toISOString(),
     }
     setMessages(prev => [...prev, optimisticUser])
@@ -232,6 +380,13 @@ export default function AdvisorPage() {
       workspaceId: ctx?.workspaceId || null,
       expectedUpdatedAt: ctx?.expectedUpdatedAt || null,
       questionId: ctx?.questionId || null,
+      attachments: pendingAtts.length > 0
+        ? pendingAtts.map(a => (
+            a.kind === 'IMAGE'
+              ? { kind: 'IMAGE', name: a.name, mimeType: a.mimeType, dataUrl: a.dataUrl }
+              : { kind: 'DOCUMENT', name: a.name, text: a.text }
+          ))
+        : null,
     }
 
     try {
@@ -343,14 +498,76 @@ export default function AdvisorPage() {
       }
       onSubmit={e => { e.preventDefault(); void sendMessage() }}
     >
-      {context && (
-        <div className="mb-2 flex items-center gap-1.5 px-1">
-          <span className="privacy-mask inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
-            已关联：{context.label}
-            <button type="button" aria-label="移除关联上下文" onClick={() => setContext(null)} className="hover:opacity-70 cursor-pointer">
-              <X size={12} />
-            </button>
-          </span>
+      {(context || attachments.length > 0 || uploadingAttachment) && (
+        <div className="mb-2.5 space-y-1.5 px-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {context && (
+              <span className="privacy-mask inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
+                已关联：{context.label}
+                <button type="button" aria-label="移除关联上下文" onClick={() => setContext(null)} className="hover:opacity-70 cursor-pointer">
+                  <X size={12} />
+                </button>
+              </span>
+            )}
+            {attachments.map(att => (
+              att.kind === 'IMAGE' ? (
+                <div
+                  key={att.id}
+                  title={att.name}
+                  className="group relative flex items-center gap-2 rounded-xl border border-border bg-muted/35 p-1 pr-2.5"
+                >
+                  <img
+                    src={att.dataUrl}
+                    alt={att.name}
+                    className="privacy-mask h-10 w-10 rounded-lg object-cover border border-border/60"
+                  />
+                  <div className="min-w-0 max-w-[140px]">
+                    <p className="privacy-mask truncate text-[11.5px] font-medium text-foreground">{att.name}</p>
+                    <p className="text-[10.5px] text-muted-foreground">待发送截图</p>
+                  </div>
+                  <button
+                    type="button"
+                    aria-label={`移除截图 ${att.name}`}
+                    onClick={() => setAttachments(prev => prev.filter(x => x.id !== att.id))}
+                    className="ml-0.5 flex h-5 w-5 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              ) : (
+                <span
+                  key={att.id}
+                  title={att.warnings.length > 0 ? att.warnings.join('；') : `${att.name}（已脱敏 ${att.charCount} 字）`}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-muted/40 px-2.5 py-1.5 text-xs text-foreground"
+                >
+                  <FileText size={13.5} className="shrink-0 text-primary" />
+                  <span className="privacy-mask max-w-[170px] truncate font-medium">{att.name}</span>
+                  <span className="text-[11px] tabular-nums text-muted-foreground">
+                    {att.charCount.toLocaleString()} 字 · 已脱敏
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`移除文档 ${att.name}`}
+                    onClick={() => setAttachments(prev => prev.filter(x => x.id !== att.id))}
+                    className="ml-0.5 rounded-full p-0.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+                  >
+                    <X size={12} />
+                  </button>
+                </span>
+              )
+            ))}
+            {uploadingAttachment && (
+              <span className="inline-flex items-center gap-1.5 rounded-xl border border-primary/20 bg-primary/[0.06] px-2.5 py-1.5 text-xs text-primary">
+                <Loader2 size={13} className="animate-spin" />
+                正在本地解析并脱敏文档…
+              </span>
+            )}
+          </div>
+          {attachments.some(a => a.kind === 'IMAGE') && (
+            <p className="text-[11px] text-muted-foreground">
+              提示：截图无法自动打码，发送前请确认不含手机号、身份证等敏感隐私（需多模态模型支持看图）。
+            </p>
+          )}
         </div>
       )}
 
@@ -359,15 +576,30 @@ export default function AdvisorPage() {
         rows={inConversation ? 2 : 3}
         maxLength={2000}
         aria-label="向择栖参谋提问"
-        placeholder="直接交代求职任务，或点下方「关联」带入本地简历与高分岗位…"
+        placeholder="直接交代求职任务，支持粘贴截图或拖入 PDF / Word 文档…"
         className="privacy-mask max-h-40 min-h-[48px] w-full resize-none bg-transparent px-1.5 py-1 text-[14.5px] leading-6 text-foreground outline-none placeholder:text-muted-foreground/80"
         value={draft}
         onChange={e => setDraft(e.target.value)}
+        onPaste={handlePaste}
         onKeyDown={e => {
           if (isImeSafeEnter(e) && !e.shiftKey) {
             e.preventDefault()
             void sendMessage()
           }
+        }}
+      />
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={ACCEPTED_CHAT_FILE_TYPES}
+        className="hidden"
+        aria-label="选择截图或文档附件"
+        onChange={e => {
+          const picked = Array.from(e.target.files || [])
+          e.target.value = ''
+          if (picked.length > 0) void handleIncomingFiles(picked)
         }}
       />
 
@@ -380,6 +612,17 @@ export default function AdvisorPage() {
               inputRef.current?.focus()
             }}
           />
+
+          <button
+            type="button"
+            disabled={streaming || uploadingAttachment}
+            onClick={() => fileInputRef.current?.click()}
+            title="上传截图（支持 Ctrl+V 粘贴或拖拽）或 PDF / Word / TXT 文档（自动脱敏）"
+            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50 cursor-pointer"
+          >
+            <ImagePlus size={13.5} className="shrink-0" />
+            <span>传图/文件</span>
+          </button>
 
           {showZeroKeyPill ? (
             <div className="inline-flex h-8 items-center gap-2 rounded-full border border-border/80 bg-card px-3 text-[11.5px] text-muted-foreground">
@@ -418,7 +661,7 @@ export default function AdvisorPage() {
               type="submit"
               size="icon"
               aria-label="发送"
-              disabled={!draft.trim()}
+              disabled={(!draft.trim() && attachments.length === 0) || uploadingAttachment}
               className="h-9 w-9 rounded-full shadow-xs transition-transform active:scale-95"
             >
               <ArrowUp size={16} />
@@ -524,7 +767,24 @@ export default function AdvisorPage() {
 
       {/* ==================== Tab 1：参谋对话（玉瓷氛围画布，100% 实底不透背景） ==================== */}
       {activeTab === 'chat' ? (
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] border border-border/85 bg-card shadow-[0_2px_12px_rgba(15,23,42,0.035),0_12px_32px_rgba(15,23,42,0.03)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.28)]">
+        <div
+          onDragEnter={advisorDisabled ? undefined : handleDragEnter}
+          onDragOver={advisorDisabled ? undefined : handleDragOver}
+          onDragLeave={advisorDisabled ? undefined : handleDragLeave}
+          onDrop={advisorDisabled ? undefined : handleDrop}
+          className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] border border-border/85 bg-card shadow-[0_2px_12px_rgba(15,23,42,0.035),0_12px_32px_rgba(15,23,42,0.03)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.28)]"
+        >
+          {dragActive && !advisorDisabled && (
+            <div className="pointer-events-none absolute inset-3 z-30 flex flex-col items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-primary/60 bg-card/92 backdrop-blur-[2px] text-center shadow-sm">
+              <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/12 text-primary">
+                <Upload size={22} />
+              </span>
+              <p className="text-sm font-semibold text-foreground">松开即可附带截图或文档</p>
+              <p className="text-xs text-muted-foreground">
+                支持 PNG / JPG / WebP 截图，以及 PDF / Word (.docx) / TXT / Markdown 文档（自动本地脱敏）
+              </p>
+            </div>
+          )}
           {/* 欢迎态专属氛围层：微沉降色阶 + 顶部主题色柔光雾 + 边缘渐隐微点阵（入聊自动退隐，专注阅读） */}
           {!inConversation && !advisorDisabled && (
             <>
@@ -680,11 +940,47 @@ export default function AdvisorPage() {
               {/* 全高对话流 */}
               <div className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-8 pt-4 pb-4">
                 <div className="mx-auto max-w-3xl space-y-6 pb-8">
-                  {messages.map(msg => (
+                  {messages.map(msg => {
+                    const userAttItems = msg.role === 'user'
+                      ? (msg.cards || [])
+                          .filter(c => c.type === 'USER_ATTACHMENTS')
+                          .flatMap(c => Array.isArray(c.payload?.items) ? (c.payload.items as Array<{ kind?: string; name?: string; charCount?: number; previewUrl?: string }>) : [])
+                      : []
+                    return (
                     <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3'}>
                       {msg.role === 'user' ? (
-                        <div className="privacy-mask max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-[14px] leading-6 text-foreground">
-                          {msg.content}
+                        <div className="max-w-[82%] space-y-2 rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-[14px] leading-6 text-foreground">
+                          {userAttItems.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-2">
+                              {userAttItems.map((att, idx) => (
+                                att.kind === 'IMAGE' ? (
+                                  att.previewUrl ? (
+                                    <div key={idx} className="overflow-hidden rounded-xl border border-primary/20 bg-card/90">
+                                      <img
+                                        src={att.previewUrl}
+                                        alt={att.name || '截图'}
+                                        className="privacy-mask max-h-32 max-w-[180px] object-cover"
+                                      />
+                                    </div>
+                                  ) : (
+                                    <span key={idx} className="inline-flex items-center gap-1.5 rounded-lg border border-primary/20 bg-card/85 px-2.5 py-1 text-xs text-foreground">
+                                      <ImageIcon size={13} className="shrink-0 text-primary" />
+                                      <span className="privacy-mask max-w-[180px] truncate">{att.name || '截图'}</span>
+                                    </span>
+                                  )
+                                ) : (
+                                  <span key={idx} className="inline-flex items-center gap-1.5 rounded-lg border border-primary/20 bg-card/85 px-2.5 py-1 text-xs text-foreground">
+                                    <FileText size={13} className="shrink-0 text-primary" />
+                                    <span className="privacy-mask max-w-[180px] truncate">{att.name || '文档'}</span>
+                                    {att.charCount ? (
+                                      <span className="text-[11px] tabular-nums text-muted-foreground">{att.charCount.toLocaleString()} 字</span>
+                                    ) : null}
+                                  </span>
+                                )
+                              ))}
+                            </div>
+                          )}
+                          <div className="privacy-mask whitespace-pre-wrap break-words">{msg.content}</div>
                         </div>
                       ) : (
                         <>
@@ -722,7 +1018,7 @@ export default function AdvisorPage() {
                         </>
                       )}
                     </div>
-                  ))}
+                  )})}
 
                   {streaming && (
                     <div className="flex items-start gap-3">
