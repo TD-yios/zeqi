@@ -50,6 +50,7 @@ public class AiTokenUsageService {
 
     private final AtomicReference<String> counterDayKey = new AtomicReference<>("");
     private final ConcurrentHashMap<String, AtomicLong> todayTokensByScene = new ConcurrentHashMap<>();
+    private final AtomicLong reservedAgentTokens = new AtomicLong(0L);
     private final AtomicLong droppedCount = new AtomicLong(0L);
     private final AtomicLong clearGeneration = new AtomicLong(0L);
     private final AtomicReference<String> lastPrunedDay = new AtomicReference<>("");
@@ -186,6 +187,45 @@ public class AiTokenUsageService {
         }
     }
 
+    public record BudgetReservation(long reserved, long dailyLimit, long currentUsed, boolean allowed) {}
+
+    /**
+     * M4-0 纯内存 AtomicLong CAS 日预算闸门：并发请求前原子预留估算额度，绝不穿顶；
+     * dailyLimit <= 0 表示关闭硬预算限制，直接放行。
+     */
+    public BudgetReservation tryReserveDailyBudget(Set<AiScene> scenes, long dailyLimit, long estimatedTokens) {
+        String today = todayKey();
+        ensureCounterDay(today);
+        long used = getTodayTokens(scenes);
+        if (dailyLimit <= 0L) {
+            return new BudgetReservation(0L, 0L, used, true);
+        }
+        long est = Math.max(1L, estimatedTokens);
+        while (true) {
+            long currentReserved = reservedAgentTokens.get();
+            if (used + currentReserved + est > dailyLimit) {
+                return new BudgetReservation(0L, dailyLimit, used + currentReserved, false);
+            }
+            if (reservedAgentTokens.compareAndSet(currentReserved, currentReserved + est)) {
+                return new BudgetReservation(est, dailyLimit, used + currentReserved + est, true);
+            }
+        }
+    }
+
+    /** 请求完成（实际用量已通过 record 记账）或异常退出时归还预留额度。 */
+    public void releaseDailyBudgetReservation(long reserved) {
+        if (reserved <= 0L) return;
+        while (true) {
+            long cur = reservedAgentTokens.get();
+            long next = Math.max(0L, cur - reserved);
+            if (reservedAgentTokens.compareAndSet(cur, next)) return;
+        }
+    }
+
+    public long getReservedAgentTokensForTesting() {
+        return reservedAgentTokens.get();
+    }
+
     /**
      * 供 v1.3.0 智能体每日 Token 预算上限直接复用：融合内存当日累加与 SQLite 汇总，取较大值杜绝低估。
      */
@@ -278,6 +318,7 @@ public class AiTokenUsageService {
                     clearGeneration.incrementAndGet();
                     usageMapper.delete(null);
                     todayTokensByScene.clear();
+                    reservedAgentTokens.set(0L);
                     counterDayKey.set(todayKey());
                     return null;
                 }
@@ -362,6 +403,7 @@ public class AiTokenUsageService {
         String prev = counterDayKey.get();
         if (!today.equals(prev) && counterDayKey.compareAndSet(prev, today)) {
             todayTokensByScene.clear();
+            reservedAgentTokens.set(0L);
         }
     }
 

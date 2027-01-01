@@ -1,246 +1,602 @@
 'use client'
 
+import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { BookUser, CheckCircle2, RefreshCw } from 'lucide-react'
+import {
+  ArrowUpRight, BookUser, BriefcaseBusiness, ChevronDown, FileEdit,
+  History, Loader2, MessageSquareText, Plus, Send, Sparkles, Square, X,
+} from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
 import { AUTH_CSRF_HEADER, AUTH_CSRF_VALUE } from '@/lib/auth'
-import { DossierPanel } from './DossierPanel'
-import { MemoryPanel } from './MemoryPanel'
-import { ManageMenu, ManagementDrawer, TransferDialog, healthCheckLabels } from './MemoryTools'
+import { isImeSafeEnter } from '@/lib/utils'
+import { AdvisorCardList } from './AdvisorCards'
+import { AdvisorHistoryDrawer } from './AdvisorHistoryDrawer'
+import { ProfileDrawer } from './ProfileDrawer'
 import {
-  type Actions, type Change, type HealthCheck, type ManagePanel, type PromptTone, type Workspace,
-} from './career'
+  type AgentCard, type ChatContextAttachment, type ChatMessageDto,
+  type ProposalDto, type SessionDetail, type ToolTrace, type TurnResult, type WorkbenchBrief,
+} from './advisor-types'
+import { card, secondary } from './career'
 
-const base = API_BASE + '/api/career'
-const csrfHeaders = { [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
-type Prompt = { title: string; message: string; change: Change; tone: PromptTone }
+const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
 
-export default function CareerPage() {
-  const [data, setData] = useState<Workspace | null>(null)
-  const [busy, setBusy] = useState(false)
-  const [panel, setPanel] = useState<ManagePanel>(null)
-  const [transfer, setTransfer] = useState<'import' | 'export' | null>(null)
-  const [activeFilter, setActiveFilter] = useState<HealthCheck | null>(null)
-  const [searchQuery, setSearchQuery] = useState('')
-  const [searchOpen, setSearchOpen] = useState(false)
-  const [searchResult, setSearchResult] = useState<{
-    query: string; revision: number; observedAt: string; ids: string[]; error?: boolean
-  }>()
-  const [prompt, setPrompt] = useState<Prompt | null>(null)
+const QUICK_SCENES = [
+  {
+    label: '帮我挑岗位',
+    sceneHint: 'RECOMMEND_JOBS',
+    prompt: '帮我从本地岗位库里挑出最值得优先投递的 3 个岗位，结合我的简历说明原因和需要注意的风险。',
+  },
+  {
+    label: '帮我改简历',
+    sceneHint: 'TAILOR_RESUME',
+    prompt: '请先阅读我的当前简历，告诉我最值得优化的 3 处重点，或者结合我的高分岗位帮我定改简历方向。',
+  },
+  {
+    label: '准备面试',
+    sceneHint: 'INTERVIEW_PREP',
+    prompt: '请结合我的简历、已确认经历和最近的求职进展，帮我梳理最可能被问到的高频面试追问与回答思路。',
+  },
+  {
+    label: '求职复盘',
+    sceneHint: 'REVIEW_PROGRESS',
+    prompt: '帮我看看最近的求职方向、岗位行情和投递进展，指出最值得调整的下一步行动。',
+  },
+] as const
+
+function ToolTraceRow({ traces }: { traces: ToolTrace[] }) {
+  const [open, setOpen] = useState(false)
+  if (!traces.length) return null
+  return (
+    <div className="mb-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className="inline-flex items-center gap-1 rounded-full bg-muted/70 px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+      >
+        <Sparkles size={11} className="text-primary" />
+        已核对 {traces.length} 项本地资料
+        <ChevronDown size={11} className={open ? 'rotate-180' : ''} />
+      </button>
+      {open && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {traces.map((t, idx) => (
+            <span key={`${t.toolName}-${idx}`} className="rounded-md border border-border/70 bg-card px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+              {t.label} · {t.ok ? `${t.elapsedMs}ms` : '跳过'}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+export default function AdvisorPage() {
+  const [brief, setBrief] = useState<WorkbenchBrief | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [profileOpen, setProfileOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
+
+  const [sessionId, setSessionId] = useState<string | null>(null)
+  const [messages, setMessages] = useState<ChatMessageDto[]>([])
+  const [proposalsById, setProposalsById] = useState<Record<string, ProposalDto>>({})
+
+  const [draft, setDraft] = useState('')
+  const [context, setContext] = useState<ChatContextAttachment | null>(null)
+  const [streaming, setStreaming] = useState(false)
+  const [streamText, setStreamText] = useState('')
+  const [streamTraces, setStreamTraces] = useState<ToolTrace[]>([])
+  const [streamCards, setStreamCards] = useState<AgentCard[]>([])
   const [error, setError] = useState('')
-  const [notice, setNotice] = useState('')
-  const seq = useRef(0)
-  const writing = useRef(false)
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    const n = ++seq.current
+  const activeRunId = useRef<string | null>(null)
+  const abortRef = useRef<AbortController | null>(null)
+  const bottomRef = useRef<HTMLDivElement>(null)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+
+  const loadWorkbench = useCallback(async () => {
     try {
-      const response = await fetch(base, { cache: 'no-store', signal })
-      if (!response.ok) throw new Error()
-      const view: Workspace = await response.json()
-      if (n === seq.current) { setData(view); setError('') }
+      const res = await fetch(`${API_BASE}/api/agent/workbench`, { cache: 'no-store' })
+      if (res.ok) {
+        const raw = await res.json()
+        if (raw && typeof raw.greeting === 'string') {
+          setBrief({
+            ...raw,
+            highlights: Array.isArray(raw.highlights) ? raw.highlights : [],
+            recentProgress: Array.isArray(raw.recentProgress) ? raw.recentProgress : [],
+            recentSessions: Array.isArray(raw.recentSessions) ? raw.recentSessions : [],
+          })
+        }
+      }
     } catch {
-      if (!signal?.aborted && n === seq.current) setError('未能读取本机职业资料，请检查服务后刷新。')
+      // 0-Key / 服务启动瞬态错误静默降级，界面不崩
+    } finally {
+      setLoading(false)
     }
   }, [])
 
   useEffect(() => {
-    const request = new AbortController()
-    void load(request.signal)
-    return () => request.abort()
-  }, [load])
+    const params = new URLSearchParams(window.location.search)
+    if (params.get('tab') === 'memory' || params.get('view') === 'profile') {
+      setProfileOpen(true)
+    }
+    void loadWorkbench()
+  }, [loadWorkbench])
 
   useEffect(() => {
-    if (!notice) return
-    const handle = window.setTimeout(() => setNotice(''), 3500)
-    return () => window.clearTimeout(handle)
-  }, [notice])
+    if (messages.length > 0 || streaming) {
+      bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    }
+  }, [messages.length, streamText, streamCards.length, streaming])
 
-  const term = searchQuery.trim()
-  const revision = data?.revision ?? -1
-  const observedAt = data?.observedAt ?? ''
-
-  useEffect(() => {
-    if (!term || !data) return
-    const abort = new AbortController()
-    const timer = setTimeout(async () => {
-      try {
-        const res = await fetch(base + '/memory/search', {
-          method: 'POST',
-          signal: abort.signal,
-          headers: { ...csrfHeaders, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ query: term }),
-        })
-        if (!res.ok) throw new Error()
-        const { ids } = await res.json()
-        if (!abort.signal.aborted) setSearchResult({ query: term, revision, observedAt, ids })
-      } catch {
-        if (!abort.signal.aborted) setSearchResult({ query: term, revision, observedAt, ids: [], error: true })
-      }
-    }, 200)
-    return () => { clearTimeout(timer); abort.abort() }
-  }, [data, revision, observedAt, term])
-
-  async function save({ path, method = 'POST', body, success }: Change) {
-    if (!data || writing.current) return false
-    writing.current = true
-    seq.current++
-    setBusy(true); setError(''); setNotice('')
+  async function openSession(id: string) {
+    setError('')
     try {
-      const binary = body instanceof File
-      const res = await fetch(base + path + (path.includes('?') ? '&' : '?') + 'revision=' + data.revision, {
-        method,
-        headers: { 'Content-Type': binary ? 'application/octet-stream' : 'application/json', ...csrfHeaders },
-        body: binary ? body : body === undefined ? undefined : JSON.stringify(body),
-      })
-      const result = await res.json().catch(() => ({}))
-      if (!res.ok) {
-        setError(
-          res.status === 409 ? result.message || '资料已更新，请刷新后再操作。'
-          : res.status === 400 ? result.message || '请核对填写内容。'
-          : '操作失败，请检查本机服务和解锁状态。'
-        )
-        return false
-      }
-      await load()
-      setNotice(
-        typeof result?.imported === 'number'
-          ? '已导入 ' + result.imported + ' 条待核对记录，跳过 ' + result.skipped + ' 条。'
-            + (result.personalOnly ? '其中 ' + result.personalOnly + ' 条未匹配到方向，已设为仅个人记录。' : '')
-            + '可在时光机中恢复导入前的资料。'
-        : typeof result?.dismissed === 'number'
-          ? '已忽略全部 ' + result.dismissed + ' 条历史线索'
-        : success || '已保存'
-      )
-      return true
+      const res = await fetch(`${API_BASE}/api/agent/sessions/${id}`, { cache: 'no-store' })
+      if (!res.ok) throw new Error()
+      const det: SessionDetail = await res.json()
+      setSessionId(det.session.id)
+      setMessages(det.messages || [])
+      const map: Record<string, ProposalDto> = {}
+      for (const p of det.proposals || []) map[p.id] = p
+      setProposalsById(map)
     } catch {
-      setError('连接中断，请刷新核对本机资料。')
-      return false
-    } finally {
-      setBusy(false); writing.current = false
+      setError('未能加载该历史对话，请稍后重试。')
     }
   }
 
-  const latestSearch = searchResult?.query === term && searchResult.revision === revision && searchResult.observedAt === observedAt
-    ? searchResult : undefined
-
-  const filteredEntries = data
-    ? (term
-        ? data.entries.filter(e => latestSearch?.ids?.includes(e.id))
-        : activeFilter
-          ? data.entries.filter(e => {
-              if (activeFilter === 'pending') return e.status === 'PROPOSED'
-              if (activeFilter === 'recheck') return e.needsRecheck
-              if (activeFilter === 'expired') return !!e.expiresAt && e.expiresAt <= data.observedAt
-              return !!e.reviewAfterAt && e.reviewAfterAt <= data.observedAt
-            })
-          : null)
-    : null
-
-  const filterLabel = term
-    ? (!latestSearch ? '查找中…' : latestSearch.error ? '查找失败，请重试' : `搜索结果 · ${filteredEntries?.length ?? 0} 条`)
-    : activeFilter
-      ? `${healthCheckLabels[activeFilter]} · ${filteredEntries?.length ?? 0} 条`
-      : ''
-
-  const actions: Actions | null = data && {
-    data, busy, error,
-    clearError: () => setError(''),
-    reload: load,
-    save,
-    ask: (title, message, change, tone = 'info') => setPrompt({ title, message, change, tone }),
+  async function deleteSession(id: string) {
+    await fetch(`${API_BASE}/api/agent/sessions/${id}`, { method: 'DELETE', headers: csrfHeaders }).catch(() => {})
+    if (sessionId === id) startNewChat()
+    await loadWorkbench()
   }
 
+  function startNewChat() {
+    cancelStreaming()
+    setSessionId(null)
+    setMessages([])
+    setProposalsById({})
+    setContext(null)
+    setError('')
+  }
+
+  function cancelStreaming() {
+    if (activeRunId.current) {
+      const rid = activeRunId.current
+      activeRunId.current = null
+      void fetch(`${API_BASE}/api/agent/chat/${rid}/cancel`, { method: 'POST', headers: csrfHeaders }).catch(() => {})
+    }
+    abortRef.current?.abort()
+    abortRef.current = null
+    setStreaming(false)
+  }
+
+  async function sendMessage(overrideText?: string, overrideCtx?: ChatContextAttachment | null) {
+    const text = (overrideText ?? draft).trim()
+    if (!text || streaming) return
+    const ctx = overrideCtx !== undefined ? overrideCtx : context
+
+    setError('')
+    if (overrideText === undefined) setDraft('')
+    setStreaming(true)
+    setStreamText('')
+    setStreamTraces([])
+    setStreamCards([])
+
+    const optimisticUser: ChatMessageDto = {
+      id: 'tmp-u-' + Date.now(),
+      sessionId: sessionId || '',
+      role: 'user',
+      content: text,
+      traces: [],
+      cards: [],
+      createdAt: new Date().toISOString(),
+    }
+    setMessages(prev => [...prev, optimisticUser])
+
+    const controller = new AbortController()
+    abortRef.current = controller
+    const body = {
+      sessionId,
+      message: text,
+      sceneHint: ctx?.sceneHint || null,
+      platform: ctx?.platform || null,
+      jobId: ctx?.jobId || null,
+      trackId: ctx?.trackId || null,
+      resumeId: ctx?.resumeId || null,
+    }
+
+    try {
+      const res = await fetch(`${API_BASE}/api/agent/chat/stream`, {
+        method: 'POST',
+        headers: { ...csrfHeaders, Accept: 'text/event-stream' },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        const errObj = await res.json().catch(() => ({}))
+        throw new Error(errObj.message || '参谋暂时无法响应，请稍后重试。')
+      }
+      const reader = res.body?.getReader()
+      if (!reader) throw new Error('流式连接中断')
+
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let doneResult: TurnResult | null = null
+
+      const processBlock = (rawBlock: string) => {
+        let evName = 'message'
+        const dataLines: string[] = []
+        for (const line of rawBlock.split(/\r?\n/)) {
+          if (line.startsWith('event:')) evName = line.slice(6).trim()
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim())
+        }
+        const dataStr = dataLines.join('\n')
+        if (!dataStr) return
+        try {
+          const parsed = JSON.parse(dataStr)
+          if (evName === 'start' && parsed.runId) {
+            activeRunId.current = String(parsed.runId)
+          } else if (evName === 'trace') {
+            setStreamTraces(prev => [...prev, parsed as ToolTrace])
+          } else if (evName === 'card') {
+            setStreamCards(prev => [...prev, parsed as AgentCard])
+          } else if (evName === 'delta' && parsed.text) {
+            setStreamText(prev => prev + String(parsed.text))
+          } else if (evName === 'done') {
+            doneResult = parsed as TurnResult
+          } else if (evName === 'error') {
+            setError(parsed.message || '参谋处理失败')
+          }
+        } catch {}
+      }
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        const parts = buffer.split(/\r?\n\r?\n/)
+        buffer = parts.pop() || ''
+        for (const p of parts) if (p.trim()) processBlock(p)
+      }
+      if (buffer.trim()) processBlock(buffer)
+
+      if (doneResult) {
+        const r = doneResult as TurnResult
+        setSessionId(r.sessionId)
+        if (!r.cancelled && (r.reply || r.cards.length > 0)) {
+          setMessages(prev => [
+            ...prev,
+            {
+              id: r.messageId || ('msg-' + Date.now()),
+              sessionId: r.sessionId,
+              role: 'assistant',
+              content: r.reply,
+              traces: r.traces || [],
+              cards: r.cards || [],
+              tierUsed: r.tierUsed,
+              modelUsed: r.modelUsed,
+              createdAt: new Date().toISOString(),
+            },
+          ])
+        }
+        if (r.warning && !r.cancelled) {
+          setError(r.warning)
+        }
+        void loadWorkbench()
+      }
+    } catch (e) {
+      if ((e as Error)?.name !== 'AbortError') {
+        setError((e as Error)?.message || '连接中断，请稍后重试。')
+      }
+    } finally {
+      activeRunId.current = null
+      abortRef.current = null
+      setStreaming(false)
+      setStreamText('')
+      setStreamTraces([])
+      setStreamCards([])
+    }
+  }
+
+  const inConversation = messages.length > 0 || streaming
+
   return (
-    <div className="mx-auto max-w-4xl space-y-6 pb-14">
-      <header className="flex flex-wrap items-center justify-between gap-4">
+    <div className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-4xl flex-col pb-6">
+      {/* 顶栏：极简一排，历史对话与我的资料收在右上角 */}
+      <header className="flex flex-wrap items-center justify-between gap-3 pb-5">
         <div className="flex items-center gap-3">
           <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-primary/15 bg-primary/10 text-primary">
-            <BookUser size={20} />
+            <Sparkles size={19} />
           </span>
           <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">我的职业档案</h1>
-            <p className="text-xs text-muted-foreground">整理你的定位、真实补充经历与求职偏好，让择栖越用越懂你</p>
+            <h1 className="text-lg font-semibold tracking-tight text-foreground">择栖参谋</h1>
+            <p className="text-xs text-muted-foreground">理解你的目标，帮你挑岗位、改简历、准备面试</p>
           </div>
         </div>
-        {data && (
-          <ManageMenu
-            data={data}
-            busy={busy}
-            activePanel={panel}
-            onSelectPanel={next => {
-              setPanel(next)
-              if (next === 'health') setSearchOpen(true)
-            }}
-            onOpenTransfer={kind => { setError(''); setTransfer(kind) }}
-          />
-        )}
-      </header>
-
-      {error && (
-        <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-destructive/20 bg-card px-4 py-2.5 text-sm text-rose-700 dark:text-rose-400">
-          <span>{error}</span>
-          <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load()}>
-            <RefreshCw size={14} />刷新资料
+        <div className="flex items-center gap-2">
+          {inConversation && (
+            <Button type="button" size="sm" variant="ghost" className={secondary + ' h-8 text-xs'} onClick={startNewChat}>
+              <Plus size={14} />新对话
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className={secondary + ' h-8 text-xs'}
+            onClick={() => setHistoryOpen(true)}
+          >
+            <History size={14} />历史对话
+            {(brief?.recentSessions?.length ?? 0) > 0 && (
+              <span className="text-[11px] tabular-nums text-muted-foreground">{brief!.recentSessions.length}</span>
+            )}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className={secondary + ' h-8 text-xs'}
+            onClick={() => setProfileOpen(true)}
+          >
+            <BookUser size={14} />我的资料
           </Button>
         </div>
-      )}
+      </header>
 
-      {notice && !error && (
-        <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-card px-4 py-2.5 text-sm text-primary">
-          <CheckCircle2 size={16} />
-          <span className="privacy-mask tabular-nums">{notice}</span>
+      {/* 主体：未开聊时展示 0-Token 动态求职工作台；开聊后自然过渡为流式对话 + 业务卡片 */}
+      <div className="flex-1 space-y-5">
+        {!inConversation ? (
+          loading && !brief ? (
+            <p className="py-20 text-center text-sm text-muted-foreground">正在整理你的求职进展…</p>
+          ) : (
+            <div className="space-y-6 pt-1">
+              <div className="space-y-1">
+                <h2 className="text-xl font-semibold tracking-tight text-foreground">
+                  {brief?.greeting || '你好'}，
+                </h2>
+                <p className="text-sm text-muted-foreground">
+                  {brief?.headline || '有什么求职问题，直接告诉我即可。'}
+                </p>
+              </div>
+
+              {brief && !brief.aiConfigured && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs">
+                  <span className="text-muted-foreground">
+                    当前为本机 0-Key 模式：所有本地数据、简历与「我的资料」均正常可用；配置 AI 模型后可开启智能对话。
+                  </span>
+                  <Link href="/env-config" prefetch={false} className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline">
+                    前往配置模型 <ArrowUpRight size={13} />
+                  </Link>
+                </div>
+              )}
+
+              {/* 动态今日焦点卡（0 Token 本地确定性生成） */}
+              {(brief?.highlights ?? []).map((h, i) => (
+                <section key={i} className={card + ' flex flex-col gap-4 border-primary/20 p-5 sm:flex-row sm:items-center sm:justify-between'}>
+                  <div className="space-y-1">
+                    <h3 className="text-base font-semibold text-foreground">{h.title}</h3>
+                    <p className="text-sm leading-6 text-muted-foreground">{h.detail}</p>
+                  </div>
+                  <div className="shrink-0">
+                    {h.actionType === 'CHAT_PROMPT' && h.promptText ? (
+                      <Button size="sm" onClick={() => void sendMessage(h.promptText!, { label: h.title, sceneHint: 'RECOMMEND_JOBS' })}>
+                        {h.actionLabel} <ArrowUpRight size={14} />
+                      </Button>
+                    ) : (
+                      <Button size="sm" asChild>
+                        <Link href={h.href || '/explore'} prefetch={false}>
+                          {h.actionLabel} <ArrowUpRight size={14} />
+                        </Link>
+                      </Button>
+                    )}
+                  </div>
+                </section>
+              ))}
+
+              {/* 4 个高频自然意图快捷按钮 */}
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
+                {QUICK_SCENES.map(scene => (
+                  <button
+                    key={scene.label}
+                    type="button"
+                    onClick={() => void sendMessage(scene.prompt, { label: scene.label, sceneHint: scene.sceneHint })}
+                    className="flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-3 py-2.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/[0.04] hover:text-primary"
+                  >
+                    <MessageSquareText size={14} className="text-primary/80" />
+                    {scene.label}
+                  </button>
+                ))}
+              </div>
+
+              {/* 最近的求职进展（面试提醒 / 研判完待改简历 / 投递复盘） */}
+              {(brief?.recentProgress?.length ?? 0) > 0 && (
+                <section className="space-y-2.5">
+                  <h3 className="px-0.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+                    最近的求职进展
+                  </h3>
+                  <div className={card + ' divide-y divide-border/70 overflow-hidden'}>
+                    {(brief?.recentProgress ?? []).map((item, idx) => (
+                      <div key={idx} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                            {item.kind === 'TAILOR_PENDING'
+                              ? <FileEdit size={14} className="shrink-0 text-primary" />
+                              : <BriefcaseBusiness size={14} className="shrink-0 text-primary" />}
+                            <span className="privacy-mask truncate">
+                              {item.company}{item.title ? ` · ${item.title}` : ''}
+                            </span>
+                          </div>
+                          <p className="privacy-mask text-xs leading-5 text-muted-foreground">{item.summary}</p>
+                        </div>
+                        <div className="shrink-0">
+                          {item.actionType === 'CHAT_PROMPT' && item.promptText ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-8 text-xs text-primary hover:bg-primary/10"
+                              onClick={() => void sendMessage(item.promptText!, {
+                                label: `${item.company} · ${item.title}`,
+                                platform: item.platform || undefined,
+                                jobId: item.jobId || undefined,
+                                trackId: item.trackId || undefined,
+                                sceneHint: item.kind === 'TAILOR_PENDING' ? 'TAILOR_RESUME' : 'INTERVIEW_PREP',
+                              })}
+                            >
+                              {item.actionLabel} <ArrowUpRight size={13} />
+                            </Button>
+                          ) : (
+                            <Link
+                              href={item.href || '/resumes'}
+                              prefetch={false}
+                              className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-xs font-medium text-primary hover:bg-primary/10"
+                            >
+                              {item.actionLabel} <ArrowUpRight size={13} />
+                            </Link>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          )
+        ) : (
+          <div className="space-y-5 pb-10">
+            {messages.map(msg => (
+              <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : 'space-y-2'}>
+                {msg.role === 'user' ? (
+                  <div className="privacy-mask max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-sm leading-6 text-foreground shadow-2xs">
+                    {msg.content}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <ToolTraceRow traces={msg.traces} />
+                    {msg.content && (
+                      <div className={card + ' privacy-mask whitespace-pre-wrap break-words px-5 py-4 text-sm leading-7 text-foreground'}>
+                        {msg.content}
+                      </div>
+                    )}
+                    <AdvisorCardList
+                      cards={msg.cards}
+                      proposalsById={proposalsById}
+                      onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
+                      onReplyPrompt={prefix => {
+                        setDraft(prefix)
+                        inputRef.current?.focus()
+                      }}
+                      onProposalUpdated={updated => {
+                        setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
+                        void loadWorkbench()
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
+            ))}
+
+            {streaming && (
+              <div className="space-y-2">
+                <ToolTraceRow traces={streamTraces} />
+                <div className={card + ' px-5 py-4 text-sm leading-7 text-foreground'}>
+                  {streamText ? (
+                    <div className="privacy-mask whitespace-pre-wrap break-words">{streamText}</div>
+                  ) : (
+                    <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
+                      <Loader2 size={14} className="animate-spin text-primary" />
+                      正在查阅本机资料并思考回复…
+                    </span>
+                  )}
+                </div>
+                <AdvisorCardList
+                  cards={streamCards}
+                  proposalsById={proposalsById}
+                  onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
+                  onReplyPrompt={prefix => {
+                    setDraft(prefix)
+                    inputRef.current?.focus()
+                  }}
+                  onProposalUpdated={updated => {
+                    setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
+                    void loadWorkbench()
+                  }}
+                />
+              </div>
+            )}
+            <div ref={bottomRef} />
+          </div>
+        )}
+      </div>
+
+      {error && (
+        <div role="alert" className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-card px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+          <span>{error}</span>
+          <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
         </div>
       )}
 
-      {actions ? (
-        <div className="space-y-6">
-          <ManagementDrawer
-            {...actions}
-            panel={panel}
-            close={() => setPanel(null)}
-            activeFilter={activeFilter}
-            onToggleFilter={key => {
-              setSearchQuery('')
-              setActiveFilter(prev => prev === key ? null : key)
+      {/* 底部清爽输入栏 */}
+      <form
+        className={card + ' sticky bottom-3 mt-4 bg-card/95 p-3 shadow-md backdrop-blur-md'}
+        onSubmit={e => { e.preventDefault(); void sendMessage() }}
+      >
+        {context && (
+          <div className="mb-2 flex items-center gap-1.5">
+            <span className="privacy-mask inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-xs text-primary">
+              已关联：{context.label}
+              <button type="button" aria-label="移除关联上下文" onClick={() => setContext(null)}>
+                <X size={12} />
+              </button>
+            </span>
+          </div>
+        )}
+        <div className="flex items-end gap-2">
+          <textarea
+            ref={inputRef}
+            rows={2}
+            maxLength={2000}
+            aria-label="向择栖参谋提问"
+            placeholder="想解决什么求职问题？可以直接告诉我，例如「帮我挑 3 个最值得投的岗位」或「帮我改简历」…"
+            className="privacy-mask max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
+            value={draft}
+            onChange={e => setDraft(e.target.value)}
+            onKeyDown={e => {
+              if (isImeSafeEnter(e) && !e.shiftKey) {
+                e.preventDefault()
+                void sendMessage()
+              }
             }}
           />
-          <DossierPanel {...actions} />
-          <MemoryPanel
-            {...actions}
-            filteredEntries={filteredEntries}
-            filterLabel={filterLabel}
-            searchQuery={searchQuery}
-            searchOpen={searchOpen}
-            setSearchQuery={q => { setSearchQuery(q); setActiveFilter(null) }}
-            setSearchOpen={setSearchOpen}
-            clearFilter={() => { setSearchQuery(''); setActiveFilter(null) }}
-            activeFilter={activeFilter}
-          />
+          {streaming ? (
+            <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 gap-1.5 text-xs" onClick={cancelStreaming}>
+              <Square size={12} />停止
+            </Button>
+          ) : (
+            <Button type="submit" size="sm" className="h-9 shrink-0 gap-1.5 px-4 text-xs" disabled={!draft.trim()}>
+              <Send size={13} />发送
+            </Button>
+          )}
         </div>
-      ) : (
-        !error && <p className="py-24 text-center text-sm text-muted-foreground">正在读取职业资料…</p>
-      )}
+      </form>
 
-      {actions && transfer && (
-        <TransferDialog
-          {...actions}
-          importing={transfer === 'import'}
-          close={() => { setError(''); setTransfer(null) }}
-        />
-      )}
+      <ProfileDrawer
+        open={profileOpen}
+        onClose={() => setProfileOpen(false)}
+        onDataMutated={() => void loadWorkbench()}
+      />
 
-      <ConfirmDialog
-        open={!!prompt}
-        title={prompt?.title || ''}
-        description={prompt?.message}
-        tone={prompt?.tone ?? 'info'}
-        loading={busy}
-        confirmLabel="确认"
-        onClose={() => setPrompt(null)}
-        onConfirm={async () => { if (prompt) await save(prompt.change); setPrompt(null) }}
+      <AdvisorHistoryDrawer
+        open={historyOpen}
+        onClose={() => setHistoryOpen(false)}
+        sessions={brief?.recentSessions || []}
+        activeSessionId={sessionId}
+        dailyBudget={brief?.dailyTokenBudget ?? 200000}
+        todayTokens={brief?.todayAgentTokens ?? 0}
+        onSelectSession={id => void openSession(id)}
+        onNewChat={startNewChat}
+        onDeleteSession={deleteSession}
+        onBudgetUpdated={next => setBrief(prev => prev ? { ...prev, dailyTokenBudget: next } : prev)}
       />
     </div>
   )

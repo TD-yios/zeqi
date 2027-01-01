@@ -10,7 +10,7 @@ public final class CareerPrivacy {
     private static final Pattern SENSITIVE = Pattern.compile(
             "(?i)(?:api[ _-]?(?:key|secret)|cookie|authorization|bearer|password|token|密钥|口令|密码)[\"'\\s]*[:=：]"
             + "|\\bsk-[\\w-]{5,}|(?<![a-z])[a-z]:[\\\\/]|\\\\\\\\[^\\s\\\\]+\\\\|(?:^|\\s)/(?:home|Users|root|private|tmp|var|etc|opt)/");
-    static boolean unsafe(String value) {
+    public static boolean unsafe(String value) {
         return value!=null && (SENSITIVE.matcher(value).find() || DiagnosticLogSanitizer.containsCredentialsOrPath(value));
     }
 
@@ -20,7 +20,7 @@ public final class CareerPrivacy {
         return false;
     }
 
-    static String field(String value) {
+    public static String field(String value) {
         return value==null || unsafe(value) ? "" : ResumeSanitizer.sanitizeField(value).strip();
     }
 

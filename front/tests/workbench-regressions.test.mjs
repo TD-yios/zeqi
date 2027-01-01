@@ -57,7 +57,7 @@ describe('Workbench regressions in the embedded frontend', {
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname.startsWith('/api/')) {
-        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname.endsWith('/stream') && !url.pathname.startsWith('/api/agent/')) return route.fulfill({ status: 204 })
         if (url.pathname === '/api/config/disclaimer') {
           return route.fulfill({ json: { success: true, data: { accepted: true } } })
         }
@@ -204,6 +204,119 @@ describe('Workbench regressions in the embedded frontend', {
     await page.locator('.zeqi-menu-popover button', { hasText: itemName }).click()
   }
 
+  async function openResumeMoreTool(page, itemName) {
+    await page.getByRole('button', { name: '更多操作', exact: true }).click()
+    await page.getByRole('menuitem', { name: itemName }).click()
+  }
+
+  test('M4 择栖参谋 0-Key 工作台、流式对话业务卡片与提案确认撤回', async t => {
+    const brief = {
+      greeting: '上午好',
+      headline: '今天有 2 件事值得你关注',
+      aiConfigured: false,
+      hasMasterResume: true,
+      trackCount: 1,
+      recentJobCount: 8,
+      pendingMemoryCount: 0,
+      todayAgentTokens: 1200,
+      dailyTokenBudget: 200000,
+      highlights: [{
+        title: '今日新增 8 个符合求职方向的岗位',
+        detail: '其中 2 个评分靠前，建议先看高分岗位再决定是否定制简历。',
+        actionLabel: '帮我挑出最值得投的 3 个',
+        actionType: 'CHAT_PROMPT',
+        promptText: '帮我挑出最值得投的岗位',
+      }],
+      recentProgress: [{
+        kind: 'TAILOR_PENDING',
+        company: '青禾零售',
+        title: '电商运营主管',
+        summary: '已完成深度研判，可直接进入简历定制。',
+        actionLabel: '继续优化简历',
+        actionType: 'CHAT_PROMPT',
+        promptText: '帮我针对青禾零售定制简历',
+        platform: 'boss',
+        jobId: 101,
+      }],
+      recentSessions: [],
+    }
+    const proposalCalls = []
+    let proposalStatus = 'PENDING'
+    const sseBody = [
+      'event: tool\ndata: ' + JSON.stringify({ toolName: 'list_recommended_jobs', label: '筛选高分岗位', ok: true, elapsedMs: 12 }) + '\n\n',
+      'event: delta\ndata: ' + JSON.stringify({ text: '已结合你的履历筛出青禾零售，并生成定制草稿与经历记录建议。' }) + '\n\n',
+      'event: card\ndata: ' + JSON.stringify({
+        type: 'JOB_RECOMMENDATIONS',
+        payload: { items: [{ jobId: 101, platform: 'boss', platformLabel: 'Boss', title: '电商运营主管', company: '青禾零售', salary: '12-18K', location: '南宁', grade: '推荐', totalScore: 86, riskFlags: [] }] },
+      }) + '\n\n',
+      'event: card\ndata: ' + JSON.stringify({
+        type: 'TAILOR_CANDIDATE',
+        payload: { savedResumeId: 42, targetJobTitle: '电商运营主管', targetCompanyName: '青禾零售', changeSummary: '突出 8 人团队排班与大促复盘', followUpQuestions: [{ id: 'q1', question: '大促期间 GMV 增长了多少？' }] },
+      }) + '\n\n',
+      'event: card\ndata: ' + JSON.stringify({
+        type: 'MEMORY_PROPOSAL',
+        payload: {
+          proposalId: 'prop-1',
+          proposalType: 'SAVE_CAREER_FACT',
+          status: 'PENDING',
+          content: '统筹 8 人门店大促排班与复盘',
+          payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' },
+        },
+      }) + '\n\n',
+      'event: done\ndata: ' + JSON.stringify({
+        runId: 'run-1', sessionId: 'sess-1', messageId: 'msg-1', mode: 'NATIVE_TOOLS',
+        reply: '已结合你的履历筛出青禾零售，并生成定制草稿与经历记录建议。',
+        traces: [{ toolName: 'list_recommended_jobs', label: '筛选高分岗位', ok: true, elapsedMs: 12 }],
+        cards: [
+          { type: 'JOB_RECOMMENDATIONS', payload: { items: [{ jobId: 101, platform: 'boss', platformLabel: 'Boss', title: '电商运营主管', company: '青禾零售', salary: '12-18K', location: '南宁', grade: '推荐', totalScore: 86, riskFlags: [] }] } },
+          { type: 'TAILOR_CANDIDATE', payload: { savedResumeId: 42, targetJobTitle: '电商运营主管', targetCompanyName: '青禾零售', changeSummary: '突出 8 人团队排班与大促复盘', followUpQuestions: [{ id: 'q1', question: '大促期间 GMV 增长了多少？' }] } },
+          { type: 'MEMORY_PROPOSAL', payload: { proposalId: 'prop-1', proposalType: 'SAVE_CAREER_FACT', status: 'PENDING', content: '统筹 8 人门店大促排班与复盘', payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' } } },
+        ],
+        proposals: [{ id: 'prop-1', sessionId: 'sess-1', proposalType: 'SAVE_CAREER_FACT', status: 'PENDING', summary: '统筹 8 人门店大促排班与复盘', payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' } }],
+        tokensUsed: 980,
+      }) + '\n\n',
+    ].join('')
+    const page = await openPage(t, '/assistant', (path, req) => {
+      if (path === '/api/agent/workbench') return brief
+      if (path === '/api/career') return careerWorkspace()
+      if (path === '/api/agent/chat/stream') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: sseBody } }
+      }
+      if (path === '/api/agent/proposals/prop-1/confirm') {
+        proposalCalls.push(['confirm', req.headers()['x-zeqi-request']])
+        proposalStatus = 'APPLIED'
+        return { id: 'prop-1', sessionId: 'sess-1', proposalType: 'SAVE_CAREER_FACT', status: proposalStatus, summary: '统筹 8 人门店大促排班与复盘', payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' } }
+      }
+      if (path === '/api/agent/proposals/prop-1/undo') {
+        proposalCalls.push(['undo', req.headers()['x-zeqi-request']])
+        proposalStatus = 'UNDONE'
+        return { id: 'prop-1', sessionId: 'sess-1', proposalType: 'SAVE_CAREER_FACT', status: proposalStatus, summary: '统筹 8 人门店大促排班与复盘', payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' } }
+      }
+    })
+    const main = page.getByRole('main')
+    await main.getByText('今日新增 8 个符合求职方向的岗位').waitFor()
+    await main.getByText(/当前为本机 0-Key 模式/).waitFor()
+    await main.getByText('青禾零售 · 电商运营主管').waitFor()
+    // 点击快捷焦点按钮触发流式对话并渲染三类内联卡片
+    await main.getByRole('button', { name: /帮我挑出最值得投的 3 个/ }).click()
+    await main.getByText('筛选出的本地候选岗位').waitFor()
+    await main.getByText(/定制简历草稿已备好/).waitFor()
+    await main.getByText('统筹 8 人门店大促排班与复盘').waitFor()
+    // 确认记住并支持一键撤销
+    await main.getByRole('button', { name: '确认记住' }).click()
+    await main.getByText('已记住', { exact: true }).waitFor()
+    await main.getByRole('button', { name: '撤销', exact: true }).click()
+    await main.getByText('已撤销', { exact: true }).waitFor()
+    assert.deepEqual(proposalCalls, [['confirm', '1'], ['undo', '1']])
+    // 隐私模式遮蔽对话与卡片内容（含定制摘要与经历追问）
+    await page.keyboard.press('Alt+p')
+    await page.locator('html.privacy-mode').waitFor()
+    assert.equal(await main.getByText('统筹 8 人门店大促排班与复盘').evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await main.getByText('突出 8 人团队排班与大促复盘').evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await main.getByText(/大促期间 GMV 增长了多少/).evaluate(el => el.classList.contains('privacy-mask')), true)
+  })
+
   test('M3.5 职业档案只读展示求职意向、管理菜单打开历史恢复默认取消与隐私遮蔽', async t => {
     const data = careerWorkspace()
     const page = await openPage(t, '/assistant', path => {
@@ -211,6 +324,7 @@ describe('Workbench regressions in the embedded frontend', {
       if (path === '/api/career/dossier') return { __raw: true, response: { status: 400, json: { message: '请核对填写内容' } } }
     })
     const main = page.getByRole('main')
+    await main.getByRole('button', { name: '我的资料' }).click()
     await main.getByRole('link', { name: /前往求职意向/ }).waitFor()
     await main.getByText('8–12K').waitFor()
     await openManageMenuItem(main, page, '历史版本')
@@ -260,6 +374,7 @@ describe('Workbench regressions in the embedded frontend', {
       return { ok: true }
     })
     const main = page.getByRole('main')
+    await main.getByRole('button', { name: '我的资料' }).click()
     const button = name => main.getByRole('button', { name })
     // 未建档时直接零手填预览母版内容
     await main.getByText('专注社区门店与私域运营').waitFor()
@@ -471,7 +586,10 @@ describe('Workbench regressions in the embedded frontend', {
 
   test('both 0-Key resume actions explicitly disable AI', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(false))
-    await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()
+    await page.getByRole('tab', { name: /我的简历/ }).waitFor()
+    await page.getByText('简历正文预览').waitFor()
+    await openResumeMoreTool(page, '在线同步与体检')
+    await page.getByRole('button', { name: '返回简历正文' }).waitFor()
     const [compare] = await Promise.all([
       page.waitForRequest((request) => request.url().endsWith('/api/resumes/compare-online')),
       page.getByRole('button', { name: '开始一致性体检（0-Key）', exact: true }).click(),
@@ -719,7 +837,7 @@ describe('Workbench regressions in the embedded frontend', {
 
   test('holding Enter only opens the AI confirmation', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(true))
-    await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()
+    await openResumeMoreTool(page, '在线同步与体检')
     await page.getByRole('button', { name: '开始一致性体检（AI 增强）', exact: true }).focus()
     await page.keyboard.down('Enter')
     const dialog = page.getByRole('dialog', { name: '确认发起 AI 简历一致性体检？' })
@@ -881,7 +999,7 @@ describe('Workbench regressions in the embedded frontend', {
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname.startsWith('/api/')) {
-        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname.endsWith('/stream') && !url.pathname.startsWith('/api/agent/')) return route.fulfill({ status: 204 })
         if (url.pathname === '/api/config/disclaimer') {
           return route.fulfill({ json: { success: true, data: { accepted: true } } })
         }
@@ -982,7 +1100,7 @@ describe('Workbench regressions in the embedded frontend', {
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname.startsWith('/api/')) {
-        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname.endsWith('/stream') && !url.pathname.startsWith('/api/agent/')) return route.fulfill({ status: 204 })
         if (url.pathname === '/api/config/disclaimer') {
           return route.fulfill({ json: { success: true, data: { accepted: true } } })
         }
@@ -1043,7 +1161,7 @@ describe('Workbench regressions in the embedded frontend', {
     const serverPage = await serverContext.newPage()
     serverPage.setDefaultTimeout(10_000)
     await serverPage.goto(origin + '/resumes')
-    await serverPage.getByRole('tab', { name: '在线体检与首屏优化' }).click()
+    await openResumeMoreTool(serverPage, '在线同步与体检')
     await serverPage.getByRole('button', { name: '开始一致性体检（0-Key）', exact: true }).click()
     await serverPage.getByRole('heading', { name: '设置访问密码' }).waitFor()
     await serverPage.getByLabel('服务端初始化口令（一次性）').waitFor()
@@ -1057,7 +1175,7 @@ describe('Workbench regressions in the embedded frontend', {
       const url = new URL(request.url())
       if (url.origin !== origin) return route.abort()
       if (url.pathname.startsWith('/api/')) {
-        if (url.pathname.endsWith('/stream')) return route.fulfill({ status: 204 })
+        if (url.pathname.endsWith('/stream') && !url.pathname.startsWith('/api/agent/')) return route.fulfill({ status: 204 })
         if (url.pathname === '/api/config/disclaimer') {
           return route.fulfill({ json: { success: true, data: { accepted: true } } })
         }

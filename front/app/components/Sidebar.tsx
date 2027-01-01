@@ -27,6 +27,7 @@ import {
   Scale,
   Settings2,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   TrendingUp,
 } from 'lucide-react'
@@ -584,10 +585,10 @@ export default function Sidebar({
     },
     {
       href: '/assistant',
-      label: '职业档案',
-      icon: BookUser,
+      label: '择栖参谋',
+      icon: Sparkles,
       activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
-      iconColor: 'text-muted-foreground group-hover:text-foreground',
+      iconColor: 'text-primary/80 group-hover:text-primary',
       indicatorColor: 'bg-primary',
     },
     {

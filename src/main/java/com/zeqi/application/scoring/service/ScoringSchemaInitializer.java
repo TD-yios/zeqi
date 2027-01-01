@@ -885,6 +885,47 @@ public class ScoringSchemaInitializer {
                 )
                 """);
         stmt.executeUpdate("INSERT OR IGNORE INTO agent_user_state(id,updated_at) VALUES(1,datetime('now','localtime'))");
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS agent_chat_session (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    context_json TEXT NOT NULL DEFAULT '{}',
+                    message_count INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_agent_chat_session_updated ON agent_chat_session(updated_at DESC)");
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS agent_chat_message (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT NOT NULL,
+                    role TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    traces_json TEXT NOT NULL DEFAULT '[]',
+                    cards_json TEXT NOT NULL DEFAULT '[]',
+                    tier_used TEXT,
+                    model_used TEXT,
+                    created_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_agent_chat_message_session ON agent_chat_message(session_id, created_at ASC)");
+        stmt.executeUpdate("""
+                CREATE TABLE IF NOT EXISTS agent_action_proposal (
+                    id TEXT PRIMARY KEY,
+                    session_id TEXT,
+                    proposal_type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    payload_json TEXT NOT NULL DEFAULT '{}',
+                    status TEXT NOT NULL DEFAULT 'PENDING',
+                    applied_target_id TEXT,
+                    applied_snapshot_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """);
+        stmt.executeUpdate("CREATE INDEX IF NOT EXISTS idx_agent_proposal_session ON agent_action_proposal(session_id, created_at DESC)");
         ScoringWriteLock.LOCK.lock();
         try {
             // 建表早于配置和调度器初始化。不能为检查冻结状态反向构造依赖数据库的调度器。
