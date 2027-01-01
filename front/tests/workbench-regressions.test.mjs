@@ -1443,4 +1443,253 @@ describe('Workbench regressions in the embedded frontend', {
     await tailorDialog.waitFor({ state: 'hidden' })
     assert.equal(await resumePage.getByRole('tab', { name: /我的简历/ }).getAttribute('aria-selected'), 'true')
   })
+
+  test('M4-C 全站联动与一手情报闭环回归：Alt+K 全局抽屉、同容器保状态切岗防串、情报提案确认/重评/撤销与总开关门禁', async (t) => {
+    const baseBrief = (agentEnabled) => ({
+      greeting: '晚上好',
+      headline: '今天有 2 个高匹配岗位',
+      aiConfigured: true,
+      agentEnabled,
+      activeModelName: 'gpt-4o',
+      masterCount: 1,
+      tailoredCount: 0,
+      trackCount: 1,
+      activeMemoryCount: 1,
+      recentJobsCount: 2,
+      highScoreJobsCount: 2,
+      pendingProposalsCount: 0,
+      todayAgentTokens: 0,
+      dailyTokenBudget: 200000,
+      highlights: [],
+      recentProgress: [],
+      recentSessions: [],
+    })
+
+    // 1. 简历中心：开启参谋时仅在标题旁出现轻量「问参谋」，Alt+K 呼出/Esc 关闭全局抽屉；关闭总开关后隐藏触点且禁用 Alt+K
+    const resumeOnPage = await openPage(t, '/resumes', (endpoint) => {
+      if (endpoint === '/api/agent/workbench') return baseBrief(true)
+      if (endpoint === '/api/agent/sessions/by-context') return { found: false }
+      return resumeApi(true)(endpoint)
+    })
+    await resumeOnPage.getByText('简历正文预览').waitFor()
+    await resumeOnPage.getByRole('button', { name: '问参谋', exact: true }).waitFor()
+    await resumeOnPage.locator('h1').click()
+    await resumeOnPage.keyboard.press('Alt+k')
+    const globalDrawer = resumeOnPage.getByRole('dialog', { name: '择栖参谋快捷抽屉' })
+    await globalDrawer.waitFor()
+    await resumeOnPage.keyboard.press('Escape')
+    await globalDrawer.waitFor({ state: 'detached' })
+
+    const resumeOffPage = await openPage(t, '/resumes', (endpoint) => {
+      if (endpoint === '/api/agent/workbench') return baseBrief(false)
+      return resumeApi(true)(endpoint)
+    })
+    await resumeOffPage.getByText('简历正文预览').waitFor()
+    assert.equal(await resumeOffPage.getByRole('button', { name: '问参谋', exact: true }).count(), 0)
+    await resumeOffPage.locator('h1').click()
+    await resumeOffPage.keyboard.press('Alt+k')
+    await resumeOffPage.waitForTimeout(200)
+    assert.equal(await resumeOffPage.getByRole('dialog', { name: '择栖参谋快捷抽屉' }).count(), 0)
+
+    // 2. Boss 岗位详情抽屉：同容器切到参谋保留未保存笔记、情报提案确认（不自动重评）→ 手动重评 → 撤销、切到下一岗自动隔离上下文、在完整页继续接续草稿
+    const byContextScopes = []
+    const chatRequests = []
+    const proposalActions = []
+    const job101 = {
+      id: 101,
+      jobKey: 'jk_101',
+      jobName: '电商运营主管',
+      companyName: '青禾商业',
+      salary: '14-18K',
+      location: '杭州 · 余杭区',
+      experience: '3-5年',
+      degree: '本科',
+      jobDescription: '负责天猫旗舰店运营排班与大促增长。',
+      preScreen: { evalStage: 'PRE_SCREEN', totalScore: 86, grade: 'A', scoredCount: 8, totalDimensionCount: 10, dimensions: {} },
+    }
+    const job102 = {
+      id: 102,
+      jobKey: 'jk_102',
+      jobName: '直播运营主管',
+      companyName: '星海科技',
+      salary: '16-22K',
+      location: '杭州 · 滨江区',
+      experience: '3-5年',
+      degree: '本科',
+      jobDescription: '负责抖店自播团队排班与转化优化。',
+      preScreen: { evalStage: 'PRE_SCREEN', totalScore: 82, grade: 'A', scoredCount: 8, totalDimensionCount: 10, dimensions: {} },
+    }
+    const intelProposalPayload = {
+      proposalId: 'p-intel-1',
+      status: 'PENDING',
+      payload: {
+        platform: 'boss',
+        jobId: 101,
+        companyName: '青禾商业',
+        jobTitle: '电商运营主管',
+        sourceOriginLabel: 'HR 沟通截图 · 待本人确认',
+        items: [
+          { id: 'i1', label: '工作制度', fieldKey: 'workSchedule', value: '大小周', certainty: 'CONFIRMED', selected: true },
+          { id: 'i2', label: '年终奖金', fieldKey: 'annualBonusK', value: '通常约 2 个月，非明确保证', certainty: 'TYPICAL', selected: true },
+        ],
+      },
+    }
+
+    const bossCtx = await openContext(t, (endpoint, req) => {
+      const url = new URL(req.url())
+      if (endpoint === '/api/agent/workbench') return baseBrief(true)
+      if (endpoint === '/api/tracks') return { success: true, tracks: [{ id: 1, name: '运营方向' }] }
+      if (endpoint === '/api/agent/models') {
+        return {
+          followPrimary: true,
+          activeProviderId: 'p-1',
+          activeProviderName: '主力网关',
+          activeModel: 'gpt-4o',
+          activeSupportsVision: true,
+          providers: [{ id: 'p-1', name: '主力网关', primary: true, defaultModel: 'gpt-4o', models: ['gpt-4o'], supportsVision: true, visionModels: ['gpt-4o'] }],
+        }
+      }
+      if (endpoint === '/api/scoring/boss/recommendations') {
+        return { success: true, total: 2, page: 1, size: 20, items: [job101, job102] }
+      }
+      if (endpoint === '/api/scoring/boss/recommendations/101') return { success: true, item: job101 }
+      if (endpoint === '/api/scoring/boss/recommendations/102') return { success: true, item: job102 }
+      if (endpoint === '/api/scoring/boss/jobs/101/intel') {
+        return {
+          success: true,
+          bundle: {
+            platform: 'boss',
+            jobId: 101,
+            jobKey: 'jk_101',
+            companyName: '青禾商业',
+            jobName: '电商运营主管',
+            logs: [],
+            guidedQuestions: [],
+            history: [],
+            hasUnappliedIntel: false,
+            aiConfigured: true,
+          },
+        }
+      }
+      if (endpoint === '/api/scoring/boss/jobs/102/intel') {
+        return {
+          success: true,
+          bundle: {
+            platform: 'boss',
+            jobId: 102,
+            jobKey: 'jk_102',
+            companyName: '星海科技',
+            jobName: '直播运营主管',
+            logs: [],
+            guidedQuestions: [],
+            history: [],
+            hasUnappliedIntel: false,
+            aiConfigured: true,
+          },
+        }
+      }
+      if (endpoint === '/api/agent/sessions/by-context') {
+        byContextScopes.push(url.searchParams.get('scopeKey'))
+        return { found: false }
+      }
+      if (endpoint === '/api/agent/chat/stream' && req.method() === 'POST') {
+        chatRequests.push(req.postDataJSON())
+        const donePayload = {
+          runId: 'run-c2',
+          sessionId: 'sess-job-101',
+          messageId: 'msg-c2',
+          reply: '已从 HR 沟通内容中提炼 2 条关键条款，请你核对后再记入岗位档案。',
+          modelUsed: 'gpt-4o',
+          traces: [],
+          cards: [{ type: 'JOB_INTEL_PROPOSAL', payload: intelProposalPayload }],
+        }
+        return {
+          __raw: true,
+          response: {
+            status: 200,
+            headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+            body: `event: done\ndata: ${JSON.stringify(donePayload)}\n\n`,
+          },
+        }
+      }
+      if (endpoint === '/api/agent/proposals/p-intel-1/confirm' && req.method() === 'POST') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        proposalActions.push({ action: 'confirm', body: req.postDataJSON() })
+        return { id: 'p-intel-1', type: 'SAVE_JOB_INTEL', status: 'APPLIED', payload: intelProposalPayload.payload }
+      }
+      if (endpoint === '/api/agent/proposals/p-intel-1/reeval' && req.method() === 'POST') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        proposalActions.push({ action: 'reeval' })
+        return { queued: true, message: '已将该岗位加入重新评估队列。' }
+      }
+      if (endpoint === '/api/agent/proposals/p-intel-1/undo' && req.method() === 'POST') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        proposalActions.push({ action: 'undo' })
+        return { id: 'p-intel-1', type: 'SAVE_JOB_INTEL', status: 'UNDONE', payload: intelProposalPayload.payload }
+      }
+    })
+    await bossCtx.addInitScript(() => {
+      window.localStorage.setItem('zeqi:tour:commercial-workbench:v1', '1')
+    })
+    const bossPage = await bossCtx.newPage()
+    bossPage.setDefaultTimeout(10_000)
+    await bossPage.goto(origin + '/boss?tab=jobs')
+
+    await bossPage.getByText('电商运营主管').first().click()
+    const detailDrawer = bossPage.getByRole('dialog', { name: '岗位详情核对抽屉' })
+    await detailDrawer.waitFor()
+    // 切到「情报与谈薪」并输入一段未保存笔记，验证切入参谋后再返回 100% 不丢失
+    await detailDrawer.getByRole('button', { name: '情报与谈薪' }).click()
+    const intelTextarea = detailDrawer.getByPlaceholder(/粘贴平台 \/ 微信聊天记录/)
+    await intelTextarea.waitFor()
+    await intelTextarea.fill('未保存的面试追问草稿-8899')
+
+    await detailDrawer.getByRole('button', { name: '问参谋', exact: true }).click()
+    // 必须是同容器视图，绝不弹出第二个全局参谋抽屉
+    assert.equal(await bossPage.getByRole('dialog', { name: '择栖参谋快捷抽屉' }).count(), 0)
+    const advisorView = detailDrawer.getByLabel('岗位详情参谋视图')
+    await advisorView.waitFor()
+    await advisorView.getByText('青禾商业 · 电商运营主管').waitFor()
+    assert.equal(byContextScopes[0], 'job:boss:101')
+
+    // 发起一条咨询并触发一手情报提案卡 → 确认记入（绝不自动重评）→ 手动点重评 → 撤销
+    await advisorView.getByLabel('向择栖参谋提问').fill('HR 说大小周、年终一般 2 个月，帮我核对并记一下')
+    await advisorView.getByRole('button', { name: '发送', exact: true }).click()
+    await advisorView.getByText('发现 2 条值得记录的岗位信息').waitFor()
+    await advisorView.getByText('大小周', { exact: true }).waitFor()
+    await advisorView.getByText('通常情况', { exact: true }).waitFor()
+    assert.equal(chatRequests[0].platform, 'boss')
+    assert.equal(chatRequests[0].jobId, 101)
+    assert.equal(chatRequests[0].scopeKey, 'job:boss:101')
+
+    await advisorView.getByRole('button', { name: '确认记入岗位档案' }).click()
+    await advisorView.getByText('已入岗位档案').waitFor()
+    // 确认后仅发生了 confirm，绝不自动调用 reeval
+    assert.deepEqual(proposalActions.map(a => a.action), ['confirm'])
+    await advisorView.getByRole('button', { name: '重新评估这个岗位' }).click()
+    await advisorView.getByText('已将该岗位加入重新评估队列。').waitFor()
+    await advisorView.getByRole('button', { name: '撤销' }).click()
+    await advisorView.getByText('已撤销').waitFor()
+    assert.deepEqual(proposalActions.map(a => a.action), ['confirm', 'reeval', 'undo'])
+
+    // 返回岗位详情：此前未保存的笔记必须完好保留
+    await advisorView.getByRole('button', { name: '返回岗位详情' }).click()
+    await advisorView.waitFor({ state: 'detached' })
+    assert.equal(await detailDrawer.getByPlaceholder(/粘贴平台 \/ 微信聊天记录/).inputValue(), '未保存的面试追问草稿-8899')
+
+    // 切到下一条岗位（星海科技 · 直播运营主管）再点「问参谋」：必须隔离上下文，清掉青禾商业的历史消息
+    await detailDrawer.getByRole('button', { name: '下一条' }).click()
+    await detailDrawer.getByText('直播运营主管').first().waitFor()
+    await detailDrawer.getByRole('button', { name: '问参谋', exact: true }).click()
+    await advisorView.getByText('星海科技 · 直播运营主管').waitFor()
+    assert.equal(await advisorView.getByText('发现 2 条值得记录的岗位信息').count(), 0)
+    assert.equal(byContextScopes[1], 'job:boss:102')
+
+    // 输入未发草稿后点「在完整页继续」：自动跳到 /assistant 且完整保留草稿与关联上下文
+    await advisorView.getByLabel('向择栖参谋提问').fill('这家直播团队加班节奏如何？')
+    await advisorView.getByRole('button', { name: '在完整页继续' }).click()
+    await bossPage.waitForURL('**/assistant')
+    assert.equal(await bossPage.getByLabel('向择栖参谋提问').inputValue(), '这家直播团队加班节奏如何？')
+    await bossPage.getByText('已关联：星海科技 · 直播运营主管').waitFor()
+  })
 })

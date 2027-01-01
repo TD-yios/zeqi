@@ -90,10 +90,23 @@ public class AgentStore {
     }
 
     public SessionSummary ensureSession(String sessionId, String titleHint) {
+        return ensureSession(sessionId, titleHint, Map.of());
+    }
+
+    public SessionSummary ensureSession(String sessionId, String titleHint, Map<String, Object> context) {
         return write(() -> {
+            Map<String, Object> safeCtx = context != null ? context : Map.of();
             if (sessionId != null && !sessionId.isBlank()) {
                 var existing = findSession(sessionId);
-                if (existing != null) return existing;
+                if (existing != null) {
+                    if ((existing.context() == null || existing.context().isEmpty()) && !safeCtx.isEmpty()) {
+                        db.update("UPDATE agent_chat_session SET context_json=?,updated_at=? WHERE id=?",
+                                encode(safeCtx), now(), existing.id());
+                        return new SessionSummary(existing.id(), existing.title(), existing.messageCount(),
+                                existing.createdAt(), existing.updatedAt(), safeCtx);
+                    }
+                    return existing;
+                }
             }
             String id = (sessionId != null && !sessionId.isBlank()) ? sessionId.trim() : UUID.randomUUID().toString();
             String title = AgentEgressSanitizer.clip(
@@ -101,24 +114,52 @@ public class AgentStore {
             String at = now();
             db.update("""
                     INSERT INTO agent_chat_session(id,title,context_json,message_count,created_at,updated_at)
-                    VALUES (?,?,'{}',0,?,?)
-                    """, id, title, at, at);
-            return new SessionSummary(id, title, 0, at, at);
+                    VALUES (?,?,?,0,?,?)
+                    """, id, title, encode(safeCtx), at, at);
+            return new SessionSummary(id, title, 0, at, at, safeCtx);
         });
     }
 
     public SessionSummary findSession(String id) {
-        var rows = db.query("SELECT id,title,message_count,created_at,updated_at FROM agent_chat_session WHERE id=?",
-                (r, i) -> new SessionSummary(r.getString(1), r.getString(2), r.getInt(3), r.getString(4), r.getString(5)), id);
+        var rows = db.query("SELECT id,title,message_count,created_at,updated_at,context_json FROM agent_chat_session WHERE id=?",
+                (r, i) -> new SessionSummary(
+                        r.getString(1), r.getString(2), r.getInt(3), r.getString(4), r.getString(5),
+                        decode(r.getString(6), new TypeReference<>() {}, Map.of())
+                ), id);
         return rows.isEmpty() ? null : rows.getFirst();
+    }
+
+    /** 按业务归属键（如 job:boss:101 / resume:3 / company:xxx）找回最近一次同对象对话，避免切岗串上下文。 */
+    public SessionSummary findLatestSessionByScopeKey(String scopeKey) {
+        if (scopeKey == null || scopeKey.isBlank()) return null;
+        String target = scopeKey.trim();
+        return read(() -> {
+            List<SessionSummary> recent = db.query("""
+                    SELECT id,title,message_count,created_at,updated_at,context_json
+                    FROM agent_chat_session
+                    WHERE context_json IS NOT NULL AND context_json <> '{}'
+                    ORDER BY updated_at DESC LIMIT 80
+                    """, (r, i) -> new SessionSummary(
+                    r.getString(1), r.getString(2), r.getInt(3), r.getString(4), r.getString(5),
+                    decode(r.getString(6), new TypeReference<>() {}, Map.of())
+            ));
+            for (SessionSummary s : recent) {
+                if (s.context() != null && target.equals(String.valueOf(s.context().getOrDefault("scopeKey", "")))) {
+                    return s;
+                }
+            }
+            return null;
+        });
     }
 
     public List<SessionSummary> listSessions(int limit) {
         return read(() -> db.query("""
-                SELECT id,title,message_count,created_at,updated_at
+                SELECT id,title,message_count,created_at,updated_at,context_json
                 FROM agent_chat_session ORDER BY updated_at DESC LIMIT ?
-                """, (r, i) -> new SessionSummary(r.getString(1), r.getString(2), r.getInt(3), r.getString(4), r.getString(5)),
-                Math.max(1, Math.min(50, limit))));
+                """, (r, i) -> new SessionSummary(
+                r.getString(1), r.getString(2), r.getInt(3), r.getString(4), r.getString(5),
+                decode(r.getString(6), new TypeReference<>() {}, Map.of())
+        ), Math.max(1, Math.min(50, limit))));
     }
 
     public void deleteSession(String id) {

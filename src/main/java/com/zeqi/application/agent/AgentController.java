@@ -105,6 +105,21 @@ public class AgentController {
         return new SessionDetail(summary, store.listRecentMessages(id, 100), store.listProposalsForSession(id));
     }
 
+    /** 按归属上下文键（如 job:boss:101）找回同对象最近对话，实现同一岗位续聊、切换岗位自动开新话题。 */
+    @GetMapping("/sessions/by-context")
+    public Map<String, Object> findSessionByContext(@RequestParam("scopeKey") String scopeKey) {
+        SessionSummary summary = store.findLatestSessionByScopeKey(scopeKey);
+        if (summary == null) {
+            return Map.of("found", false);
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("found", true);
+        out.put("session", summary);
+        out.put("messages", store.listRecentMessages(summary.id(), 100));
+        out.put("proposals", store.listProposalsForSession(summary.id()));
+        return out;
+    }
+
     @DeleteMapping("/sessions/{id}")
     public Map<String, Object> deleteSession(@PathVariable String id) {
         store.deleteSession(id);
@@ -182,6 +197,12 @@ public class AgentController {
     @PostMapping("/proposals/{id}/undo")
     public ProposalDto undoProposal(@PathVariable String id) {
         return proposals.undo(id);
+    }
+
+    /** C2: 用户确认记入岗位一手情报后，主动点击「重新评估这个岗位」才触发异步增量重评排队。 */
+    @PostMapping("/proposals/{id}/reeval")
+    public Map<String, Object> reevalProposal(@PathVariable String id) {
+        return proposals.triggerReevalForAppliedIntel(id);
     }
 
     @PutMapping("/settings")

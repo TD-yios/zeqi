@@ -3,12 +3,13 @@
 import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import {
-  AlertTriangle, ArrowUpRight, BookmarkCheck, BriefcaseBusiness, Check,
-  FileEdit, PencilLine, RotateCcw, Send, Sparkles, Wand2,
+  AlertTriangle, ArrowUpRight, BookmarkCheck, BriefcaseBusiness, Building2, Check,
+  ClipboardList, FileEdit, Loader2, PencilLine, RefreshCw, RotateCcw, Send, ShieldAlert, TrendingUp, Wand2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { API_BASE } from '@/lib/api'
 import { AUTH_CSRF_HEADER, AUTH_CSRF_VALUE } from '@/lib/auth'
+import { getPlatformDescriptor } from '@/lib/platforms'
 import { type AgentCard, type ChatContextAttachment, type ProposalDto } from './advisor-types'
 import { card, input, secondary } from './career'
 
@@ -71,7 +72,8 @@ function JobRecommendationsCard({
       <div className="divide-y divide-border/70">
         {items.map((job, idx) => {
           const platform = job.platform || 'boss'
-          const href = job.jobId ? `/${platform}?jobId=${job.jobId}` : `/${platform}`
+          const routeBase = getPlatformDescriptor(platform).routePath
+          const href = job.jobId ? `${routeBase}?tab=jobs&jobId=${job.jobId}` : `${routeBase}?tab=jobs`
           const risks = Array.isArray(job.riskFlags) ? job.riskFlags.slice(0, 2) : []
           return (
             <div key={`${platform}-${job.jobId ?? idx}`} className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
@@ -483,6 +485,376 @@ function MemoryProposalCard({
   )
 }
 
+type IntelCandidateItem = {
+  id: string
+  label: string
+  fieldKey: string
+  value: string
+  certainty: 'CONFIRMED' | 'TYPICAL' | 'UNCERTAIN' | string
+  selected: boolean
+}
+
+const CERTAINTY_META: Record<string, { label: string; cls: string }> = {
+  CONFIRMED: { label: '明确', cls: 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300' },
+  TYPICAL: { label: '通常情况', cls: 'bg-amber-500/12 text-amber-700 dark:text-amber-300' },
+  UNCERTAIN: { label: '待核实', cls: 'bg-muted text-muted-foreground' },
+}
+
+function JobIntelProposalCard({
+  payload, liveProposal, onProposalUpdated,
+}: {
+  payload: Record<string, unknown>
+  liveProposal?: ProposalDto
+  onProposalUpdated: (updated: ProposalDto) => void
+}) {
+  const proposalId = String(payload.proposalId || liveProposal?.id || '')
+  const initialStatus = liveProposal?.status || String(payload.status || 'PENDING')
+  const inner = (liveProposal?.payload || (payload.payload as Record<string, unknown>) || {})
+  const company = String(inner.companyName || '')
+  const jobTitle = String(inner.jobTitle || '')
+  const sourceOriginLabel = String(inner.sourceOriginLabel || '一手沟通信息 · 待本人确认')
+  const conflictHint = String(inner.conflictHint || '')
+  const platform = String(inner.platform || 'boss')
+  const jobId = typeof inner.jobId === 'number' ? inner.jobId : null
+
+  const parseItems = (src: unknown): IntelCandidateItem[] => {
+    if (!Array.isArray(src)) return []
+    return src.map((raw, idx) => {
+      const m = (raw || {}) as Record<string, unknown>
+      return {
+        id: String(m.id || `intel-${idx + 1}`),
+        label: String(m.label || `关键信息 ${idx + 1}`),
+        fieldKey: String(m.fieldKey || 'otherTerms'),
+        value: String(m.value || ''),
+        certainty: String(m.certainty || 'CONFIRMED'),
+        selected: m.selected !== false,
+      }
+    }).filter(it => it.value.trim().length > 0)
+  }
+
+  const [status, setStatus] = useState(initialStatus)
+  const [editing, setEditing] = useState(false)
+  const [items, setItems] = useState<IntelCandidateItem[]>(() => parseItems(inner.items))
+  const [note, setNote] = useState(String(liveProposal?.summary || payload.content || inner.content || ''))
+  const [busy, setBusy] = useState(false)
+  const [reevalBusy, setReevalBusy] = useState(false)
+  const [reevalMsg, setReevalMsg] = useState('')
+  const [err, setErr] = useState('')
+
+  useEffect(() => {
+    if (!liveProposal) return
+    setStatus(liveProposal.status)
+    const lp = liveProposal.payload || {}
+    const parsed = parseItems(lp.items)
+    if (parsed.length > 0) setItems(parsed)
+    if (liveProposal.summary) setNote(liveProposal.summary)
+  }, [liveProposal])
+
+  const selectedCount = items.filter(it => it.selected).length
+
+  async function act(endpoint: 'confirm' | 'reject' | 'undo') {
+    if (!proposalId || busy) return
+    if (endpoint === 'confirm' && items.length > 0 && selectedCount === 0) {
+      setErr('请至少勾选一条要记入档案的岗位信息。')
+      return
+    }
+    setBusy(true); setErr('')
+    try {
+      const body = endpoint === 'confirm'
+        ? (items.length > 0 ? { items } : { content: note.trim() })
+        : {}
+      const res = await fetch(`${API_BASE}/api/agent/proposals/${proposalId}/${endpoint}`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify(body),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setErr(data.message || '操作失败，请稍后重试')
+        return
+      }
+      setStatus(data.status)
+      setEditing(false)
+      setReevalMsg('')
+      onProposalUpdated(data as ProposalDto)
+    } catch {
+      setErr('未能连接本机服务，请稍后重试')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function triggerReeval() {
+    if (!proposalId || reevalBusy) return
+    setReevalBusy(true); setErr(''); setReevalMsg('')
+    try {
+      const res = await fetch(`${API_BASE}/api/agent/proposals/${proposalId}/reeval`, {
+        method: 'POST',
+        headers: csrfHeaders,
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) {
+        setErr(data.message || '触发重新评估失败')
+        return
+      }
+      setReevalMsg(String(data.message || '已提交重新评估'))
+    } catch {
+      setErr('未能连接本机服务，请稍后重试')
+    } finally {
+      setReevalBusy(false)
+    }
+  }
+
+  return (
+    <div className={card + ' overflow-hidden border-primary/25 bg-card'}>
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-primary/[0.04] px-4 py-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-1.5 text-xs font-semibold text-primary">
+            <ClipboardList size={14} />
+            <span>
+              {items.length > 0 ? `发现 ${items.length} 条值得记录的岗位信息` : '发现值得记录的岗位一手情报'}
+            </span>
+          </div>
+          {(company || jobTitle) && (
+            <p className="privacy-mask mt-0.5 truncate text-xs font-medium text-foreground">
+              {company ? `${company} · ` : ''}{jobTitle}
+            </p>
+          )}
+        </div>
+        {status === 'APPLIED' && (
+          <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+            已入岗位档案
+          </span>
+        )}
+        {status === 'REJECTED' && (
+          <span className="text-[11px] text-muted-foreground">仅本次使用</span>
+        )}
+        {status === 'UNDONE' && (
+          <span className="text-[11px] text-muted-foreground">已撤销</span>
+        )}
+      </header>
+
+      <div className="space-y-2.5 px-4 py-3 text-xs">
+        {conflictHint && status === 'PENDING' && (
+          <div className="flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-3 py-2 text-[11.5px] text-amber-800 dark:text-amber-300">
+            <AlertTriangle size={13} className="mt-0.5 shrink-0" />
+            <span>{conflictHint}</span>
+          </div>
+        )}
+
+        {items.length > 0 ? (
+          <div className="space-y-1.5">
+            {items.map((it, idx) => {
+              const cert = CERTAINTY_META[it.certainty] || CERTAINTY_META.CONFIRMED
+              return (
+                <div
+                  key={it.id}
+                  className={`flex items-start gap-2 rounded-xl border px-3 py-2 ${
+                    it.selected ? 'border-border/80 bg-muted/25' : 'border-border/40 bg-muted/10 opacity-60'
+                  }`}
+                >
+                  {status === 'PENDING' && (
+                    <input
+                      type="checkbox"
+                      aria-label={`选择 ${it.label}`}
+                      checked={it.selected}
+                      onChange={e => {
+                        const checked = e.target.checked
+                        setItems(prev => prev.map((x, i) => i === idx ? { ...x, selected: checked } : x))
+                      }}
+                      className="mt-0.5 h-3.5 w-3.5 accent-primary cursor-pointer"
+                    />
+                  )}
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-foreground">{it.label}</span>
+                      <span className={`rounded px-1.5 py-0.2 text-[10px] font-medium ${cert.cls}`}>
+                        {cert.label}
+                      </span>
+                    </div>
+                    {editing && status === 'PENDING' ? (
+                      <input
+                        className={input + ' py-1 text-xs'}
+                        maxLength={160}
+                        value={it.value}
+                        onChange={e => {
+                          const v = e.target.value
+                          setItems(prev => prev.map((x, i) => i === idx ? { ...x, value: v } : x))
+                        }}
+                      />
+                    ) : (
+                      <p className="privacy-mask text-foreground/90 leading-5">{it.value}</p>
+                    )}
+                  </div>
+                </div>
+              )
+            })}
+          </div>
+        ) : editing && status === 'PENDING' ? (
+          <textarea
+            rows={3}
+            maxLength={1000}
+            className={input}
+            value={note}
+            onChange={e => setNote(e.target.value)}
+          />
+        ) : (
+          <p className="privacy-mask whitespace-pre-wrap leading-5 text-foreground">{note}</p>
+        )}
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+          <span>来源：{sourceOriginLabel}</span>
+          <span>仅写入该岗位档案，绝不自动覆盖长期记忆</span>
+        </div>
+
+        {err && <p role="alert" className="text-xs text-rose-700 dark:text-rose-400">{err}</p>}
+        {reevalMsg && (
+          <p role="status" className="rounded-lg bg-primary/10 px-3 py-1.5 text-xs text-primary">
+            {reevalMsg}
+          </p>
+        )}
+
+        {status === 'PENDING' && (
+          <div className="flex flex-wrap items-center gap-2 pt-1">
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 px-3 text-xs"
+              disabled={busy || (items.length > 0 ? selectedCount === 0 : !note.trim())}
+              onClick={() => void act('confirm')}
+            >
+              <Check size={13} />确认记入岗位档案
+            </Button>
+            <Button type="button" size="sm" variant="ghost" className={secondary + ' h-7 px-2.5 text-xs'} disabled={busy} onClick={() => setEditing(!editing)}>
+              <PencilLine size={12} />{editing ? '完成修改' : '修改'}
+            </Button>
+            <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs text-muted-foreground" disabled={busy} onClick={() => void act('reject')}>
+              仅本次使用
+            </Button>
+          </div>
+        )}
+
+        {status === 'APPLIED' && (
+          <div className="space-y-2 border-t border-border/60 pt-2">
+            <p className="text-[11.5px] leading-5 text-muted-foreground">
+              已记入该岗位一手情报（未自动消耗重评额度）。当前研判尚未计入这些新条款，可能影响实际时薪与优先级。
+            </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 px-3 text-xs gap-1"
+                  disabled={reevalBusy}
+                  onClick={() => void triggerReeval()}
+                >
+                  {reevalBusy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+                  重新评估这个岗位
+                </Button>
+                {jobId && (
+                  <Link
+                    href={`${getPlatformDescriptor(platform).routePath}?tab=jobs&jobId=${jobId}`}
+                    prefetch={false}
+                    className="inline-flex h-7 items-center gap-0.5 rounded-md px-2 text-xs text-primary hover:underline"
+                  >
+                    查看岗位档案 <ArrowUpRight size={12} />
+                  </Link>
+                )}
+              </div>
+              <Button type="button" size="sm" variant="ghost" className="h-7 px-2 text-xs text-muted-foreground hover:text-foreground" disabled={busy} onClick={() => void act('undo')}>
+                <RotateCcw size={12} />撤销
+              </Button>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+function CompanyBriefCard({ payload }: { payload: Record<string, unknown> }) {
+  const companyName = String(payload.companyName || '')
+  if (!companyName) return null
+  const hasCache = payload.hasCachedResearch === true
+  const cacheExpired = payload.cacheExpired === true
+  const redFlagCount = typeof payload.redFlagCount === 'number' ? payload.redFlagCount : 0
+  const redFlagTitles = Array.isArray(payload.redFlagTitles) ? (payload.redFlagTitles as string[]) : []
+  const localJobsCount = typeof payload.localJobsCount === 'number' ? payload.localJobsCount : 0
+  const exploreHref = String(payload.exploreHref || '/explore?tab=company')
+  const updatedAt = typeof payload.updatedAt === 'string' && payload.updatedAt ? payload.updatedAt.slice(0, 10) : ''
+
+  return (
+    <div className={card + ' overflow-hidden border-border/90 px-4 py-3 text-xs space-y-2'}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 font-semibold text-foreground min-w-0">
+          <Building2 size={14} className="shrink-0 text-primary" />
+          <span className="privacy-mask truncate">{companyName}</span>
+          <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground">
+            {hasCache ? (cacheExpired ? `背调缓存已过期 · ${updatedAt}` : `已有背调缓存 · ${updatedAt}`) : '暂无联网背调缓存'}
+          </span>
+        </div>
+        <Link href={exploreHref} prefetch={false} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
+          {hasCache ? '查看完整背调' : '去查这家公司'} <ArrowUpRight size={12} />
+        </Link>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
+        <span className="tabular-nums">本机在招岗位 {localJobsCount} 个</span>
+        {redFlagCount > 0 && (
+          <span className="inline-flex items-center gap-1 rounded bg-amber-500/12 px-1.5 py-0.5 font-medium text-amber-700 dark:text-amber-300 tabular-nums">
+            <ShieldAlert size={11} />风险线索 {redFlagCount} 条
+          </span>
+        )}
+        {payload.hasUserNotes === true && (
+          <span className="rounded bg-primary/10 px-1.5 py-0.5 text-primary">含人工备注</span>
+        )}
+      </div>
+      {redFlagTitles.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {redFlagTitles.map(t => (
+            <span key={t} className="privacy-mask rounded-md border border-amber-500/25 bg-amber-500/[0.06] px-2 py-0.5 text-[11px] text-amber-800 dark:text-amber-300">
+              {t}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function FunnelBriefCard({ payload }: { payload: Record<string, unknown> }) {
+  const delivered = Number(payload.delivered ?? 0)
+  const replied = Number(payload.replied ?? 0)
+  const interviewed = Number(payload.interviewed ?? 0)
+  const offers = Number(payload.offers ?? 0)
+  const offersHref = String(payload.offersHref || '/offers')
+  return (
+    <div className={card + ' overflow-hidden border-border/90 px-4 py-3 text-xs space-y-2.5'}>
+      <div className="flex items-center justify-between gap-2">
+        <span className="flex items-center gap-1.5 font-semibold text-foreground">
+          <TrendingUp size={14} className="text-primary" />
+          求职跟进漏斗快照
+        </span>
+        <Link href={offersHref} prefetch={false} className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline">
+          打开面试与 Offer <ArrowUpRight size={12} />
+        </Link>
+      </div>
+      <div className="grid grid-cols-4 gap-2 text-center">
+        {[
+          { label: '累计跟进', value: delivered },
+          { label: '收到回复', value: replied },
+          { label: '进入面试', value: interviewed },
+          { label: '收获 Offer', value: offers },
+        ].map(stat => (
+          <div key={stat.label} className="rounded-xl bg-muted/40 px-2 py-2">
+            <div className="text-base font-semibold tabular-nums text-foreground">{stat.value}</div>
+            <div className="text-[10.5px] text-muted-foreground">{stat.label}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}
+
 function UiHandoffCard({ payload }: { payload: Record<string, unknown> }) {
   const company = String(payload.company || '')
   const title = String(payload.jobTitle || '目标岗位')
@@ -536,6 +908,23 @@ export function AdvisorCardList({
               onProposalUpdated={onProposalUpdated}
             />
           )
+        }
+        if (c.type === 'JOB_INTEL_PROPOSAL') {
+          const pid = String(c.payload.proposalId || '')
+          return (
+            <JobIntelProposalCard
+              key={`intel-${pid || idx}`}
+              payload={c.payload}
+              liveProposal={pid ? proposalsById[pid] : undefined}
+              onProposalUpdated={onProposalUpdated}
+            />
+          )
+        }
+        if (c.type === 'COMPANY_BRIEF') {
+          return <CompanyBriefCard key={`company-${idx}`} payload={c.payload} />
+        }
+        if (c.type === 'FUNNEL_BRIEF') {
+          return <FunnelBriefCard key={`funnel-${idx}`} payload={c.payload} />
         }
         if (c.type === 'UI_HANDOFF') {
           return <UiHandoffCard key={`handoff-${idx}`} payload={c.payload} />

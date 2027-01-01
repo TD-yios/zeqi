@@ -166,6 +166,19 @@ const WORK_SCHEDULES = [
   { value: "996", label: "单休 / 996（约 63h/周）" },
 ] as const
 
+const WORK_SCHEDULE_SHORT_LABELS: Record<string, string> = {
+  "965": "双休 965",
+  FLEXIBLE: "弹性双休",
+  "995": "双休加班 995",
+  BIG_SMALL: "大小周",
+  "996": "单休 / 996",
+}
+
+function formatWorkScheduleChip(raw?: string | null): string {
+  const code = (raw || "").trim().toUpperCase()
+  return WORK_SCHEDULE_SHORT_LABELS[code] || (raw || "").trim()
+}
+
 const MAX_INTEL_IMAGES = 6
 const MAX_RECOGNIZED_IMAGES = 4
 
@@ -1193,7 +1206,7 @@ export default function JobIntelPanel({
                     )}
                     {item.structuredFacts.workSchedule && (
                       <span className="rounded-md bg-sky-500/10 text-sky-800 dark:text-sky-300 px-2 py-0.5">
-                        作息：{item.structuredFacts.workSchedule}
+                        作息：{formatWorkScheduleChip(item.structuredFacts.workSchedule)}
                       </span>
                     )}
                     {item.structuredFacts.probationDiscountPct != null && (

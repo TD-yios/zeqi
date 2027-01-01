@@ -51,8 +51,13 @@ public final class AgentModels {
             String title,
             int messageCount,
             String createdAt,
-            String updatedAt
-    ) {}
+            String updatedAt,
+            Map<String, Object> context
+    ) {
+        public SessionSummary(String id, String title, int messageCount, String createdAt, String updatedAt) {
+            this(id, title, messageCount, createdAt, updatedAt, Map.of());
+        }
+    }
 
     public record ChatMessageDto(
             String id,
@@ -111,18 +116,28 @@ public final class AgentModels {
             Long workspaceId,
             String expectedUpdatedAt,
             String questionId,
-            List<ChatAttachmentInput> attachments
+            List<ChatAttachmentInput> attachments,
+            String companyName,
+            String scopeKey
     ) {
         public ChatRequest(String sessionId, String message, String sceneHint,
                            String platform, Long jobId, Long trackId, Long resumeId) {
-            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId, null, null, null, null);
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId, null, null, null, null, null, null);
         }
 
         public ChatRequest(String sessionId, String message, String sceneHint,
                            String platform, Long jobId, Long trackId, Long resumeId,
                            Long workspaceId, String expectedUpdatedAt, String questionId) {
             this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
-                    workspaceId, expectedUpdatedAt, questionId, null);
+                    workspaceId, expectedUpdatedAt, questionId, null, null, null);
+        }
+
+        public ChatRequest(String sessionId, String message, String sceneHint,
+                           String platform, Long jobId, Long trackId, Long resumeId,
+                           Long workspaceId, String expectedUpdatedAt, String questionId,
+                           List<ChatAttachmentInput> attachments) {
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
+                    workspaceId, expectedUpdatedAt, questionId, attachments, null, null);
         }
     }
 

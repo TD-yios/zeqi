@@ -45,6 +45,7 @@ import {
   SINGLE_DELIVER_FINISHED_EVENT,
   useSingleDeliver,
 } from '@/app/components/SingleDeliverProvider'
+import { useAdvisorSession } from '@/app/assistant/AdvisorSessionProvider'
 import {
   FloatingTabBar,
   FloatingTopBar,
@@ -123,6 +124,7 @@ export default function ResumesCenterPage() {
   const replaceFileInputRef = useRef<HTMLInputElement>(null)
   const imageInputRef = useRef<HTMLInputElement>(null)
   const { startBossDeliver } = useSingleDeliver()
+  const { advisorEnabled, openDrawer: openAdvisorDrawer } = useAdvisorSession()
 
   const [printContactOpen, setPrintContactOpen] = useState(false)
   const [savedPrintContactRaw] = useLocalStorageValue(LOCAL_PRINT_CONTACT_STORAGE_KEY)
@@ -1702,6 +1704,59 @@ export default function ResumesCenterPage() {
                 <span className="rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 px-1.5 py-0.5 text-[10.5px] font-medium">
                   未保存修改
                 </span>
+              )}
+              {advisorEnabled && selectedResume?.id && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const isTailored = selectedResume.resumeKind === 'TAILORED'
+                    const rTitle = selectedResume.title || selectedResume.fileName || '当前简历'
+                    const targetLabel = isTailored && (selectedResume.targetCompanyName || selectedResume.targetJobTitle)
+                      ? `${selectedResume.targetCompanyName || ''} · ${selectedResume.targetJobTitle || rTitle}`.replace(/^ · | · $/g, '')
+                      : `简历 · ${rTitle}`
+                    openAdvisorDrawer({
+                      label: targetLabel,
+                      subtitle: isTailored ? '岗位定制简历稿' : '当前母版简历',
+                      resumeId: selectedResume.id,
+                      platform: isTailored ? selectedResume.targetPlatform || undefined : undefined,
+                      jobId: isTailored && selectedResume.targetJobId ? selectedResume.targetJobId : undefined,
+                      trackId: isTailored && selectedResume.targetTrackId ? selectedResume.targetTrackId : undefined,
+                      companyName: isTailored ? selectedResume.targetCompanyName || undefined : undefined,
+                      scopeKey: isTailored && selectedResume.targetPlatform && selectedResume.targetJobId
+                        ? `job:${selectedResume.targetPlatform}:${selectedResume.targetJobId}`
+                        : `resume:${selectedResume.id}`,
+                      quickPrompts: isTailored
+                        ? [
+                            {
+                              label: '检查这份定制稿和目标岗位还差哪些亮点',
+                              prompt: `请基于我的真实经历审阅这份面向「${selectedResume.targetJobTitle || rTitle}」的定制简历，指出还能补充或精炼的 2~3 处重点（绝不编造经历）。`,
+                              sceneHint: 'TAILOR_RESUME',
+                            },
+                            {
+                              label: '围绕这份简历准备可能被追问的面试问题',
+                              prompt: '请结合这份定制简历里的项目与数据表述，帮我预测面试官最可能深挖的 4 个追问及回答要点。',
+                              sceneHint: 'INTERVIEW_PREP',
+                            },
+                          ]
+                        : [
+                            {
+                              label: '帮我诊断这份简历最值得先改的 3 处重点',
+                              prompt: `请阅读我的简历「${rTitle}」，从招聘方初筛视角指出最值得优先优化的 3 个表达重点（仅基于真实经历，不编造数据）。`,
+                              sceneHint: 'TAILOR_RESUME',
+                            },
+                            {
+                              label: '结合这份简历帮我挑最匹配的本地岗位',
+                              prompt: `请结合我当前关联的简历「${rTitle}」，从本地岗位库里挑出最匹配的前 3 个岗位并说明匹配依据。`,
+                              sceneHint: 'RECOMMEND_JOBS',
+                            },
+                          ],
+                    })
+                  }}
+                  className="ml-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-primary/90 hover:bg-primary/10 hover:text-primary transition-colors cursor-pointer"
+                >
+                  <Sparkles className="h-3 w-3" />
+                  <span>问参谋</span>
+                </button>
               )}
             </CardTitle>
             <div className="flex flex-wrap items-center gap-1.5">

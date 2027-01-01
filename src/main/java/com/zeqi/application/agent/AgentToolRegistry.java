@@ -3,10 +3,14 @@ package com.zeqi.application.agent;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.career.AgentCoreContextProvider;
 import com.zeqi.application.career.CareerFactSelectorService;
+import com.zeqi.application.scoring.dto.M3DecisionModels;
 import com.zeqi.application.scoring.dto.ResumeModels;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.UserResumeEntity;
+import com.zeqi.application.scoring.service.CompanyResearchService;
+import com.zeqi.application.scoring.service.JobFeedbackService;
+import com.zeqi.application.scoring.service.JobIntelService;
 import com.zeqi.application.scoring.service.JobTrackService;
 import com.zeqi.application.scoring.service.ResumeTailorService;
 import com.zeqi.application.scoring.service.UserResumeService;
@@ -34,11 +38,15 @@ public class AgentToolRegistry {
 
     public static final String TOOL_LIST_JOBS = "list_recommended_jobs";
     public static final String TOOL_GET_JOB_DETAIL = "get_job_detail";
+    public static final String TOOL_COMPANY_RESEARCH = "get_company_research";
+    public static final String TOOL_INTERVIEW_BRIEF = "prepare_interview_brief";
+    public static final String TOOL_FUNNEL_REVIEW = "get_funnel_review";
     public static final String TOOL_GET_RESUME_AND_FACTS = "get_resume_and_facts";
     public static final String TOOL_LIST_TRACKS_STATUS = "list_tracks_and_status";
     public static final String TOOL_MARKET_INSIGHTS = "get_market_insights";
     public static final String TOOL_TAILOR_RESUME = "tailor_resume_for_job";
     public static final String TOOL_PROPOSE_MEMORY = "propose_career_memory";
+    public static final String TOOL_PROPOSE_JOB_INTEL = "propose_job_intel";
     public static final String TOOL_OPEN_DELIVER_CONFIRM = "open_deliver_confirm";
 
     public record ToolSpec(String name, String label, AuthLevel authLevel, String description, JSONObject parametersSchema) {}
@@ -72,6 +80,10 @@ public class AgentToolRegistry {
     private final CareerFactSelectorService factSelector;
     private final AgentCoreContextProvider careerContext;
     private final AgentProposalService proposalService;
+    private CompanyResearchService companyResearchService;
+    private JobIntelService jobIntelService;
+    private JobFeedbackService jobFeedbackService;
+    private AgentStore agentStore;
 
     private final Map<String, ToolSpec> specs = new LinkedHashMap<>();
 
@@ -97,6 +109,26 @@ public class AgentToolRegistry {
         registerSpecs();
     }
 
+    @Autowired(required = false)
+    public void setCompanyResearchService(CompanyResearchService companyResearchService) {
+        this.companyResearchService = companyResearchService;
+    }
+
+    @Autowired(required = false)
+    public void setJobIntelService(JobIntelService jobIntelService) {
+        this.jobIntelService = jobIntelService;
+    }
+
+    @Autowired(required = false)
+    public void setJobFeedbackService(JobFeedbackService jobFeedbackService) {
+        this.jobFeedbackService = jobFeedbackService;
+    }
+
+    @Autowired(required = false)
+    public void setAgentStore(AgentStore agentStore) {
+        this.agentStore = agentStore;
+    }
+
     private void registerSpecs() {
         register(TOOL_LIST_JOBS, "检索本地岗位库", AuthLevel.L1_AUTO_READ,
                 "按评分或时间检索用户本机已采集的岗位列表，用于推荐最值得投递的岗位或筛选方向。",
@@ -113,6 +145,28 @@ public class AgentToolRegistry {
                         "platform", prop("string", "平台代码，如 boss"),
                         "jobId", prop("integer", "岗位 ID"),
                         "jobRef", prop("string", "可选 jobRef，如 boss:123")
+                )));
+        register(TOOL_COMPANY_RESEARCH, "查询公司背调缓存与本地岗位足迹", AuthLevel.L1_AUTO_READ,
+                "只读查询本机已缓存的公司背调证据、风险红旗、人工备注、该岗位已有一手情报及该公司在本机各平台的在招岗位。绝不自动触发外部联网搜索；若无缓存必须诚实告知缺少依据。",
+                schema(Map.of(
+                        "companyName", prop("string", "公司名称（可选；若已绑定岗位会自动取该岗公司名）"),
+                        "platform", prop("string", "平台代码，如 boss（可选）"),
+                        "jobId", prop("integer", "本地岗位 ID（可选）"),
+                        "industry", prop("string", "行业提示（可选）"),
+                        "city", prop("string", "城市提示（可选）")
+                )));
+        register(TOOL_INTERVIEW_BRIEF, "整理岗位面试准备资料", AuthLevel.L1_AUTO_READ,
+                "聚合目标岗位 JD、已有未过期的 Stage 2 面试攻略缓存、用户脱敏原始简历、最相关的已确认补充经历与该岗位一手情报，用于生成贴合真实经历的面试追问、证据缺口与反问清单。",
+                schema(Map.of(
+                        "platform", prop("string", "平台代码，如 boss（可选，默认使用当前关联岗位）"),
+                        "jobId", prop("integer", "本地岗位 ID（可选，默认使用当前关联岗位）"),
+                        "trackId", prop("integer", "求职方向 ID（可选）")
+                )));
+        register(TOOL_FUNNEL_REVIEW, "汇总四阶段求职复盘数据", AuthLevel.L1_AUTO_READ,
+                "严格区分「找岗筛选（用户主动忽略/拉黑原因）」「投递与沉默」「沟通推进」「面试与简历版本观察」四段本地数据，绝不把用户主动忽略混同为企业拒绝。",
+                schema(Map.of(
+                        "trackId", prop("integer", "求职方向 ID（可选）"),
+                        "days", prop("integer", "统计天数，默认 30")
                 )));
         register(TOOL_GET_RESUME_AND_FACTS, "读取脱敏简历与已确认经历", AuthLevel.L1_AUTO_READ,
                 "读取用户当前活跃原始简历（强制脱敏）及相关的已确认职业经历素材与职业画像。",
@@ -150,6 +204,16 @@ public class AgentToolRegistry {
                         "content", prop("string", "客观还原用户原话的真实事实或偏好，绝不夸大或编造（不超过 300 字）"),
                         "experienceAnchor", prop("string", "所属公司或职位（可选，仅真实经历填写）"),
                         "reuseScope", prop("string", "ALL_RELATED | TRACK_ONLY | PERSONAL_ONLY，默认 ALL_RELATED")
+                )));
+        register(TOOL_PROPOSE_JOB_INTEL, "提议记入岗位一手情报", AuthLevel.L2_EXPLICIT_WRITE,
+                "当用户在具体岗位对话中透露了来自 HR 沟通、面试官反馈或 Offer 条款的一手事实（如大小周、试用期折薪、年终月数、汇报对象、团队人数等）时调用。仅生成待用户逐项确认的提案卡片，绝不静默入库或自动重评。",
+                schema(Map.of(
+                        "platform", prop("string", "平台代码，如 boss（可选，默认当前绑定岗位）"),
+                        "jobId", prop("integer", "本地岗位 ID（可选，默认当前绑定岗位）"),
+                        "sourceType", prop("string", "HR_CHAT | INTERVIEW_ROUND_1 | INTERVIEW_ROUND_2 | INTERVIEW_HR | OFFER_TERMS | USER_INVESTIGATION"),
+                        "title", prop("string", "简短标题，如 HR 沟通薪资与作息"),
+                        "summary", prop("string", "客观精炼总结，不超过 260 字"),
+                        "items", prop("array", "逐条结构化候选事实数组，每项含 {label, fieldKey, value, certainty: CONFIRMED|TYPICAL|UNCERTAIN}")
                 )));
         register(TOOL_OPEN_DELIVER_CONFIRM, "拉起人工投递确认", AuthLevel.L3_UI_HANDOFF,
                 "当用户明确表示准备投递某个本地岗位时，仅返回前端拉起人工确认弹窗的卡片，绝不自动发送消息。",
@@ -213,11 +277,15 @@ public class AgentToolRegistry {
             return switch (toolName) {
                 case TOOL_LIST_JOBS -> runListJobs(safeArgs, ctxReq);
                 case TOOL_GET_JOB_DETAIL -> runGetJobDetail(safeArgs, ctxReq);
+                case TOOL_COMPANY_RESEARCH -> runCompanyResearch(safeArgs, ctxReq);
+                case TOOL_INTERVIEW_BRIEF -> runInterviewBrief(safeArgs, ctxReq);
+                case TOOL_FUNNEL_REVIEW -> runFunnelReview(safeArgs, ctxReq);
                 case TOOL_GET_RESUME_AND_FACTS -> runGetResumeAndFacts(safeArgs, ctxReq);
                 case TOOL_LIST_TRACKS_STATUS -> runListTracksAndStatus();
                 case TOOL_MARKET_INSIGHTS -> runMarketInsights(safeArgs);
                 case TOOL_TAILOR_RESUME -> runTailorResume(safeArgs, ctxReq);
                 case TOOL_PROPOSE_MEMORY -> runProposeMemory(sessionId, safeArgs, ctxReq);
+                case TOOL_PROPOSE_JOB_INTEL -> runProposeJobIntel(sessionId, safeArgs, ctxReq);
                 case TOOL_OPEN_DELIVER_CONFIRM -> runOpenDeliverConfirm(safeArgs, ctxReq);
                 default -> new ToolOutcome(false, "{\"error\":\"未知工具\"}", List.of(), "未知工具");
             };
@@ -279,6 +347,410 @@ public class AgentToolRegistry {
         Map<String, Object> detail = toolFacade.getJobDetail(jobRef, platform, jobId, null, trackId, INTERNAL_READ_CTX);
         String sanitized = AgentEgressSanitizer.wrapUntrustedData("岗位详情与背调", json.writeValueAsString(detail));
         return new ToolOutcome(true, sanitized, List.of(), null);
+    }
+
+    private ToolOutcome runCompanyResearch(JSONObject args, ChatRequest ctxReq) throws Exception {
+        Long pinnedJobId = ctxReq != null && ctxReq.jobId() != null && ctxReq.jobId() > 0 ? ctxReq.jobId() : null;
+        String platform = pinnedJobId != null
+                ? preferUserStr(ctxReq.platform(), args, "platform")
+                : optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
+        Long jobId = preferUserLong(pinnedJobId, args, "jobId");
+        String companyName = preferUserStr(ctxReq != null ? ctxReq.companyName() : null, args, "companyName");
+        String industry = optStr(args, "industry", "");
+        String city = optStr(args, "city", "");
+        String jobKey = null;
+
+        // 优先从当前绑定岗位提取准确的公司名、行业、城市和 jobKey，避免按模糊名称串查子公司
+        if (toolFacade != null && jobId != null && jobId > 0) {
+            try {
+                Map<String, Object> det = toolFacade.getJobDetail(null, platform, jobId, null,
+                        ctxReq != null ? ctxReq.trackId() : null, INTERNAL_READ_CTX);
+                if (det.get("job") instanceof Map<?, ?> j) {
+                    if (companyName == null || companyName.isBlank()) {
+                        companyName = Objects.toString(j.get("company"), "").trim();
+                    }
+                    if (industry == null || industry.isBlank()) {
+                        industry = Objects.toString(j.get("industry"), "").trim();
+                    }
+                    if (city == null || city.isBlank()) {
+                        city = Objects.toString(j.get("location"), "").trim();
+                    }
+                }
+                if (det.get("jobRef") instanceof String ref && ref.contains(":")) {
+                    // jobRef 形如 boss:id:101 或 boss:key:...
+                    jobKey = Objects.toString(det.get("jobKey"), null);
+                }
+            } catch (Exception ignored) {}
+        }
+
+        if (companyName == null || companyName.isBlank()) {
+            return new ToolOutcome(false, "{\"error\":\"请先指明要查询的公司名称或关联一个本地岗位\"}", List.of(), "缺少公司名称");
+        }
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("companyName", companyName);
+        boolean hasCachedResearch = false;
+        boolean cacheExpired = false;
+        String updatedAt = null;
+        List<Map<String, Object>> redFlagSummary = new ArrayList<>();
+        boolean hasUserNotes = false;
+
+        if (companyResearchService != null) {
+            try {
+                CompanyResearchService.CachedCompanyResearch cached =
+                        companyResearchService.getCachedCompanyResearch(companyName, industry, city);
+                hasCachedResearch = cached.hasCachedResearch();
+                cacheExpired = cached.cacheExpired();
+                updatedAt = cached.updatedAt() != null ? cached.updatedAt().toString() : null;
+                hasUserNotes = cached.userNotes() != null && !cached.userNotes().isBlank();
+
+                Map<String, Object> cacheBlock = new LinkedHashMap<>();
+                cacheBlock.put("hasCachedResearch", hasCachedResearch);
+                cacheBlock.put("cacheExpired", cacheExpired);
+                cacheBlock.put("updatedAt", updatedAt);
+                if (cached.snapshot() != null) {
+                    Map<String, Object> snap = new LinkedHashMap<>();
+                    snap.put("legalEntityName", cached.snapshot().getLegalEntityName());
+                    snap.put("businessSummary", cached.snapshot().getBusinessSummary());
+                    snap.put("industry", cached.snapshot().getIndustry());
+                    snap.put("fundingAndScale", cached.snapshot().getFundingAndScale());
+                    snap.put("reputationSummary", cached.snapshot().getReputationSummary());
+                    cacheBlock.put("snapshot", snap);
+                }
+                if (cached.evidences() != null && !cached.evidences().isEmpty()) {
+                    cacheBlock.put("evidences", cached.evidences().stream().limit(6).map(ev -> Map.of(
+                            "sourceName", Objects.toString(ev.getSourceName(), ""),
+                            "verified", ev.isVerified(),
+                            "title", Objects.toString(ev.getTitle(), ""),
+                            "snippet", AgentEgressSanitizer.clip(Objects.toString(ev.getSnippet(), ""), 180)
+                    )).toList());
+                }
+                if (cached.redFlags() != null && !cached.redFlags().isEmpty()) {
+                    for (var rf : cached.redFlags()) {
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("severity", Objects.toString(rf.getSeverity(), "MEDIUM"));
+                        item.put("title", Objects.toString(rf.getTitle(), ""));
+                        item.put("detail", AgentEgressSanitizer.clip(Objects.toString(rf.getDetail(), ""), 180));
+                        redFlagSummary.add(item);
+                    }
+                    cacheBlock.put("redFlags", redFlagSummary);
+                }
+                if (hasUserNotes) {
+                    cacheBlock.put("userNotes", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(cached.userNotes()), 400));
+                }
+                out.put("cachedResearch", cacheBlock);
+            } catch (Exception e) {
+                out.put("cachedResearchNotice", "暂未查到该公司的背调缓存");
+            }
+        }
+
+        // 统计本机 7 平台同社在招岗位（严格按主体规范名比对，不把同名不同主体或泛词混在一起）
+        List<Map<String, Object>> localJobs = new ArrayList<>();
+        if (toolFacade != null) {
+            try {
+                String canonicalTarget = CompanyResearchService.canonicalEntityNameForCacheShare(companyName);
+                Map<String, Object> res = toolFacade.listJobs(null, "all", null, "ACTIVE", companyName, null, "score", 15, 0);
+                if (res.get("items") instanceof List<?> list) {
+                    for (Object o : list) {
+                        if (!(o instanceof Map<?, ?> m)) continue;
+                        String itemCompany = Objects.toString(m.get("company"), "").trim();
+                        if (itemCompany.isEmpty()) continue;
+                        String canonicalItem = CompanyResearchService.canonicalEntityNameForCacheShare(itemCompany);
+                        boolean exactMatch = itemCompany.equalsIgnoreCase(companyName)
+                                || (!canonicalTarget.isEmpty() && canonicalTarget.equals(canonicalItem));
+                        if (!exactMatch) continue;
+                        Map<String, Object> row = new LinkedHashMap<>();
+                        row.put("platform", m.get("platform"));
+                        row.put("platformLabel", m.get("platformLabel"));
+                        row.put("jobId", m.get("jobId"));
+                        row.put("title", m.get("title"));
+                        row.put("salary", m.get("salary"));
+                        row.put("location", m.get("location"));
+                        row.put("grade", m.get("grade"));
+                        localJobs.add(row);
+                        if (localJobs.size() >= 6) break;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("localCompanyJobs", localJobs);
+
+        // 补充该岗位已有的一手情报日志（经用户确认录入）
+        List<Map<String, Object>> confirmedIntel = new ArrayList<>();
+        if (jobIntelService != null && platform != null && jobKey != null && !jobKey.isBlank()) {
+            try {
+                List<M3DecisionModels.JobIntelLogDto> logs = jobIntelService.listIntelLogs(platform, jobKey);
+                for (var lg : logs) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("sourceType", lg.getSourceType());
+                    item.put("title", lg.getTitle());
+                    item.put("content", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(lg.getContent()), 260));
+                    item.put("createdAt", lg.getCreatedAt());
+                    confirmedIntel.add(item);
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("confirmedJobIntel", confirmedIntel);
+
+        if (!hasCachedResearch && localJobs.isEmpty() && confirmedIntel.isEmpty() && !hasUserNotes) {
+            out.put("missingEvidenceNotice",
+                    "本机暂无该公司的联网背调缓存、本地在招岗位或一手情报记录。严禁凭猜测评价该公司是否靠谱，请诚实告知用户并引导前往「探索寻岗 → 查一家公司」或岗位抽屉「公司与观测」主动触发联网背调。");
+        } else if (!hasCachedResearch) {
+            out.put("missingEvidenceNotice",
+                    "本机尚未缓存该公司的联网公开背调证据，仅查到本机在招岗位或个人笔记；未核实的风险与口碑维度必须明确说明「暂缺背调证据」，严禁编造。");
+        }
+
+        Map<String, Object> cardPayload = new LinkedHashMap<>();
+        cardPayload.put("companyName", companyName);
+        cardPayload.put("hasCachedResearch", hasCachedResearch);
+        cardPayload.put("cacheExpired", cacheExpired);
+        cardPayload.put("updatedAt", updatedAt);
+        cardPayload.put("redFlagCount", redFlagSummary.size());
+        cardPayload.put("redFlagTitles", redFlagSummary.stream().map(m -> Objects.toString(m.get("title"), "")).filter(s -> !s.isBlank()).limit(3).toList());
+        cardPayload.put("hasUserNotes", hasUserNotes);
+        cardPayload.put("localJobsCount", localJobs.size());
+        cardPayload.put("exploreHref", "/explore?tab=company&company=" + java.net.URLEncoder.encode(companyName, java.nio.charset.StandardCharsets.UTF_8));
+
+        String sanitized = AgentEgressSanitizer.wrapUntrustedData("公司背调缓存与本地足迹", json.writeValueAsString(out));
+        return new ToolOutcome(true, sanitized, List.of(new AgentCard("COMPANY_BRIEF", cardPayload)), null);
+    }
+
+    /** C3: 面试准备聚合工具——优先复用已有未过期的 Stage 2 面试攻略，避免重复烧模型，并锚定用户真实补充经历。 */
+    private ToolOutcome runInterviewBrief(JSONObject args, ChatRequest ctxReq) throws Exception {
+        Long pinnedJobId = ctxReq != null && ctxReq.jobId() != null && ctxReq.jobId() > 0 ? ctxReq.jobId() : null;
+        String platform = pinnedJobId != null
+                ? preferUserStr(ctxReq.platform(), args, "platform")
+                : optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
+        Long jobId = preferUserLong(pinnedJobId, args, "jobId");
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
+        Long explicitResumeId = preferUserLong(ctxReq != null ? ctxReq.resumeId() : null, args, "resumeId");
+
+        Map<String, Object> out = new LinkedHashMap<>();
+        String targetJobHint = ctxReq != null ? Objects.toString(ctxReq.message(), "") : "";
+
+        // 若未指定岗位，尝试自动取最近安排的面试岗位
+        if ((jobId == null || jobId <= 0) && agentStore != null) {
+            try {
+                var rows = agentStore.db.queryForList("""
+                        SELECT platform, source_row_id, company_name, job_name, next_action_at
+                        FROM job_application_tracker
+                        WHERE removed_at IS NULL AND stage IN ('INTERVIEW_SCHEDULED','INTERVIEWING')
+                        ORDER BY coalesce(next_action_at, updated_at) ASC LIMIT 1
+                        """);
+                if (!rows.isEmpty()) {
+                    var r = rows.getFirst();
+                    platform = Objects.toString(r.get("platform"), "boss");
+                    if (r.get("source_row_id") instanceof Number n) jobId = n.longValue();
+                    out.put("autoMatchedUpcomingInterview", Map.of(
+                            "company", Objects.toString(r.get("company_name"), ""),
+                            "jobName", Objects.toString(r.get("job_name"), ""),
+                            "nextActionAt", Objects.toString(r.get("next_action_at"), "")
+                    ));
+                }
+            } catch (Exception ignored) {}
+        }
+
+        String jobKey = null;
+        if (toolFacade != null && jobId != null && jobId > 0) {
+            try {
+                Map<String, Object> det = toolFacade.getJobDetail(null, platform, jobId, null, trackId, INTERNAL_READ_CTX);
+                out.put("jobDetail", det);
+                if (det.get("job") instanceof Map<?, ?> j) {
+                    targetJobHint = Objects.toString(j.get("title"), "") + " " + Objects.toString(j.get("company"), "")
+                            + " " + Objects.toString(det.get("jobDescription"), "");
+                }
+                jobKey = Objects.toString(det.get("jobKey"), null);
+            } catch (Exception ignored) {}
+        }
+
+        // 优先检查是否已有未过期的 Stage 2 面试攻略缓存，避免重复生成空泛题目
+        if (agentStore != null && platform != null && jobId != null && jobId > 0) {
+            try {
+                String normPlat = ScoringModels.normalizePlatform(platform);
+                var evalRows = agentStore.db.queryForList("""
+                        SELECT interview_prep_json, interview_questions_json, updated_at
+                        FROM job_evaluation
+                        WHERE platform=? AND source_row_id=? AND eval_stage='AI_DEEP' AND coalesce(stale_flag,0)=0
+                        ORDER BY updated_at DESC LIMIT 1
+                        """, normPlat, jobId);
+                if (!evalRows.isEmpty()) {
+                    var er = evalRows.getFirst();
+                    String prepJson = Objects.toString(er.get("interview_prep_json"), "");
+                    String qJson = Objects.toString(er.get("interview_questions_json"), "");
+                    if (!prepJson.isBlank() || !qJson.isBlank()) {
+                        Map<String, Object> existingPrep = new LinkedHashMap<>();
+                        existingPrep.put("reusedExistingPrep", true);
+                        existingPrep.put("updatedAt", Objects.toString(er.get("updated_at"), ""));
+                        if (!prepJson.isBlank()) existingPrep.put("stage2Prep", AgentEgressSanitizer.clip(prepJson, 2200));
+                        if (!qJson.isBlank()) existingPrep.put("reverseQuestions", AgentEgressSanitizer.clip(qJson, 1200));
+                        out.put("existingInterviewPrep", existingPrep);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        // 原始脱敏简历 + 最相关的已确认补充经历（严守反自我强化，绝不读 AI_OPTIMIZED）
+        Long masterId = null;
+        if (userResumeService != null) {
+            var resolved = resolveSourceMasterDetail(explicitResumeId, trackId);
+            if (resolved != null && resolved.resume() != null) {
+                masterId = resolved.resume().getId();
+                String rawText = resolved.resume().isManuallyEditedText()
+                        ? (resolved.draft() != null ? Objects.toString(resolved.draft().getStructuredMarkdown(), "") : "")
+                        : Objects.toString(resolved.draft() != null ? resolved.draft().getStructuredMarkdown() : resolved.sanitizedText(), "");
+                out.put("resumeMarkdown", AgentEgressSanitizer.clip(
+                        AgentEgressSanitizer.sanitizeResume(rawText, resolved.resume().getTitle()), 2800));
+            }
+        }
+        if (careerContext != null) {
+            var interviewCtx = careerContext.interview(trackId, masterId, targetJobHint);
+            if (!interviewCtx.text().isBlank()) {
+                out.put("confirmedExperiences", interviewCtx.text());
+            }
+        }
+        if (jobIntelService != null && platform != null && jobKey != null && !jobKey.isBlank()) {
+            try {
+                var logs = jobIntelService.listIntelLogs(platform, jobKey);
+                if (!logs.isEmpty()) {
+                    out.put("confirmedJobIntel", logs.stream().limit(5).map(l -> Map.of(
+                            "sourceType", Objects.toString(l.getSourceType(), ""),
+                            "title", Objects.toString(l.getTitle(), ""),
+                            "content", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(l.getContent()), 220)
+                    )).toList());
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("guidance", "请严格围绕以上真实简历与已确认补充经历组织四部分内容：1）该岗最可能考察的核心能力；2）结合本人真实经历的针对性深挖追问；3）当前简历与岗位要求之间的证据缺口；4）面试时建议向主管或 HR 核实的反问清单。若已有 existingInterviewPrep 请在其基础上补充聚焦，不空泛套话。");
+
+        String sanitized = AgentEgressSanitizer.wrapUntrustedData("面试准备聚合资料", json.writeValueAsString(out));
+        return new ToolOutcome(true, sanitized, List.of(), null);
+    }
+
+    /** C3: 四阶段求职复盘工具——严格区分「找岗筛选（用户主动忽略）」与「投递/沟通/面试（企业推进）」，绝不混淆口径。 */
+    private ToolOutcome runFunnelReview(JSONObject args, ChatRequest ctxReq) throws Exception {
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
+        int days = Math.max(7, Math.min(180, args.optInt("days", 30)));
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("windowDays", days);
+
+        // 阶段 1：找岗筛选（用户主动忽略 / 拉黑原因，明确标明“非企业拒绝”）
+        Map<String, Object> stage1 = new LinkedHashMap<>();
+        stage1.put("dataScopeNote", "以下数据仅反映用户主动忽略或拉黑岗位的原因（说明找岗条件与范围），不代表企业拒绝。");
+        if (jobFeedbackService != null) {
+            try {
+                JobFeedbackService.FeedbackInsightsDto ins = jobFeedbackService.getInsights(days, trackId);
+                if (ins != null) {
+                    stage1.put("userIgnoreCount", ins.getIgnoreCount());
+                    stage1.put("userBlacklistCount", ins.getBlacklistCount());
+                    stage1.put("topUserScreeningReasons", ins.getReasonDistribution() != null
+                            ? ins.getReasonDistribution().stream().limit(5).map(r -> Map.of(
+                                    "label", Objects.toString(r.getLabel(), ""),
+                                    "count", r.getCount())).toList()
+                            : List.of());
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("stage1_discoveryAndUserScreening", stage1);
+
+        // 阶段 2 & 3：投递、沟通与面试漏斗统计（来自真实投递追踪与沟通状态）
+        Map<String, Integer> stageCounts = new LinkedHashMap<>();
+        int delivered = 0, replied = 0, interviewed = 0, offers = 0, rejected = 0;
+        List<Map<String, Object>> recentRejections = new ArrayList<>();
+        if (agentStore != null) {
+            try {
+                var rows = agentStore.db.queryForList("""
+                        SELECT stage, count(*) AS cnt FROM job_application_tracker
+                        WHERE removed_at IS NULL GROUP BY stage
+                        """);
+                for (var r : rows) {
+                    String st = Objects.toString(r.get("stage"), "");
+                    int cnt = r.get("cnt") instanceof Number n ? n.intValue() : 0;
+                    stageCounts.put(st, cnt);
+                    if (Set.of("DELIVERED", "APPLIED", "VIEWED", "REPLIED", "INTERVIEW_SCHEDULED", "INTERVIEWING", "OFFER", "REJECTED").contains(st)) {
+                        delivered += cnt;
+                    }
+                    if (Set.of("REPLIED", "INTERVIEW_SCHEDULED", "INTERVIEWING", "OFFER").contains(st)) replied += cnt;
+                    if (Set.of("INTERVIEW_SCHEDULED", "INTERVIEWING", "OFFER").contains(st)) interviewed += cnt;
+                    if ("OFFER".equals(st)) offers += cnt;
+                    if ("REJECTED".equals(st)) rejected += cnt;
+                }
+                var rejRows = agentStore.db.queryForList("""
+                        SELECT company_name, job_name, user_notes, rejection_review_json, updated_at FROM job_application_tracker
+                        WHERE removed_at IS NULL AND stage='REJECTED'
+                        ORDER BY updated_at DESC LIMIT 5
+                        """);
+                for (var r : rejRows) {
+                    Map<String, Object> item = new LinkedHashMap<>();
+                    item.put("company", Objects.toString(r.get("company_name"), ""));
+                    item.put("jobName", Objects.toString(r.get("job_name"), ""));
+                    String noteVal = Objects.toString(r.get("user_notes"), "");
+                    if (noteVal.isBlank() && r.get("rejection_review_json") != null) {
+                        noteVal = Objects.toString(r.get("rejection_review_json"), "");
+                    }
+                    item.put("notes", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(noteVal), 160));
+                    item.put("updatedAt", Objects.toString(r.get("updated_at"), ""));
+                    recentRejections.add(item);
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("stage2_deliveryAndCommunication", Map.of(
+                "totalTrackedApplied", delivered,
+                "repliedCount", replied,
+                "rejectedCount", rejected,
+                "stageBreakdown", stageCounts
+        ));
+        if (toolFacade != null) {
+            try {
+                out.put("dailyStatusDigest", toolFacade.getDailyStatus(3, 8, INTERNAL_READ_CTX));
+            } catch (Exception ignored) {}
+        }
+
+        // 阶段 4：面试表现与简历版本观察（仅作客观观察，严禁直接断言因果）
+        List<Map<String, Object>> resumeObservations = new ArrayList<>();
+        if (agentStore != null) {
+            try {
+                var convRows = agentStore.db.queryForList("""
+                        WITH per_job AS (
+                          SELECT resume_revision_tag tag, platform, job_id, max(id) last_id,
+                            max(event_type='DELIVERY') sent, max(stage='REPLIED') replied,
+                            max(stage IN ('INTERVIEW_SCHEDULED','INTERVIEWING')) interviewed, max(stage='OFFER') offered
+                          FROM agent_event_log WHERE resume_revision_tag IS NOT NULL
+                          GROUP BY resume_revision_tag, platform, job_id
+                        )
+                        SELECT tag, r.title, count(*) contacted, sum(replied) replied, sum(interviewed) interviewed, sum(offered) offered
+                        FROM per_job LEFT JOIN user_resume r ON r.id=CAST(substr(tag,1,instr(tag,'@')-1) AS INTEGER)
+                        WHERE sent=1 GROUP BY tag, r.title ORDER BY max(last_id) DESC LIMIT 6
+                        """);
+                for (var r : convRows) {
+                    Map<String, Object> obs = new LinkedHashMap<>();
+                    obs.put("resumeLabel", Objects.toString(r.get("title"), "已投简历"));
+                    obs.put("contacted", r.get("contacted"));
+                    obs.put("replied", r.get("replied"));
+                    obs.put("interviewed", r.get("interviewed"));
+                    obs.put("offered", r.get("offered"));
+                    resumeObservations.add(obs);
+                }
+            } catch (Exception ignored) {}
+        }
+        out.put("stage3_4_interviewAndResumeObservations", Map.of(
+                "interviewedCount", interviewed,
+                "offerCount", offers,
+                "recentRejectedRecords", recentRejections,
+                "resumeVersionObservations", resumeObservations,
+                "caution", "简历版本转化仅反映样本观察，不可直接断言单一因果；请按找岗→投递→沟通→面试四段给出 1~3 条最务实的调整建议。"
+        ));
+
+        Map<String, Object> cardPayload = new LinkedHashMap<>();
+        cardPayload.put("delivered", delivered);
+        cardPayload.put("replied", replied);
+        cardPayload.put("interviewed", interviewed);
+        cardPayload.put("offers", offers);
+        cardPayload.put("rejected", rejected);
+        cardPayload.put("windowDays", days);
+        cardPayload.put("offersHref", "/offers");
+
+        String sanitized = AgentEgressSanitizer.wrapUntrustedData("四阶段求职复盘数据", json.writeValueAsString(out));
+        return new ToolOutcome(true, sanitized, List.of(new AgentCard("FUNNEL_BRIEF", cardPayload)), null);
     }
 
     private ToolOutcome runGetResumeAndFacts(JSONObject args, ChatRequest ctxReq) throws Exception {
@@ -620,6 +1092,83 @@ public class AgentToolRegistry {
                 true,
                 new JSONObject().put("proposalId", prop.id()).put("status", "PENDING_USER_CONFIRMATION").toString(),
                 List.of(new AgentCard("MEMORY_PROPOSAL", cardPayload)),
+                null
+        );
+    }
+
+    private ToolOutcome runProposeJobIntel(String sessionId, JSONObject args, ChatRequest ctxReq) {
+        if (proposalService == null) {
+            return new ToolOutcome(false, "{\"error\":\"岗位情报提案服务未就绪\"}", List.of(), "提案服务未就绪");
+        }
+        Long pinnedJobId = ctxReq != null && ctxReq.jobId() != null && ctxReq.jobId() > 0 ? ctxReq.jobId() : null;
+        String platform = pinnedJobId != null
+                ? preferUserStr(ctxReq.platform(), args, "platform")
+                : optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
+        Long jobId = preferUserLong(pinnedJobId, args, "jobId");
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
+        if (jobId == null || jobId <= 0) {
+            return new ToolOutcome(false, "{\"error\":\"请先关联具体岗位后再提议记入岗位情报\"}", List.of(), "缺少关联岗位");
+        }
+        String normPlatform = ScoringModels.normalizePlatform(platform);
+        String companyName = "";
+        String jobTitle = "";
+        String conflictHint = null;
+        if (toolFacade != null) {
+            try {
+                Map<String, Object> det = toolFacade.getJobDetail(null, normPlatform, jobId, null, trackId, INTERNAL_READ_CTX);
+                if (det.get("job") instanceof Map<?, ?> j) {
+                    companyName = Objects.toString(j.get("company"), "");
+                    jobTitle = Objects.toString(j.get("title"), "");
+                }
+            } catch (Exception ignored) {}
+        }
+        if (agentStore != null) {
+            try {
+                Integer existingCnt = agentStore.db.queryForObject(
+                        "SELECT count(*) FROM job_intel_log WHERE platform=? AND source_row_id=?",
+                        Integer.class, normPlatform, jobId);
+                if (existingCnt != null && existingCnt > 0) {
+                    conflictHint = "该岗位已有 " + existingCnt + " 条历史一手情报，请核对新信息是否与既有记录存在冲突。";
+                }
+            } catch (Exception ignored) {}
+        }
+
+        String sourceType = optStr(args, "sourceType", M3DecisionModels.SOURCE_HR_CHAT);
+        String title = optStr(args, "title", "");
+        String summary = optStr(args, "summary", optStr(args, "content", ""));
+        List<Map<String, Object>> items = new ArrayList<>();
+        JSONArray rawItems = args.optJSONArray("items");
+        if (rawItems != null) {
+            for (int i = 0; i < rawItems.length(); i++) {
+                JSONObject obj = rawItems.optJSONObject(i);
+                if (obj == null) continue;
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("label", obj.optString("label", ""));
+                m.put("fieldKey", obj.optString("fieldKey", "otherTerms"));
+                m.put("value", obj.optString("value", ""));
+                m.put("certainty", obj.optString("certainty", "CONFIRMED"));
+                m.put("selected", true);
+                items.add(m);
+            }
+        }
+
+        ProposalDto prop = proposalService.proposeJobIntel(
+                sessionId, normPlatform, jobId, trackId, companyName, jobTitle,
+                sourceType, title, summary, items,
+                M3DecisionModels.sourceTypeLabel(sourceType) + " · 待本人确认",
+                conflictHint
+        );
+        Map<String, Object> cardPayload = new LinkedHashMap<>();
+        cardPayload.put("proposalId", prop.id());
+        cardPayload.put("proposalType", prop.proposalType());
+        cardPayload.put("title", prop.title());
+        cardPayload.put("content", prop.summary());
+        cardPayload.put("status", prop.status());
+        cardPayload.put("payload", prop.payload());
+        return new ToolOutcome(
+                true,
+                new JSONObject().put("proposalId", prop.id()).put("status", "PENDING_USER_CONFIRMATION").toString(),
+                List.of(new AgentCard("JOB_INTEL_PROPOSAL", cardPayload)),
                 null
         );
     }

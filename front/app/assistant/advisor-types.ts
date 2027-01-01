@@ -9,14 +9,23 @@ export type ToolTrace = {
 }
 
 export type AgentCard = {
-  type: 'JOB_RECOMMENDATIONS' | 'TAILOR_CANDIDATE' | 'MEMORY_PROPOSAL' | 'UI_HANDOFF' | 'USER_ATTACHMENTS' | string
+  type:
+    | 'JOB_RECOMMENDATIONS'
+    | 'TAILOR_CANDIDATE'
+    | 'MEMORY_PROPOSAL'
+    | 'JOB_INTEL_PROPOSAL'
+    | 'COMPANY_BRIEF'
+    | 'FUNNEL_BRIEF'
+    | 'UI_HANDOFF'
+    | 'USER_ATTACHMENTS'
+    | string
   payload: Record<string, unknown>
 }
 
 export type ProposalDto = {
   id: string
   sessionId: string | null
-  proposalType: 'SAVE_CAREER_FACT' | 'SAVE_MEMORY_NOTE' | string
+  proposalType: 'SAVE_CAREER_FACT' | 'SAVE_MEMORY_NOTE' | 'SAVE_JOB_INTEL' | string
   title: string
   summary: string
   payload: Record<string, unknown>
@@ -32,6 +41,7 @@ export type SessionSummary = {
   messageCount: number
   createdAt: string
   updatedAt: string
+  context?: Record<string, unknown>
 }
 
 export type ChatMessageDto = {
@@ -110,8 +120,17 @@ export type WorkbenchBrief = {
   recentSessions: SessionSummary[]
 }
 
+export type QuickPromptOption = {
+  label: string
+  prompt: string
+  sceneHint?: string
+}
+
 export type ChatContextAttachment = {
   label: string
+  subtitle?: string
+  scopeKey?: string
+  companyName?: string
   platform?: string
   jobId?: number
   trackId?: number
@@ -120,4 +139,5 @@ export type ChatContextAttachment = {
   expectedUpdatedAt?: string
   questionId?: string
   sceneHint?: string
+  quickPrompts?: QuickPromptOption[]
 }
