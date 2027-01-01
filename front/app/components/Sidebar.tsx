@@ -163,7 +163,30 @@ export default function Sidebar({
   // 招聘平台侧栏显隐状态（默认 7 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
   const [hiddenPlatforms, setHiddenPlatforms] = useState<string[]>([])
   const [hiddenGroupExpanded, setHiddenGroupExpanded] = useState(false)
+  const [platformsCollapsed, setPlatformsCollapsed] = useState(false)
   const [togglingPlatformCode, setTogglingPlatformCode] = useState<string | null>(null)
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem('zeqi_sidebar_platforms_collapsed') === '1') {
+        setPlatformsCollapsed(true)
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
+
+  const togglePlatformsCollapsed = useCallback(() => {
+    setPlatformsCollapsed((prev) => {
+      const next = !prev
+      try {
+        window.localStorage.setItem('zeqi_sidebar_platforms_collapsed', next ? '1' : '0')
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }, [])
   const fetchHiddenPlatforms = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/scoring/platforms/visibility`, { cache: 'no-store' })
@@ -982,17 +1005,52 @@ export default function Sidebar({
           })()}
         </div>
 
-        {/* 招聘平台分组 */}
+        {/* 招聘平台分组（支持一键折叠收起，方便后续接入更多平台时保持侧栏清爽） */}
         <div className="space-y-0.5">
-          {!collapsed ? (
-            <div className="px-3 pb-0.5 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
-              招聘平台
-            </div>
-          ) : (
+          {!collapsed ? (() => {
+            const activePlatformItem = platformItems.find(
+              (it) => pathname === it.href || pathname.startsWith(it.href + '/')
+            )
+            return (
+              <button
+                type="button"
+                aria-expanded={!platformsCollapsed}
+                onClick={togglePlatformsCollapsed}
+                className="group/sec flex w-full items-center justify-between rounded-lg px-3 py-1 text-[11px] font-semibold tracking-wider text-slate-400 transition-colors hover:bg-slate-100/80 hover:text-slate-600 dark:text-slate-500 dark:hover:bg-white/[0.05] dark:hover:text-slate-300 cursor-pointer"
+              >
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <span>招聘平台</span>
+                  <span className="font-normal tabular-nums opacity-75">
+                    {effectiveVisiblePlatformItems.length}
+                  </span>
+                  {platformsCollapsed && activePlatforms.size > 0 && (
+                    <span
+                      role="status"
+                      aria-label={`${activePlatforms.size} 个平台正在运行`}
+                      className="inline-flex items-center gap-1 rounded-full bg-primary/12 px-1.5 py-0 text-[10px] font-medium tracking-normal text-primary"
+                    >
+                      <span className="h-1.5 w-1.5 rounded-full bg-primary animate-pulse" />
+                      运行中
+                    </span>
+                  )}
+                  {platformsCollapsed && activePlatforms.size === 0 && activePlatformItem && (
+                    <span className="truncate rounded-full bg-primary/10 px-1.5 py-0 text-[10px] font-medium tracking-normal text-primary">
+                      {activePlatformItem.label}
+                    </span>
+                  )}
+                </span>
+                {platformsCollapsed ? (
+                  <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70 transition-opacity group-hover/sec:opacity-100" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70 transition-opacity group-hover/sec:opacity-100" />
+                )}
+              </button>
+            )
+          })() : (
             <div className="mx-auto my-1 h-px w-6 bg-slate-200/80 dark:bg-white/10" />
           )}
 
-          {effectiveVisiblePlatformItems.map((item) => {
+          {(collapsed || !platformsCollapsed) && effectiveVisiblePlatformItems.map((item) => {
             const isActive = pathname === item.href || pathname.startsWith(item.href + '/')
             const loginRequired = item.requiresLogin !== false
             const login = loginMap[item.code]
@@ -1122,7 +1180,7 @@ export default function Sidebar({
             )
           })}
 
-          {!collapsed && hiddenPlatformItems.length > 0 && (
+          {!collapsed && !platformsCollapsed && hiddenPlatformItems.length > 0 && (
             <div className="pt-1">
               <button
                 type="button"
