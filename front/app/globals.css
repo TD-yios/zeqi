@@ -1138,3 +1138,46 @@ dialog::backdrop {
   overflow: hidden;
   overscroll-behavior: contain;
 }
+
+/* 原生 Popover 下拉菜单：优先使用 CSS Anchor Positioning，低版本浏览器走脚本回退定位 */
+@supports (position-area: block-end) {
+  [popover].zeqi-menu-popover {
+    position-area: block-end span-inline-start;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+    inset: auto;
+    margin: 0.375rem 0 0 0;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].zeqi-menu-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  [popover].zeqi-menu-popover {
+    opacity: 0;
+    transition: opacity, translate, display, overlay;
+    transition-duration: 0.14s;
+    transition-behavior: allow-discrete;
+  }
+  @supports selector(:popover-open) {
+    [popover].zeqi-menu-popover {
+      translate: 0 -0.25rem;
+    }
+    [popover].zeqi-menu-popover:popover-open {
+      opacity: 1;
+      translate: 0 0;
+      transition-duration: 0.1s;
+    }
+    @starting-style {
+      [popover].zeqi-menu-popover:popover-open {
+        opacity: 0;
+        translate: 0 -0.25rem;
+      }
+    }
+  }
+}

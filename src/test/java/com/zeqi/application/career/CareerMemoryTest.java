@@ -91,7 +91,7 @@ class CareerMemoryTest {
         parser = new ResumeParserService(null, null);
         selector = new CareerFactSelectorService(store);
         memory = new AgentMemoryService(store, selector, parser);
-        dossiers = new CareerDossierService(store, tracks);
+        dossiers = new CareerDossierService(store, tracks, selector, null, null, null);
         snapshots = new CareerSnapshotService(store,dossiers);
         controller = new CareerMemoryController(store,dossiers,memory,selector,snapshots,
                 new CareerFeedbackService(store),new CareerTransferService(store,dossiers,memory,selector,snapshots));
@@ -156,7 +156,9 @@ class CareerMemoryTest {
         var removed = memory.save(0,null,fact("安排班次", Scope.ALL_RELATED, null));
         memory.reject(1,removed.id());
         var file = new MockMultipartFile("file","source.md","text/markdown",TEXT.getBytes(StandardCharsets.UTF_8));
-        resumes.uploadResume(file,"原稿",false,false);
+        long master = resumes.uploadResume(file,"原稿",false,false).resume().getId();
+        assertTrue(selector.entries().isEmpty(), "M3.5 上传母版不再自动拆成待确认碎卡");
+        assertEquals(1, memory.extract(store.revision(), master));
         var pending = selector.entries().getFirst();
         var meta = pending.factMeta();
         var edit = new EntryInput(Category.CAREER_FACT, pending.title(), "安排班次", "PERMANENT", null,
@@ -170,7 +172,7 @@ class CareerMemoryTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void onlineSyncOffersEvidenceOnceAfterAiSuccessOrFallback(boolean aiSuccess) throws Exception {
+    void onlineSyncCompletesWithoutAutoSplittingProposedCards(boolean aiSuccess) throws Exception {
         resumes.setPlatformResumeProvidersForTesting(List.of(new PlatformResumeProvider() {
             public boolean supportsResumeSync(String platform) { return "boss".equals(platform); }
             public PlatformResumeFetchResult fetchOnlineResume(String platform) {
@@ -188,14 +190,11 @@ class CareerMemoryTest {
         assertTrue(result.success());
         assertEquals(aiSuccess ? ResumeModels.PARSE_AI_STRUCTURED : ResumeModels.PARSE_LOCAL_RULE,
                 result.resume().getParseMode());
-        var entry = selector.entries().getFirst();
-        assertEquals("PROPOSED", entry.status());
-        assertEquals("负责门店 8 人团队排班", entry.content());
-        assertEquals(result.resume().getId(), entry.factMeta().sourceResumeId());
-        assertEquals(1, store.revision());
-        resumes.syncPlatformOnlineResume("boss",true);
-        assertEquals(1, store.revision(), "复用已有版本时不重复整理");
-        assertEquals(1, selector.entries().size());
+        assertTrue(selector.entries().isEmpty(), "在线简历同步不再自动生成待确认碎卡");
+        assertEquals(0, store.revision());
+        var ws = controller.workspace();
+        assertEquals(1, ws.masters().size());
+        assertEquals(result.resume().getId(), ws.masters().getFirst().id());
     }
 
     @Test void versionsLocksAndRealTrackDerivation() {
@@ -224,6 +223,8 @@ class CareerMemoryTest {
         var file = new MockMultipartFile("file","sample.md","text/markdown",TEXT.getBytes(StandardCharsets.UTF_8));
         var upload = resumes.uploadResume(file,"简历",false,false);
         long master = upload.resume().getId();
+        assertTrue(selector.entries().isEmpty());
+        assertEquals(1, memory.extract(store.revision(), master));
         Entry pending = selector.entries().getFirst();
         assertEquals("PROPOSED",pending.status());
         assertEquals(Origin.RESUME_EXTRACTED,pending.factMeta().factOrigin());
@@ -281,6 +282,8 @@ class CareerMemoryTest {
         String md = TEXT.replace("## 教育背景", "### 青禾零售 · 主管（2025.01 - 至今）\n- 负责门店 8 人团队排班\n## 教育背景");
         var file = new MockMultipartFile("file","roles.md","text/markdown",md.getBytes(StandardCharsets.UTF_8));
         long resumeId = resumes.uploadResume(file,"晋升经历",false,false).resume().getId();
+        assertTrue(selector.entries().isEmpty());
+        assertEquals(2, memory.extract(store.revision(), resumeId));
         var candidates = selector.entries();
         assertEquals(2,candidates.size());
         for (Entry e : candidates) memory.confirm(store.revision(),e.id());
@@ -343,6 +346,7 @@ class CareerMemoryTest {
     @Test void pendingAndPersonalEntriesCannotBypassConfirmationAndDoNotReappearAfterRejection() throws Exception {
         var file = new MockMultipartFile("file","sample.md","text/markdown",TEXT.getBytes(StandardCharsets.UTF_8));
         long id = resumes.uploadResume(file,"简历",false,false).resume().getId();
+        assertEquals(1, memory.extract(store.revision(), id));
         Entry offer = selector.entries().getFirst();
         var meta = offer.factMeta();
         var personal = new EntryInput(Category.CAREER_FACT,offer.title(),offer.content(),"PERMANENT",null,
@@ -356,6 +360,62 @@ class CareerMemoryTest {
         assertTrue(selector.entries().isEmpty());
         assertThrows(IllegalArgumentException.class,() -> memory.save(store.revision(),null,
                 fact(" ",Scope.ALL_RELATED,null)));
+    }
+
+    @Test void m35BulkDismissAiDraftSanitizationAndReadOnlyTrackPreview() throws Exception {
+        prefs.saveProfile(PreferenceProfileDto.builder().targetRoles(List.of("电商主管"))
+                .homeCity("南宁").preferredJobNatures(List.of("SOCIAL"))
+                .expectedSalaryMinK(12).expectedSalaryMaxK(18).build());
+        tracks.ensureDefaultTrackExists();
+
+        String rawWithPhone = TEXT + "\n联系方式：13800138000，邮箱 demo@example.com\n";
+        var file = new MockMultipartFile("file","ops.md","text/markdown",rawWithPhone.getBytes(StandardCharsets.UTF_8));
+        long masterId = resumes.uploadResume(file,"电商主管母版",false,false).resume().getId();
+        resumes.activateResume(masterId);
+
+        // Bulk dismiss only removes PROPOSED, preserves ACTIVE facts and leaves rejection fingerprints
+        var kept = memory.save(store.revision(), null, fact("双十一排班复盘", Scope.ALL_RELATED, null));
+        assertEquals(1, memory.extract(store.revision(), masterId));
+        assertEquals(2, selector.entries().size());
+        assertEquals(1, memory.dismissAllPending(store.revision()));
+        assertEquals(1, selector.entries().size());
+        assertEquals(kept.id(), selector.entries().getFirst().id());
+        assertEquals(0, memory.extract(store.revision(), masterId), "批量忽略后相同原句不再重复收录");
+
+        // Workspace returns enriched tracks and active master preview
+        var ws = controller.workspace();
+        assertFalse(ws.aiConfigured());
+        assertFalse(ws.tracks().isEmpty());
+        var firstTrack = ws.tracks().getFirst();
+        assertEquals("南宁", firstTrack.city());
+        assertEquals(12, firstTrack.salaryMinK());
+        assertEquals(18, firstTrack.salaryMaxK());
+        assertEquals(1, ws.masters().size());
+        assertTrue(ws.masters().getFirst().active());
+        assertEquals("电商主管母版", ws.masters().getFirst().title());
+        assertFalse(ws.masters().getFirst().summaryText().contains("## "), "预览摘要不应夹杂原始 Markdown 标题");
+        assertFalse(ws.masters().getFirst().summaryText().contains("[已脱敏"), "本地预览不应露出脱敏占位符");
+
+        // AI profile draft sanitizes resume before LLM call and does NOT auto-save to DB
+        assertThrows(IllegalArgumentException.class, () -> dossiers.generateAiDraft(masterId));
+        final String[] capturedPrompt = new String[1];
+        dossiers.setLlmCallerForTesting((sys, usr, expectJson, timeout) -> {
+            capturedPrompt[0] = usr;
+            return new AiService.AiChatResult("""
+                    {"stageSummary":"4年门店与运营管理经验，专注一线团队排班与日常经营。","strengths":"团队排班管理、新人带教、门店运营执行","gaps":"简历中暂未体现跨店复盘与数据量化成果"}
+                    """, "mock-gpt", "chat/completions", 10, 10, 20, 1L);
+        });
+        assertTrue(controller.workspace().aiConfigured());
+        long revBefore = store.revision();
+        var draft = dossiers.generateAiDraft(masterId);
+        assertEquals(revBefore, store.revision(), "AI 提炼仅生成草稿，不直接写库");
+        assertNull(dossiers.current(), "用户未确认保存前不自动建档");
+        assertFalse(capturedPrompt[0].contains("13800138000"), "外发前必须脱敏手机号");
+        assertFalse(capturedPrompt[0].contains("demo@example.com"), "外发前必须脱敏邮箱");
+        assertEquals(masterId, draft.sourceMasterId());
+        assertTrue(draft.stageSummary().contains("运营管理"));
+        assertTrue(draft.strengths().contains("排班"));
+        assertEquals("mock-gpt", draft.modelUsed());
     }
 
     @Test void schemaAndCleanTemplateKeepNoPersonalRows() throws Exception {

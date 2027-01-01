@@ -94,7 +94,41 @@ class CareerStore {
         return v;
     }
 
+    List<String> stringList(String raw) {
+        if (raw == null || raw.isBlank()) return List.of();
+        try {
+            var node = json.readTree(raw);
+            if (!node.isArray()) return List.of();
+            var out = new java.util.ArrayList<String>();
+            for (var item : node) {
+                if (item != null && item.isTextual()) {
+                    String s = item.asText().strip();
+                    if (!s.isEmpty() && !out.contains(s)) out.add(s);
+                }
+            }
+            return List.copyOf(out);
+        } catch (Exception ignored) {
+            return List.of();
+        }
+    }
+
     List<Track> tracks() {
-        return db.query("SELECT id,name FROM job_track ORDER BY priority,id", (r, i) -> new Track(r.getLong(1), r.getString(2)));
+        return db.query("""
+                SELECT t.id,t.name,coalesce(t.enabled,1),coalesce(t.is_default,0),t.resume_id,
+                       p.home_city,p.expected_salary_min_k,p.expected_salary_max_k,p.preferred_job_natures_json
+                FROM job_track t
+                LEFT JOIN user_preference_profile p ON p.id=t.profile_id
+                ORDER BY coalesce(t.is_default,0) DESC,t.priority,t.id
+                """, (r, i) -> new Track(
+                r.getLong(1),
+                r.getString(2),
+                r.getInt(3) != 0,
+                r.getInt(4) == 1,
+                CareerPrivacy.field(r.getString(6)),
+                r.getObject(7) == null ? null : r.getInt(7),
+                r.getObject(8) == null ? null : r.getInt(8),
+                stringList(r.getString(9)),
+                r.getObject(5) == null ? null : r.getLong(5)
+        ));
     }
 }

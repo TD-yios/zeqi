@@ -41,7 +41,8 @@ public class CareerMemoryController {
         return store.read(() -> {
             var entries=selector.entries();
             return new Workspace(store.revision(),CareerStore.now(),dossiers.current(),dossiers.history(),
-                    store.tracks(),selector.masters(),entries,snapshots.list(),feedback.health(entries));
+                    store.tracks(),selector.masters(),entries,snapshots.list(),feedback.health(entries),
+                    dossiers.isAiConfigured());
         });
     }
 
@@ -78,6 +79,15 @@ public class CareerMemoryController {
     @PutMapping("/dossier")
     public Dossier save(@RequestParam long revision, @RequestBody Profile profile) {
         return dossiers.save(revision, profile);
+    }
+
+    @PostMapping("/dossier/ai-draft")
+    public AiProfileDraft generateAiDraft(@RequestBody(required = false) Map<String, Object> body) {
+        Long masterId = null;
+        if (body != null && body.get("masterId") instanceof Number n && n.longValue() > 0) {
+            masterId = n.longValue();
+        }
+        return dossiers.generateAiDraft(masterId);
     }
 
     @PostMapping("/dossier/lock/{section}")
@@ -118,6 +128,11 @@ public class CareerMemoryController {
     @DeleteMapping("/memory/{id}")
     public void reject(@RequestParam long revision, @PathVariable String id) {
         memory.reject(revision, id);
+    }
+
+    @PostMapping("/memory/pending/dismiss-all")
+    public Map<String, Integer> dismissAllPending(@RequestParam long revision) {
+        return Map.of("dismissed", memory.dismissAllPending(revision));
     }
 
     @PostMapping("/extract/{masterId}")

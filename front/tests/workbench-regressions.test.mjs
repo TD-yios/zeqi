@@ -185,7 +185,10 @@ describe('Workbench regressions in the embedded frontend', {
     }
     const current = { profile, version: 2, changeSummary: '更新方向', linkedTrackIds: [], lockedSections: [], updatedAt: '2026-12-22T10:00:00' }
     return {
-      revision: 2, current, observedAt: '2026-12-22T11:00:00', tracks: [{ id: 2, name: 'hr' }], masters: [],
+      revision: 2, current, observedAt: '2026-12-22T11:00:00',
+      tracks: [{ id: 2, name: 'hr', enabled: true, isDefault: true, city: '南宁', salaryMinK: 8, salaryMaxK: 12, jobNatures: ['SOCIAL'] }],
+      masters: [{ id: 11, title: '电商主管', updatedAt: '2026-12-22T09:00:00', active: true, summaryText: '专注社区门店与私域运营', skills: ['社群运营', '排班带教'], roles: ['电商主管'], yearsOfExperience: 5, degree: '本科', homeCity: '南宁' }],
+      aiConfigured: true,
       history: [{ ...current, version: 1, changeSummary: '旧版摘要' }],
       snapshots: [{ id: 'point', summary: '保存的快照', itemCount: 1, createdAt: '2026-12-21T12:00:00' }],
       entries: [{
@@ -196,16 +199,21 @@ describe('Workbench regressions in the embedded frontend', {
     }
   }
 
-  test('M1 职业档案恢复默认取消、历史摘要和薪资隐私，以及编辑失败后取消', async t => {
+  async function openManageMenuItem(main, page, itemName) {
+    await main.getByRole('button', { name: '管理', exact: true }).click()
+    await page.locator('.zeqi-menu-popover button', { hasText: itemName }).click()
+  }
+
+  test('M3.5 职业档案只读展示求职意向、管理菜单打开历史恢复默认取消与隐私遮蔽', async t => {
     const data = careerWorkspace()
     const page = await openPage(t, '/assistant', path => {
       if (path === '/api/career') return data
-      if (path === '/api/career/dossier') return { __raw: true, response: { status: 400, json: { message: '请核对薪资范围' } } }
+      if (path === '/api/career/dossier') return { __raw: true, response: { status: 400, json: { message: '请核对填写内容' } } }
     })
     const main = page.getByRole('main')
-    await main.getByRole('link', { name: '查看求职岗位' }).waitFor()
-    assert.equal(await main.getByRole('button', { name: '创建求职岗位' }).count(), 0)
-    await main.getByRole('button', { name: '历史版本' }).click()
+    await main.getByRole('link', { name: /前往求职意向/ }).waitFor()
+    await main.getByText('8–12K').waitFor()
+    await openManageMenuItem(main, page, '历史版本')
     await main.locator('summary').click()
     await main.getByRole('button', { name: '恢复此版' }).click()
     await page.getByRole('button', { name: '取消', exact: true }).and(page.locator(':focus')).waitFor()
@@ -214,31 +222,60 @@ describe('Workbench regressions in the embedded frontend', {
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
     assert.equal(await main.getByText('旧版摘要').evaluate(el => el.classList.contains('privacy-mask')), true)
-    await main.getByRole('button', { name: '编辑档案' }).click()
+    assert.equal(await main.getByText(/8–12K/).evaluate(el => el.classList.contains('privacy-mask-strong')), true)
+    await main.getByRole('button', { name: '编辑', exact: true }).click()
     const dialog = page.getByRole('dialog')
-    assert.equal(await dialog.locator('input[type=number].privacy-mask-strong').count(), 4)
-    await dialog.getByRole('button', { name: '保存档案' }).click()
-    await dialog.getByText('请核对薪资范围').waitFor()
+    await dialog.getByRole('button', { name: '保存画像' }).click()
+    await dialog.getByText('请核对填写内容').waitFor()
     await dialog.getByRole('button', { name: '取消' }).click()
-    assert.equal(await main.getByText('请核对薪资范围').count(), 0)
+    assert.equal(await main.getByText('请核对填写内容').count(), 0)
   })
 
-  test('M1 职业素材刷新跟随母版、移除方向后重选、恢复快照提示覆盖范围', async t => {
+  test('M3.5 零手填预览、AI 提炼草稿确认、批量忽略历史线索与快照覆盖提示', async t => {
     const data = careerWorkspace()
+    data.current = null
+    data.entries.push({
+      id: 'legacy-1', title: '简历中的经历', category: 'CAREER_FACT', content: '电子商务主管 · 电商部',
+      status: 'PROPOSED', trackId: null, locked: false, needsRecheck: false,
+      updatedAt: data.observedAt, ttlTier: 'PERMANENT',
+      factMeta: { factOrigin: 'RESUME_EXTRACTED', reuseScope: 'ALL_RELATED', experienceAnchor: '' },
+    })
     const calls = []
-    const page = await openPage(t, '/assistant?tab=memory', (path, req) => {
+    const page = await openPage(t, '/assistant', (path, req) => {
       if (path === '/api/career') return data
       if (req.method() === 'GET' || !path.startsWith('/api/career/')) return
       calls.push(path)
+      if (path === '/api/career/dossier/ai-draft') {
+        return { stageSummary: '5年电商与门店运营经验', strengths: '社群分层与排班带教', gaps: '待补数据复盘', sourceMasterId: 11, sourceMasterTitle: '电商主管', modelUsed: 'mock-gpt' }
+      }
+      if (path === '/api/career/memory/pending/dismiss-all') {
+        data.entries = data.entries.filter(e => e.status !== 'PROPOSED')
+        data.revision++
+        return { dismissed: 1 }
+      }
       if (path === '/api/career/memory/store') {
         return { __raw: true, response: { status: 400, json: { message: '请核对经历' } } }
       }
-      data.masters = [{ id: data.masters.length ? 12 : 11, title: '当前母版' }]
       data.revision++
-      return { added: 0 }
+      return { ok: true }
     })
     const main = page.getByRole('main')
     const button = name => main.getByRole('button', { name })
+    // 未建档时直接零手填预览母版内容
+    await main.getByText('专注社区门店与私域运营').waitFor()
+    await main.getByText('社群运营').waitFor()
+    // 历史待确认线索支持一键全部忽略，清空后横幅消失
+    await main.getByText('电子商务主管 · 电商部').waitFor()
+    assert.equal(await main.getByText('简历中的经历').count(), 0)
+    await button('全部忽略').click()
+    await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click()
+    await main.getByText('待核对的历史线索').waitFor({ state: 'hidden' })
+    // AI 提炼仅打开预览草稿，取消不写库
+    await button('AI 提炼').click()
+    const aiDialog = page.getByRole('dialog', { name: '核对 AI 提炼的职业画像' })
+    assert.equal(await aiDialog.getByLabel('职业阶段与定位').inputValue(), '5年电商与门店运营经验')
+    await aiDialog.getByRole('button', { name: '取消' }).click()
+    // 补充经历移除方向后强制重选，快照恢复提示覆盖范围
     await button('编辑记录').click()
     const editor = page.getByRole('dialog')
     const track = editor.getByRole('combobox', { name: '指定求职方向' })
@@ -250,16 +287,13 @@ describe('Workbench regressions in the embedded frontend', {
     await editor.getByRole('button', { name: '取消' }).click()
     assert.equal(await main.getByText('请核对经历').count(), 0)
     await button('锁定记录').click()
-    await button('本地整理').click()
-    await page.getByRole('combobox', {name:'待整理的母版'}).locator('option[value="12"]').waitFor({state:'attached'})
-    await button('本地整理').click()
-    await button('时光机快照').click()
+    await openManageMenuItem(main, page, '时光机快照')
     await button('恢复').click()
     await page.getByText(/快照之后还有改动/).waitFor()
-    await page.getByRole('button', {name:'取消', exact:true}).and(page.locator(':focus')).waitFor()
+    await page.getByRole('button', { name: '取消', exact: true }).and(page.locator(':focus')).waitFor()
     await page.keyboard.press('Enter')
-    await page.getByRole('dialog').waitFor({state:'hidden'})
-    assert.deepEqual(calls, ['/api/career/memory/store','/api/career/memory/store/lock','/api/career/extract/11','/api/career/extract/12'])
+    await page.getByRole('dialog').waitFor({ state: 'hidden' })
+    assert.deepEqual(calls, ['/api/career/memory/pending/dismiss-all', '/api/career/dossier/ai-draft', '/api/career/memory/store', '/api/career/memory/store/lock'])
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
     assert.equal(await main.getByText('保存的快照').evaluate(el => el.classList.contains('privacy-mask')), true)
@@ -282,7 +316,7 @@ describe('Workbench regressions in the embedded frontend', {
     })
     const main=page.getByRole('main')
     const button=name=>main.getByRole('button',{name})
-    await button('记忆体检').click()
+    await openManageMenuItem(main, page, '记忆体检')
     await main.getByText('不同简历版本的求职反馈').waitFor()
     await main.getByRole('table').getByText(/商业运营岗位定稿/).waitFor()
     assert.doesNotMatch(await main.getByRole('table').innerText(),/简历 12/)
@@ -296,8 +330,10 @@ describe('Workbench regressions in the embedded frontend', {
     await main.getByRole('searchbox').press('Tab')
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
-    assert.ok(await button('导入').isDisabled())
-    assert.ok(await button('导出').isDisabled())
+    await main.getByRole('button', { name: '管理', exact: true }).click()
+    assert.ok(await page.locator('.zeqi-menu-popover button', { hasText: '导入资料' }).isDisabled())
+    assert.ok(await page.locator('.zeqi-menu-popover button', { hasText: '导出资料' }).isDisabled())
+    await page.keyboard.press('Escape')
     assert.ok(await main.getByRole('searchbox').evaluate(e=>e.classList.contains('privacy-mask-strong')))
     assert.ok(await main.getByRole('table').evaluate(e=>!!e.closest('.privacy-mask-strong')))
   })
@@ -316,7 +352,7 @@ describe('Workbench regressions in the embedded frontend', {
       }
     })
     const main=page.getByRole('main')
-    await main.getByRole('button',{name:'导入',exact:true}).click()
+    await openManageMenuItem(main, page, '导入资料')
     const dialog=page.getByRole('dialog')
     await dialog.locator('input[type=file]').setInputFiles({name:'sample.json',mimeType:'application/json',buffer:Buffer.from('{"formatVersion":1}')})
     await dialog.getByRole('radio',{name:/替换/}).check()
@@ -329,7 +365,7 @@ describe('Workbench regressions in the embedded frontend', {
     await dialog.getByRole('alert').waitFor({state:'hidden'})
     assert.ok(await submit.isDisabled())
     await dialog.getByRole('button',{name:'取消'}).click()
-    await main.getByRole('button',{name:'导出',exact:true}).click()
+    await openManageMenuItem(main, page, '导出资料')
     await dialog.getByRole('combobox').selectOption('md')
     const download=page.waitForEvent('download')
     await dialog.getByRole('button',{name:'下载资料'}).click()
@@ -354,7 +390,7 @@ describe('Workbench regressions in the embedded frontend', {
       }
     })
     const main=page.getByRole('main')
-    await main.getByRole('button',{name:'记忆体检'}).click()
+    await openManageMenuItem(main, page, '记忆体检')
     await main.getByRole('searchbox').fill('排班')
     await main.getByText('搜索结果 · 0 条').waitFor()
     await main.getByRole('button',{name:'修复搜索'}).click()
@@ -379,7 +415,8 @@ describe('Workbench regressions in the embedded frontend', {
         return {__raw:true,response:{status:200,headers:{'content-disposition':'attachment; filename="zeqi-career.json"'},body:content}}
       }
     })
-    await page.getByRole('button',{name:'导出',exact:true}).click()
+    const main=page.getByRole('main')
+    await openManageMenuItem(main, page, '导出资料')
     // 在应用所在页面安装替身，通过 DOM 读取调用记录，避免测试驱动的隔离上下文影响结果。
     await page.addScriptTag({content:`
       const calls=[]

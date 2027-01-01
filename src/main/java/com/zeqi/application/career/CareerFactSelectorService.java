@@ -22,10 +22,120 @@ public class CareerFactSelectorService {
 
     List<Master> masters() {
         return store.db.query("""
-                SELECT id,title,updated_at FROM user_resume
+                SELECT id,title,updated_at,coalesce(is_active,0),summary_text,parsed_profile_json,
+                       role_tags_json,structured_markdown,sanitized_text
+                FROM user_resume
                 WHERE coalesce(resume_kind,'MASTER')='MASTER' AND coalesce(generated_origin,'')<>'AI_OPTIMIZED'
-                ORDER BY updated_at DESC,id DESC
-                """, (r, i) -> new Master(r.getLong(1), r.getString(2), r.getString(3)));
+                ORDER BY coalesce(is_active,0) DESC,updated_at DESC,id DESC
+                """, (r, i) -> buildMasterPreview(
+                r.getLong(1), r.getString(2), r.getString(3), r.getInt(4) == 1,
+                r.getString(5), r.getString(6), r.getString(7), r.getString(8), r.getString(9)));
+    }
+
+    private Master buildMasterPreview(long id, String title, String updatedAt, boolean active,
+                                      String summaryCol, String parsedJson, String roleTagsJson,
+                                      String structuredMd, String sanitizedText) {
+        String draftSummary = "";
+        List<String> skills = new ArrayList<>();
+        List<String> roles = new ArrayList<>(store.stringList(roleTagsJson));
+        Integer years = null;
+        String degree = "";
+        String city = "";
+        if (parsedJson != null && !parsedJson.isBlank()) {
+            try {
+                var root = store.json.readTree(parsedJson);
+                var draft = root.has("draft") && root.get("draft").isObject() ? root.get("draft") : root;
+                draftSummary = CareerPrivacy.field(draft.path("summaryText").asText(""));
+                degree = CareerPrivacy.field(draft.path("userDegree").asText(""));
+                city = CareerPrivacy.field(draft.path("homeCity").asText(""));
+                if (draft.path("yearsOfExperience").isNumber()) {
+                    int y = draft.path("yearsOfExperience").asInt(-1);
+                    if (y >= 0 && y <= 60) years = y;
+                }
+                appendSafeStrings(skills, draft.path("coreSkills"), 10);
+                if (skills.size() < 6) appendSafeStrings(skills, draft.path("bonusSkills"), 10);
+                if (roles.isEmpty()) appendSafeStrings(roles, draft.path("suggestedTargetRoles"), 4);
+            } catch (Exception ignored) {
+                // 解析预览仅用于轻量展示，旧数据格式异常时优雅降级。
+            }
+        }
+        String summary = cleanPreviewProse(extractSummarySection(structuredMd));
+        if (summary.isBlank()) summary = cleanPreviewProse(draftSummary);
+        if (summary.isBlank()) summary = cleanPreviewProse(summaryCol);
+        if (summary.isBlank()) summary = cleanPreviewProse(fallbackSummary(structuredMd, sanitizedText));
+        if (summary.codePointCount(0, summary.length()) > 240) {
+            summary = summary.substring(0, summary.offsetByCodePoints(0, 239)) + "…";
+        }
+        var cleanRoles = roles.stream().map(CareerPrivacy::field).filter(s -> !s.isBlank()).distinct().limit(4).toList();
+        return new Master(id, title, updatedAt, active, summary, List.copyOf(skills), cleanRoles, years, degree, city);
+    }
+
+    private static String extractSummarySection(String structuredMd) {
+        if (structuredMd == null || structuredMd.isBlank()) return "";
+        boolean inSummary = false;
+        var out = new ArrayList<String>();
+        for (String line : structuredMd.lines().toList()) {
+            String t = line.strip();
+            if (t.isEmpty()) continue;
+            if (t.startsWith("#")) {
+                if (inSummary && !out.isEmpty()) break;
+                String h = t.replaceFirst("^#+\\s*", "").strip();
+                inSummary = h.contains("简介") || h.contains("优势") || h.contains("概要") || h.contains("总结") || h.equalsIgnoreCase("Summary");
+                continue;
+            }
+            if (!inSummary || t.startsWith(">") || t.startsWith("---") || t.startsWith("|")) continue;
+            String plain = t.replaceFirst("^[-*•]\\s+", "").strip();
+            if (!plain.isEmpty()) out.add(plain);
+            if (out.size() >= 3) break;
+        }
+        return CareerPrivacy.field(String.join(" ", out));
+    }
+
+    private static String cleanPreviewProse(String raw) {
+        String s = CareerPrivacy.field(raw);
+        if (s.isBlank()) return "";
+        int mdCut = s.indexOf("# ");
+        int mdCut2 = s.indexOf("## ");
+        int cut = mdCut >= 0 && mdCut2 >= 0 ? Math.min(mdCut, mdCut2) : Math.max(mdCut, mdCut2);
+        if (cut > 0) s = s.substring(0, cut).strip();
+        else if (cut == 0) return "";
+        // 本地界面预览不露出给大模型用的脱敏占位尾缀（如“联系电话：[已脱敏手机号]; 电子邮箱：[已脱敏邮箱]”）。
+        s = s.replaceAll("(?:[;；。,.，\\s])*(?:联系(?:电话|方式)|手机(?:号码?)?|电话|电子?邮箱|微信号?|QQ号?|通讯地址)\\s*[:：]?\\s*\\[已脱敏[^\\]]*\\][;；。,.，\\s]*", " ");
+        s = s.replaceAll("\\[已脱敏[^\\]]*\\]", "");
+        return s.replaceAll("\\s+", " ").replaceAll("[;；、,，]+$", "").strip();
+    }
+
+    private static void appendSafeStrings(List<String> target, com.fasterxml.jackson.databind.JsonNode arr, int max) {
+        if (arr == null || !arr.isArray()) return;
+        for (var n : arr) {
+            if (target.size() >= max) break;
+            if (n != null && n.isTextual()) {
+                String v = CareerPrivacy.field(n.asText(""));
+                if (!v.isBlank() && v.length() <= 32 && !target.contains(v)) target.add(v);
+            }
+        }
+    }
+
+    private static String fallbackSummary(String structuredMd, String sanitizedText) {
+        String raw = structuredMd != null && !structuredMd.isBlank() ? structuredMd : Objects.toString(sanitizedText, "");
+        if (raw.isBlank()) return "";
+        boolean inSummary = false;
+        String firstBody = "";
+        for (String line : raw.lines().toList()) {
+            String t = line.strip();
+            if (t.isEmpty()) continue;
+            if (t.startsWith("#")) {
+                String h = t.replaceFirst("^#+\\s*", "").strip();
+                inSummary = h.contains("简介") || h.contains("优势") || h.contains("概要") || h.contains("总结") || h.equalsIgnoreCase("Summary");
+                continue;
+            }
+            if (t.startsWith(">") || t.startsWith("---") || t.startsWith("|")) continue;
+            String plain = t.replaceFirst("^[-*•]\\s+", "").strip();
+            if (plain.length() < 8) continue;
+            if (inSummary) return CareerPrivacy.field(plain);
+            if (firstBody.isEmpty()) firstBody = plain;
+        }
+        return CareerPrivacy.field(firstBody);
     }
 
     boolean canExtract(long id) {
