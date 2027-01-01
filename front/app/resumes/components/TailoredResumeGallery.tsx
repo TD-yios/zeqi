@@ -598,7 +598,7 @@ export default function TailoredResumeGallery({
                             {(showCompanyJobLine || r.targetJobSalary) && (
                               <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs">
                                 {showCompanyJobLine && (
-                                  <span className="font-medium text-violet-800 dark:text-violet-300 truncate max-w-full">
+                                  <span className="privacy-mask font-medium text-primary truncate max-w-full">
                                     {r.targetCompanyName ? `${r.targetCompanyName} · ` : ''}
                                     {r.targetJobTitle}
                                   </span>

@@ -6,6 +6,7 @@ import com.zeqi.application.scoring.service.ResumeDocumentExtractor;
 import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
 import com.zeqi.application.service.AiChatStreamClient;
+import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
@@ -70,6 +71,13 @@ public class AgentController {
     private final ConcurrentHashMap<String, AiChatStreamClient.RequestCancelScope> activeRuns = new ConcurrentHashMap<>();
     private final ExecutorService streamExecutor = Executors.newVirtualThreadPerTaskExecutor();
 
+    @PreDestroy
+    void shutdownStreams() {
+        activeRuns.values().forEach(AiChatStreamClient.RequestCancelScope::cancel);
+        activeRuns.clear();
+        streamExecutor.shutdownNow();
+    }
+
     @ModelAttribute
     void protect(HttpServletRequest request, HttpServletResponse response) {
         response.setHeader("Cache-Control", "no-store");
@@ -119,7 +127,7 @@ public class AgentController {
             scope.cancel();
             activeRuns.remove(runId);
         };
-        emitter.onCompletion(() -> activeRuns.remove(runId));
+        emitter.onCompletion(cleanup);
         emitter.onTimeout(cleanup);
         emitter.onError(e -> cleanup.run());
 
@@ -135,6 +143,9 @@ public class AgentController {
                 emitter.complete();
             } catch (BudgetExceededException be) {
                 sendEvent(emitter, "error", Map.of("code", "BUDGET_EXCEEDED", "message", be.getMessage()));
+                emitter.complete();
+            } catch (ConflictException ce) {
+                sendEvent(emitter, "error", Map.of("code", "CONFLICT", "message", Objects.toString(ce.getMessage(), "当前正在维护，请稍后再试")));
                 emitter.complete();
             } catch (IllegalArgumentException | IllegalStateException bad) {
                 sendEvent(emitter, "error", Map.of("code", "BAD_REQUEST", "message", Objects.toString(bad.getMessage(), "请求无法处理")));
@@ -218,11 +229,19 @@ public class AgentController {
             item.setFallbackMode(AiRoutingModels.FallbackMode.OFF.name());
         }
 
+        List<AiRoutingModels.ProviderSummaryDto> providers = routeResolver.listProviderSummaries();
+        String nextEffectiveProviderId;
+        String nextEffectiveModel;
         if (followPrimary) {
             item.setProviderId(null);
             item.setModelOverride(null);
+            AiRoutingModels.ProviderSummaryDto primaryProvider = providers.stream()
+                    .filter(p -> p.isEnabled() && p.isPrimary())
+                    .findFirst()
+                    .orElseGet(() -> providers.stream().filter(AiRoutingModels.ProviderSummaryDto::isEnabled).findFirst().orElse(null));
+            nextEffectiveProviderId = primaryProvider != null ? primaryProvider.getId() : "";
+            nextEffectiveModel = primaryProvider != null ? Objects.toString(primaryProvider.getDefaultModel(), "").trim() : "";
         } else {
-            List<AiRoutingModels.ProviderSummaryDto> providers = routeResolver.listProviderSummaries();
             AiRoutingModels.ProviderSummaryDto chosen = providers.stream()
                     .filter(p -> p.isEnabled() && Objects.equals(p.getId(), requestedPid))
                     .findFirst()
@@ -237,6 +256,25 @@ public class AgentController {
             }
             item.setProviderId(chosen.getId());
             item.setModelOverride(Objects.equals(finalModel, defaultModel) ? null : finalModel);
+            nextEffectiveProviderId = chosen.getId();
+            nextEffectiveModel = finalModel;
+        }
+
+        // 防自环死锁：原地切到当前的指定兜底目标时，自动清除该指定兜底，避免 saveSceneRoutes 报 400
+        if (AiRoutingModels.FallbackMode.SPECIFIC.name().equalsIgnoreCase(item.getFallbackMode())
+                && !nextEffectiveProviderId.isEmpty()
+                && Objects.equals(nextEffectiveProviderId, item.getFallbackProviderId())) {
+            AiRoutingModels.ProviderSummaryDto fbProvider = providers.stream()
+                    .filter(p -> Objects.equals(p.getId(), item.getFallbackProviderId()))
+                    .findFirst().orElse(null);
+            String fbModel = item.getFallbackModelOverride() != null && !item.getFallbackModelOverride().isBlank()
+                    ? item.getFallbackModelOverride().trim()
+                    : (fbProvider != null ? Objects.toString(fbProvider.getDefaultModel(), "").trim() : "");
+            if (Objects.equals(nextEffectiveModel, fbModel)) {
+                item.setFallbackMode(AiRoutingModels.FallbackMode.OFF.name());
+                item.setFallbackProviderId(null);
+                item.setFallbackModelOverride(null);
+            }
         }
 
         routeResolver.saveSceneRoutes(new AiRoutingModels.SaveSceneRoutesRequest(List.of(item)));
@@ -263,6 +301,7 @@ public class AgentController {
                 ? route.getEffectiveModel().trim()
                 : Objects.toString(runtime.activeModelName(), "");
 
+        boolean activeSupportsVision = false;
         List<Map<String, Object>> providerItems = new ArrayList<>();
         if (routeResolver != null) {
             for (AiRoutingModels.ProviderSummaryDto p : routeResolver.listProviderSummaries()) {
@@ -276,13 +315,25 @@ public class AgentController {
                         if (m != null && !m.isBlank()) models.add(m.trim());
                     }
                 }
+                boolean providerVision = p.getCapabilities() != null && Boolean.TRUE.equals(p.getCapabilities().getSupportsVision());
+                Map<String, AiRoutingModels.ModelMetaOverride> overrides = p.getModelMetaOverrides();
+                List<String> visionModels = new ArrayList<>();
+                for (String m : models) {
+                    if (resolveModelVision(providerVision, overrides, m)) {
+                        visionModels.add(m);
+                    }
+                }
+                if (Objects.equals(p.getId(), activeProviderId)) {
+                    activeSupportsVision = resolveModelVision(providerVision, overrides, activeModel);
+                }
                 Map<String, Object> pm = new LinkedHashMap<>();
                 pm.put("id", p.getId());
                 pm.put("name", Objects.toString(p.getName(), p.getId()));
                 pm.put("primary", p.isPrimary());
                 pm.put("defaultModel", Objects.toString(p.getDefaultModel(), "").trim());
                 pm.put("models", List.copyOf(models));
-                pm.put("supportsVision", p.getCapabilities() != null && Boolean.TRUE.equals(p.getCapabilities().getSupportsVision()));
+                pm.put("supportsVision", providerVision || !visionModels.isEmpty());
+                pm.put("visionModels", List.copyOf(visionModels));
                 providerItems.add(pm);
             }
         }
@@ -290,8 +341,21 @@ public class AgentController {
         out.put("activeProviderId", activeProviderId);
         out.put("activeProviderName", activeProviderName);
         out.put("activeModel", activeModel);
+        out.put("activeSupportsVision", activeSupportsVision);
         out.put("providers", providerItems);
         return out;
+    }
+
+    private static boolean resolveModelVision(
+            boolean providerDefault, Map<String, AiRoutingModels.ModelMetaOverride> overrides, String model
+    ) {
+        if (overrides != null && model != null && !model.isBlank()) {
+            AiRoutingModels.ModelMetaOverride meta = overrides.get(model);
+            if (meta != null && meta.getSupportsVision() != null) {
+                return meta.getSupportsVision();
+            }
+        }
+        return providerDefault;
     }
 
     private static void sendEvent(SseEmitter emitter, String name, Object data) {

@@ -115,11 +115,22 @@ export function AdvisorLiveTicker({
       })
     }
 
-    // 3. 近期约面与 S/A 深度研判待定稿进展（精炼短句）
+    // 3. 近期约面、待采纳草稿、投递复盘与 S/A 深度研判待定稿进展（精炼短句）
     for (let i = 0; i < (brief.recentProgress?.length ?? 0); i++) {
       const p = brief.recentProgress[i]
       const head = p.title ? `${p.company} · ${p.title}` : p.company
-      const tag = p.kind === 'INTERVIEW' ? '待面试' : '待定稿'
+      const tag = p.kind === 'INTERVIEW'
+        ? '待面试'
+        : p.kind === 'DRAFT_PENDING'
+          ? '待采纳'
+          : p.kind === 'REVIEW'
+            ? '待复盘'
+            : '待定稿'
+      const sceneHint = p.kind === 'TAILOR_PENDING'
+        ? 'TAILOR_RESUME'
+        : p.kind === 'REVIEW'
+          ? 'REVIEW_PROGRESS'
+          : 'INTERVIEW_PREP'
       list.push({
         id: `prog-${i}`,
         kind: 'progress',
@@ -138,7 +149,7 @@ export function AdvisorLiveTicker({
               platform: p.platform || undefined,
               jobId: p.jobId || undefined,
               trackId: p.trackId || undefined,
-              sceneHint: p.kind === 'TAILOR_PENDING' ? 'TAILOR_RESUME' : 'INTERVIEW_PREP',
+              sceneHint,
             })
           : undefined,
       })
@@ -207,9 +218,6 @@ export function AdvisorLiveTicker({
       className="mx-auto mt-5 flex h-10 w-full max-w-[560px] items-center gap-2.5 rounded-full border border-border/80 bg-card/90 px-3.5 text-xs shadow-[0_1px_4px_rgba(15,23,42,0.035)] transition-colors hover:border-primary/35 hover:bg-card"
     >
       <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-        {!reduced && (
-          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary/50 opacity-75" />
-        )}
         <span className="relative inline-flex h-2 w-2 rounded-full bg-primary" />
       </span>
 

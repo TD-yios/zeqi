@@ -441,8 +441,8 @@ export default function TailorAdviceModal({
                             {job.grade}
                           </span>
                         )}
-                        <span className="font-semibold truncate">{job.jobName || '未命名岗位'}</span>
-                        <span className="text-muted-foreground truncate">· {job.companyName}</span>
+                        <span className="privacy-mask font-semibold truncate">{job.jobName || '未命名岗位'}</span>
+                        <span className="privacy-mask text-muted-foreground truncate">· {job.companyName}</span>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-muted-foreground">
                         <span className="rounded bg-slate-100 dark:bg-white/10 px-1.5 py-0.2">

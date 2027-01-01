@@ -1,7 +1,8 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   ArrowUpRight, Check, ChevronDown, Eye, Loader2, RefreshCw, Search, Sparkles,
 } from 'lucide-react'
@@ -15,6 +16,7 @@ type ModelProviderItem = {
   defaultModel?: string
   models: string[]
   supportsVision?: boolean
+  visionModels?: string[]
 }
 
 type ModelPickerState = {
@@ -22,13 +24,22 @@ type ModelPickerState = {
   activeProviderId: string
   activeProviderName: string
   activeModel: string
+  activeSupportsVision?: boolean
   providers: ModelProviderItem[]
+}
+
+type PopoverPos = {
+  left: number
+  top?: number
+  bottom?: number
+  width: number
 }
 
 const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
 
 /**
  * 控制台底栏原地模型切换器：
+ * 通过 Portal + 智能翻转定位防止在 1280×800 欢迎页被父容器裁切；
  * 点开直接列出已启用渠道与模型，支持现场拉取模型列表、搜索过滤、自定义模型名与一键跟随主力模型，
  * 全程不离开当前对话、不丢失草稿与已贴截图。
  */
@@ -36,10 +47,12 @@ export function AdvisorModelPicker({
   activeModelName,
   disabled = false,
   onModelChanged,
+  onVisionSupportChange,
 }: {
   activeModelName?: string
   disabled?: boolean
   onModelChanged?: (nextModel: string) => void
+  onVisionSupportChange?: (supportsVision: boolean | null) => void
 }) {
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -48,12 +61,43 @@ export function AdvisorModelPicker({
   const [query, setQuery] = useState('')
   const [error, setError] = useState('')
   const [state, setState] = useState<ModelPickerState | null>(null)
-  const boxRef = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<PopoverPos | null>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  const updatePosition = () => {
+    const el = triggerRef.current
+    if (!el) return
+    const rect = el.getBoundingClientRect()
+    const width = Math.min(window.innerWidth - 16, 340)
+    const left = Math.max(8, Math.min(rect.left, window.innerWidth - width - 8))
+    const spaceAbove = rect.top - 12
+    const spaceBelow = window.innerHeight - rect.bottom - 12
+    const preferUp = spaceAbove >= 420 || spaceAbove >= spaceBelow
+    if (preferUp) {
+      setPos({ left, bottom: window.innerHeight - rect.top + 8, width })
+    } else {
+      setPos({ left, top: rect.bottom + 8, width })
+    }
+  }
+
+  useLayoutEffect(() => {
+    if (!open) return
+    updatePosition()
+    window.addEventListener('resize', updatePosition)
+    window.addEventListener('scroll', updatePosition, true)
+    return () => {
+      window.removeEventListener('resize', updatePosition)
+      window.removeEventListener('scroll', updatePosition, true)
+    }
+  }, [open])
 
   useEffect(() => {
     if (!open) return
     const onOutside = (e: MouseEvent) => {
-      if (boxRef.current && !boxRef.current.contains(e.target as Node)) setOpen(false)
+      const target = e.target as Node
+      if (triggerRef.current?.contains(target) || dialogRef.current?.contains(target)) return
+      setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setOpen(false)
@@ -73,13 +117,18 @@ export function AdvisorModelPicker({
       const res = await fetch(`${API_BASE}/api/agent/models`, { cache: 'no-store' })
       if (!res.ok) throw new Error('读取模型列表失败')
       const data = (await res.json()) as ModelPickerState
-      setState({
+      const nextState: ModelPickerState = {
         followPrimary: Boolean(data.followPrimary),
         activeProviderId: data.activeProviderId || '',
         activeProviderName: data.activeProviderName || '',
         activeModel: data.activeModel || activeModelName || '',
+        activeSupportsVision: typeof data.activeSupportsVision === 'boolean' ? data.activeSupportsVision : undefined,
         providers: Array.isArray(data.providers) ? data.providers : [],
-      })
+      }
+      setState(nextState)
+      if (typeof nextState.activeSupportsVision === 'boolean') {
+        onVisionSupportChange?.(nextState.activeSupportsVision)
+      }
     } catch (e) {
       setError((e as Error)?.message || '读取模型列表失败')
     } finally {
@@ -104,10 +153,14 @@ export function AdvisorModelPicker({
         activeProviderId: data.activeProviderId || '',
         activeProviderName: data.activeProviderName || '',
         activeModel: data.activeModel || '',
+        activeSupportsVision: typeof data.activeSupportsVision === 'boolean' ? data.activeSupportsVision : undefined,
         providers: Array.isArray(data.providers) ? data.providers : (state?.providers || []),
       }
       setState(nextState)
       if (nextState.activeModel) onModelChanged?.(nextState.activeModel)
+      if (typeof nextState.activeSupportsVision === 'boolean') {
+        onVisionSupportChange?.(nextState.activeSupportsVision)
+      }
       setOpen(false)
       setQuery('')
     } catch (e) {
@@ -176,8 +229,9 @@ export function AdvisorModelPicker({
   const displayLabel = state?.activeModel || activeModelName || 'AI 模型已就绪'
 
   return (
-    <div ref={boxRef} className="relative">
+    <div className="relative">
       <button
+        ref={triggerRef}
         type="button"
         disabled={disabled}
         aria-haspopup="dialog"
@@ -199,11 +253,20 @@ export function AdvisorModelPicker({
         />
       </button>
 
-      {open && (
+      {open && pos && typeof document !== 'undefined' && createPortal(
         <div
+          ref={dialogRef}
           role="dialog"
           aria-label="选择择栖参谋模型"
-          className="absolute bottom-10 left-0 z-40 w-[min(88vw,340px)] overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
+          style={{
+            position: 'fixed',
+            left: pos.left,
+            top: pos.top,
+            bottom: pos.bottom,
+            width: pos.width,
+            zIndex: 80,
+          }}
+          className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
         >
           <div className="flex items-center justify-between gap-2 border-b border-border/75 bg-muted/30 px-3.5 py-2.5">
             <div className="flex items-center gap-1.5 text-xs font-semibold text-foreground">
@@ -238,18 +301,17 @@ export function AdvisorModelPicker({
             </div>
           )}
 
-          <div className="max-h-[290px] overflow-y-auto p-1.5">
+          <div className="max-h-[280px] overflow-y-auto p-1.5">
             {loading && !state ? (
               <div className="flex items-center justify-center gap-2 py-8 text-xs text-muted-foreground">
                 <Loader2 size={14} className="animate-spin" />正在读取已配置模型…
               </div>
             ) : !state?.providers.length ? (
               <div className="px-3 py-6 text-center text-xs text-muted-foreground">
-                暂未在模型池中启用渠道，请先前往下方「管理模型渠道」添加。
+                暂未在模型池中启用渠道，请先前往下方「管理模型与接入配置」添加。
               </div>
             ) : (
               <div className="space-y-1.5">
-                {/* 一键恢复跟随全局主力模型 */}
                 {!trimmedQuery && (
                   <button
                     type="button"
@@ -279,11 +341,11 @@ export function AdvisorModelPicker({
                   <div key={provider.id} className="space-y-0.5 pt-1">
                     <div className="flex items-center justify-between gap-2 px-2.5 py-1">
                       <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                        <span className="truncate">{provider.name}</span>
+                        <span className="privacy-mask truncate">{provider.name}</span>
                         {provider.primary && (
                           <span className="shrink-0 rounded bg-muted px-1.5 py-0.2 text-[10px]">主力</span>
                         )}
-                        {provider.supportsVision && (
+                        {provider.supportsVision && !(provider.visionModels && provider.visionModels.length > 0 && provider.visionModels.length < provider.models.length) && (
                           <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.2 text-[10px] text-primary">
                             <Eye size={9.5} />识图
                           </span>
@@ -307,6 +369,10 @@ export function AdvisorModelPicker({
                         && state.activeProviderId === provider.id
                         && state.activeModel === model
                       const isDefaultOfProvider = model === provider.defaultModel
+                      const showPerModelVision = Boolean(
+                        provider.visionModels && provider.visionModels.includes(model)
+                        && provider.visionModels.length < provider.models.length
+                      )
                       return (
                         <button
                           key={key}
@@ -321,6 +387,11 @@ export function AdvisorModelPicker({
                         >
                           <span className="min-w-0 flex-1 truncate">{model}</span>
                           <div className="flex shrink-0 items-center gap-1.5">
+                            {showPerModelVision && (
+                              <span className="inline-flex items-center gap-0.5 rounded bg-primary/10 px-1.5 py-0.2 text-[10px] text-primary">
+                                <Eye size={9.5} />识图
+                              </span>
+                            )}
                             {isDefaultOfProvider && (
                               <span className="rounded bg-muted/90 px-1.5 py-0.2 text-[10px] text-muted-foreground">默认</span>
                             )}
@@ -344,7 +415,7 @@ export function AdvisorModelPicker({
                     className="flex w-full items-center justify-between gap-2 rounded-xl border border-dashed border-primary/35 bg-primary/[0.04] px-2.5 py-2 text-left text-xs text-primary transition-colors hover:bg-primary/10 cursor-pointer"
                   >
                     <span className="truncate">
-                      在「{targetProviderForCustom.name}」使用自定义模型：<strong>{trimmedQuery}</strong>
+                      在「<span className="privacy-mask">{targetProviderForCustom.name}</span>」使用自定义模型：<strong>{trimmedQuery}</strong>
                     </span>
                     {savingKey === `custom:${trimmedQuery}` && <Loader2 size={12.5} className="shrink-0 animate-spin" />}
                   </button>
@@ -359,7 +430,7 @@ export function AdvisorModelPicker({
               prefetch={false}
               className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
             >
-              管理模型渠道与 API Key <ArrowUpRight size={11.5} />
+              管理模型与接入配置 <ArrowUpRight size={11.5} />
             </Link>
             <Link
               href="/env-config?tab=ai-policy"
@@ -369,7 +440,8 @@ export function AdvisorModelPicker({
               预算设置
             </Link>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </div>
   )

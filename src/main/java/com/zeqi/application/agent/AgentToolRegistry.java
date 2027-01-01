@@ -47,13 +47,17 @@ public class AgentToolRegistry {
     private static final Pattern TAILOR_INTENT_PATTERN = Pattern.compile(
             "(改.{0,6}简历|简历.{0,6}(改|优化|定制|润色|重写|调整|草稿|更新)|定制.{0,6}简历|优化.{0,6}简历|重写.{0,6}简历|润色.{0,6}简历|生成.{0,6}(定制|简历|草稿)|融入.{0,6}(简历|草稿)|更新.{0,6}草稿)"
     );
+    private static final Pattern NEGATIVE_TAILOR_INTENT_PATTERN = Pattern.compile(
+            "((先)?(不|别|勿|不要|不用|无需|不必|暂不|先不|先别|别帮我|不要帮我|不需要).{0,6}(改|优化|定制|重写|润色|生成|更新|动).{0,6}(简历|草稿)|(简历|草稿).{0,6}(先)?(不|别|勿|不要|不用|无需|不必|暂不|先不|先别).{0,4}(改|优化|定制|重写|润色|生成|更新|动))"
+    );
 
-    /** B1: 服务端轻量写入授权判定，仅当显式定制场景、追问续写或用户明确表达改简历意图时才开放 tailor_resume_for_job。 */
+    /** B1: 服务端轻量写入授权判定，仅当显式定制场景、追问续写或用户明确正向表达改简历意图时才开放 tailor_resume_for_job。 */
     public static boolean isTailorIntentAuthorized(ChatRequest req) {
         if (req == null) return false;
         if ("TAILOR_RESUME".equalsIgnoreCase(Objects.toString(req.sceneHint(), "").trim())) return true;
         if (req.questionId() != null && !req.questionId().isBlank()) return true;
         String msg = Objects.toString(req.message(), "");
+        if (NEGATIVE_TAILOR_INTENT_PATTERN.matcher(msg).find()) return false;
         return TAILOR_INTENT_PATTERN.matcher(msg).find();
     }
 
@@ -227,13 +231,14 @@ public class AgentToolRegistry {
 
     private ToolOutcome runListJobs(JSONObject args, ChatRequest ctxReq) throws Exception {
         if (toolFacade == null) return new ToolOutcome(false, "{\"error\":\"岗位库服务未就绪\"}", List.of(), "岗位库未就绪");
-        Long trackId = optLong(args, "trackId", ctxReq != null ? ctxReq.trackId() : null);
-        String platform = optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
+        String platform = preferUserStr(ctxReq != null ? ctxReq.platform() : null, args, "platform");
         String minGrade = optStr(args, "minGrade", null);
         String keyword = optStr(args, "keyword", null);
         int limit = Math.max(1, Math.min(10, args.optInt("limit", 6)));
 
         Map<String, Object> res = toolFacade.listJobs(trackId, platform, minGrade, "ACTIVE", keyword, null, "score", limit, 0);
+        Object topTrackId = res.get("trackId");
         List<AgentCard> cards = new ArrayList<>();
         Object rawItems = res.get("items");
         if (rawItems instanceof List<?> list && !list.isEmpty()) {
@@ -245,14 +250,15 @@ public class AgentToolRegistry {
                     row.put("platformLabel", m.get("platformLabel"));
                     row.put("jobId", m.get("jobId"));
                     row.put("jobRef", m.get("jobRef"));
-                    row.put("trackId", m.get("trackId"));
+                    row.put("trackId", m.get("trackId") != null ? m.get("trackId") : topTrackId);
                     row.put("title", m.get("title"));
                     row.put("company", m.get("company"));
                     row.put("salary", m.get("salary"));
                     row.put("location", m.get("location"));
                     row.put("grade", m.get("grade"));
                     row.put("totalScore", m.get("totalScore"));
-                    row.put("riskFlags", m.get("riskFlags"));
+                    Object risks = m.get("vetoReasons") != null ? m.get("vetoReasons") : m.get("riskFlags");
+                    row.put("riskFlags", risks);
                     compact.add(row);
                 }
             }
@@ -269,43 +275,61 @@ public class AgentToolRegistry {
         String jobRef = optStr(args, "jobRef", null);
         String platform = optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
         Long jobId = optLong(args, "jobId", ctxReq != null ? ctxReq.jobId() : null);
-        Long trackId = optLong(args, "trackId", ctxReq != null ? ctxReq.trackId() : null);
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
         Map<String, Object> detail = toolFacade.getJobDetail(jobRef, platform, jobId, null, trackId, INTERNAL_READ_CTX);
         String sanitized = AgentEgressSanitizer.wrapUntrustedData("岗位详情与背调", json.writeValueAsString(detail));
         return new ToolOutcome(true, sanitized, List.of(), null);
     }
 
     private ToolOutcome runGetResumeAndFacts(JSONObject args, ChatRequest ctxReq) throws Exception {
-        Long trackId = optLong(args, "trackId", ctxReq != null ? ctxReq.trackId() : null);
-        Long explicitResumeId = optLong(args, "resumeId", ctxReq != null ? ctxReq.resumeId() : null);
+        // 用户通过界面显式关联的简历与方向拥有最高优先级，绝不允许模型参数擅自篡改或跨份串读
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
+        Long explicitResumeId = preferUserLong(ctxReq != null ? ctxReq.resumeId() : null, args, "resumeId");
         String hint = optStr(args, "targetJobHint", ctxReq != null ? ctxReq.message() : "");
         Map<String, Object> out = new LinkedHashMap<>();
         Long masterId = null;
 
-        // B2: 优先严格按显式 resumeId / 原始母版溯源，绝不串读 AI_OPTIMIZED 优化母版作为事实依据
-        UserResumeService.ResumeDetailResult resolved = resolveSourceMasterDetail(explicitResumeId, trackId);
-        if (resolved != null && resolved.resume() != null) {
-            masterId = resolved.resume().getId();
-            out.put("resumeId", masterId);
-            out.put("resumeTitle", AgentEgressSanitizer.sanitizeField(Objects.toString(resolved.resume().getTitle(), "")));
-            String rawResumeText = resolved.draft() != null && resolved.draft().getStructuredMarkdown() != null
-                    && !resolved.draft().getStructuredMarkdown().isBlank()
-                    ? resolved.draft().getStructuredMarkdown()
-                    : Objects.toString(resolved.sanitizedText(), "");
-            if (rawResumeText.isBlank()) rawResumeText = Objects.toString(resolved.summaryText(), "");
-            out.put("resumeMarkdown", AgentEgressSanitizer.clip(
-                    AgentEgressSanitizer.sanitizeResume(rawResumeText, Objects.toString(resolved.resume().getTitle(), "")), 4200));
+        // B2: 严格按原始母版溯源，绝不把 AI_OPTIMIZED 优化另存稿当成独立事实依据；
+        // 当 userResumeService 就绪但找不到原始母版（例如原稿已删仅剩 AI 优化稿）时，绝不回退 toolFacade 捞回 AI 衍生稿。
+        if (userResumeService != null) {
+            UserResumeService.ResumeDetailResult resolved = resolveSourceMasterDetail(explicitResumeId, trackId);
+            if (resolved != null && resolved.resume() != null) {
+                masterId = resolved.resume().getId();
+                out.put("resumeId", masterId);
+                // 统一使用匿名标识，绝不把含真实姓名的简历档案标题直传大模型
+                out.put("resumeTitle", "原始简历 #" + masterId);
+                String rawResumeText;
+                if (resolved.resume().isManuallyEditedText()) {
+                    rawResumeText = resolved.draft() != null ? Objects.toString(resolved.draft().getStructuredMarkdown(), "") : "";
+                } else {
+                    rawResumeText = resolved.draft() != null && resolved.draft().getStructuredMarkdown() != null
+                            && !resolved.draft().getStructuredMarkdown().isBlank()
+                            ? resolved.draft().getStructuredMarkdown()
+                            : Objects.toString(resolved.sanitizedText(), "");
+                    if (rawResumeText.isBlank()) rawResumeText = Objects.toString(resolved.summaryText(), "");
+                }
+                out.put("resumeMarkdown", AgentEgressSanitizer.clip(
+                        AgentEgressSanitizer.sanitizeResume(rawResumeText, Objects.toString(resolved.resume().getTitle(), "")), 4200));
+            } else {
+                out.put("resumeNotice", explicitResumeId != null
+                        ? "未找到该简历对应的原始底稿（AI 优化另存稿不能单独作为事实依据），请先在「简历中心」上传或选择原始简历。"
+                        : "尚未上传原始简历（AI 优化另存稿不能单独作为事实依据），请先在「简历中心」上传一份原始简历。");
+            }
         } else if (toolFacade != null) {
             try {
                 Map<String, Object> r = toolFacade.getResume(trackId);
-                Object rid = r.get("resumeId");
-                if (rid instanceof Number n) masterId = n.longValue();
-                out.put("resumeId", rid);
-                out.put("resumeTitle", AgentEgressSanitizer.sanitizeField(Objects.toString(r.get("title"), "")));
-                String rawResumeText = Objects.toString(r.get("sanitizedText"), "");
-                if (rawResumeText.isBlank()) rawResumeText = Objects.toString(r.get("summaryText"), "");
-                out.put("resumeMarkdown", AgentEgressSanitizer.clip(
-                        AgentEgressSanitizer.sanitizeResume(rawResumeText, Objects.toString(r.get("title"), "")), 4200));
+                if ("AI_OPTIMIZED".equalsIgnoreCase(Objects.toString(r.get("generatedOrigin"), ""))) {
+                    out.put("resumeNotice", "当前仅有 AI 优化另存稿，缺少原始简历作为事实依据，请先上传原始简历。");
+                } else {
+                    Object rid = r.get("resumeId");
+                    if (rid instanceof Number n) masterId = n.longValue();
+                    out.put("resumeId", rid);
+                    out.put("resumeTitle", masterId != null ? "原始简历 #" + masterId : "原始简历");
+                    String rawResumeText = Objects.toString(r.get("sanitizedText"), "");
+                    if (rawResumeText.isBlank()) rawResumeText = Objects.toString(r.get("summaryText"), "");
+                    out.put("resumeMarkdown", AgentEgressSanitizer.clip(
+                            AgentEgressSanitizer.sanitizeResume(rawResumeText, Objects.toString(r.get("title"), "")), 4200));
+                }
             } catch (Exception e) {
                 out.put("resumeNotice", "尚未上传本地简历母版");
             }
@@ -405,12 +429,16 @@ public class AgentToolRegistry {
                     List.of(), "未授权写入简历");
         }
 
-        String platform = optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
-        Long jobId = optLong(args, "jobId", ctxReq != null ? ctxReq.jobId() : null);
-        Long trackId = optLong(args, "trackId", ctxReq != null ? ctxReq.trackId() : null);
-        Long explicitResumeId = optLong(args, "resumeId", ctxReq != null ? ctxReq.resumeId() : null);
-        Long workspaceId = optLong(args, "workspaceId", ctxReq != null ? ctxReq.workspaceId() : null);
-        String questionId = optStr(args, "questionId", ctxReq != null ? ctxReq.questionId() : null);
+        // 用户显式选中的岗位、方向、简历和草稿拥有最高优先级，绝不允许模型参数越权覆盖
+        Long pinnedJobId = ctxReq != null && ctxReq.jobId() != null && ctxReq.jobId() > 0 ? ctxReq.jobId() : null;
+        String platform = pinnedJobId != null
+                ? preferUserStr(ctxReq.platform(), args, "platform")
+                : optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
+        Long jobId = preferUserLong(pinnedJobId, args, "jobId");
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
+        Long explicitResumeId = preferUserLong(ctxReq != null ? ctxReq.resumeId() : null, args, "resumeId");
+        Long workspaceId = preferUserLong(ctxReq != null ? ctxReq.workspaceId() : null, args, "workspaceId");
+        String questionId = preferUserStr(ctxReq != null ? ctxReq.questionId() : null, args, "questionId");
         String expectedAtRaw = ctxReq != null ? ctxReq.expectedUpdatedAt() : null;
         String focus = optStr(args, "userFocusNote", null);
         boolean answering = questionId != null && !questionId.isBlank();
@@ -608,9 +636,12 @@ public class AgentToolRegistry {
         if (toolFacade != null) {
             Map<String, Object> det = toolFacade.getJobDetail(null, platform, jobId, null,
                     ctxReq != null ? ctxReq.trackId() : null, INTERNAL_READ_CTX);
-            if (det.get("basic") instanceof Map<?, ?> b) {
-                title = Objects.toString(b.get("title"), "");
-                company = Objects.toString(b.get("company"), "");
+            Map<?, ?> jobMap = det.get("job") instanceof Map<?, ?> j
+                    ? j
+                    : (det.get("basic") instanceof Map<?, ?> b ? b : null);
+            if (jobMap != null) {
+                title = Objects.toString(jobMap.get("title"), "");
+                company = Objects.toString(jobMap.get("company"), "");
             }
         }
         Map<String, Object> payload = new LinkedHashMap<>();
@@ -636,6 +667,16 @@ public class AgentToolRegistry {
 
     private static JSONObject prop(String type, String description) {
         return new JSONObject().put("type", type).put("description", description);
+    }
+
+    private static String preferUserStr(String userExplicit, JSONObject args, String key) {
+        if (userExplicit != null && !userExplicit.isBlank()) return userExplicit.trim();
+        return optStr(args, key, null);
+    }
+
+    private static Long preferUserLong(Long userExplicit, JSONObject args, String key) {
+        if (userExplicit != null && userExplicit > 0) return userExplicit;
+        return optLong(args, key, null);
     }
 
     private static String optStr(JSONObject o, String key, String fallback) {

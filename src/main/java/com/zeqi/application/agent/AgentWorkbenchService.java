@@ -143,8 +143,9 @@ public class AgentWorkbenchService {
                 ));
             }
 
-            // 2. 近期求职进展卡片（面试提醒 -> 已深度研判但尚未定制简历的优质岗位）
+            // 2. 近期求职进展卡片（面试提醒 -> 未采纳定制草稿 -> 已深度研判但尚未定制简历的优质岗位）
             collectInterviewProgress(progress, chatReady);
+            collectPendingDraftProgress(progress, 3 - progress.size());
             collectAnalyzedPendingTailorProgress(progress, 3 - progress.size(), chatReady);
 
             // 3. 多次投递暂无回复的复盘提醒
@@ -223,6 +224,40 @@ public class AgentWorkbenchService {
                         chatReady ? "CHAT_PROMPT" : "NAVIGATE",
                         "/offers",
                         "请结合我的简历和已确认经历，帮我准备「" + company + " · " + title + "」的面试重点与高频追问。"
+                ));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void collectPendingDraftProgress(List<WorkbenchProgressItem> progress, int maxItems) {
+        if (maxItems <= 0) return;
+        try {
+            var rows = store.db.queryForList("""
+                    SELECT id, target_platform, target_job_id, target_track_id, target_company_name, target_job_title, title
+                    FROM user_resume
+                    WHERE resume_kind='TAILORED'
+                      AND pending_candidate_json IS NOT NULL
+                      AND trim(pending_candidate_json)<>''
+                    ORDER BY updated_at DESC LIMIT ?
+                    """, maxItems);
+            for (var r : rows) {
+                Long id = r.get("id") instanceof Number n ? n.longValue() : null;
+                if (id == null) continue;
+                String platform = Objects.toString(r.get("target_platform"), "");
+                Long jobId = r.get("target_job_id") instanceof Number n ? n.longValue() : null;
+                Long trackId = r.get("target_track_id") instanceof Number n ? n.longValue() : null;
+                String company = Objects.toString(r.get("target_company_name"), "").trim();
+                String jobTitle = Objects.toString(r.get("target_job_title"), "").trim();
+                String title = !jobTitle.isBlank() ? jobTitle : Objects.toString(r.get("title"), "定制简历草稿");
+                progress.add(new WorkbenchProgressItem(
+                        "DRAFT_PENDING", platform.isBlank() ? null : platform, jobId, trackId,
+                        company.isBlank() ? "待采纳简历草稿" : company,
+                        title,
+                        "这份岗位定制简历草稿尚未确认采纳，核对修改对比后即可转为投递定稿。",
+                        "继续完善草稿",
+                        "NAVIGATE",
+                        "/resumes?tab=tailored&resumeId=" + id,
+                        null
                 ));
             }
         } catch (Exception ignored) {}

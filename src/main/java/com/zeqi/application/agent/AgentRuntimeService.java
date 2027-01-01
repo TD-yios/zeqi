@@ -273,32 +273,39 @@ public class AgentRuntimeService {
             throw new IllegalArgumentException("内容仅包含敏感凭据或无效字符，已拦截外发");
         }
 
-        SessionSummary session = store.ensureSession(req.sessionId(), sanitizedUserMsg);
-        String sessionId = session.id();
-        store.appendMessage(sessionId, "user", sanitizedUserMsg, List.of(),
-                buildUserAttachmentCards(attachments), null, null);
-
         // B3 & 0-Key 保护：未配置模型或显式关闭智能体开关（agent_enabled=0）时，绝不发起任何模型请求；
-        // 若用户请求挑岗位，直接运行本机 0-Token 规则筛选返回岗位卡片，保留实打实的本地体验。
+        // 若用户请求挑岗位，直接运行本机规则筛选返回岗位卡片，保留实打实的本地体验。
         boolean aiReady = isAiConfigured();
         boolean agentEnabled = store.isAgentEnabled();
         if (!aiReady || !agentEnabled) {
+            SessionSummary session = store.ensureSession(req.sessionId(), sanitizedUserMsg);
+            String sessionId = session.id();
+            store.appendMessage(sessionId, "user", sanitizedUserMsg, List.of(),
+                    buildUserAttachmentCards(attachments), null, null);
             return runLocalZeroKeyTurn(sessionId, req, sanitizedUserMsg, aiReady, attachments, cb);
         }
 
-        // CAS 每日 Token 预算闸门（daily_token_budget = 0 表示关闭硬预算）
+        // CAS 每日 Token 预算闸门（在写库前拦截，避免 429 在历史记录里留下孤儿用户消息；daily_token_budget = 0 表示关闭上限）
         long budget = store.dailyTokenBudget();
         AiTokenUsageService.BudgetReservation reservation = tokenUsageService != null
                 ? tokenUsageService.tryReserveDailyBudget(AGENT_BUDGET_SCENES, budget, ESTIMATED_TURN_TOKENS)
                 : new AiTokenUsageService.BudgetReservation(0L, budget, 0L, true);
         if (!reservation.allowed()) {
-            throw new BudgetExceededException("今日参谋 Token 预算（" + budget + "）已达上限，可在「设置 → AI 策略」中调高或设为 0 关闭上限。");
+            throw new BudgetExceededException("今日参谋预算（" + budget + "）已达上限，可在「设置 → AI 策略」中调高或设为 0 关闭上限。");
         }
 
         List<ToolTrace> traces = new ArrayList<>();
         List<AgentCard> cards = new ArrayList<>();
         boolean allowTailor = AgentToolRegistry.isTailorIntentAuthorized(req);
+        long myReserved = reservation.reserved();
+        String activeSessionId = req.sessionId();
         try {
+            SessionSummary session = store.ensureSession(req.sessionId(), sanitizedUserMsg);
+            String sessionId = session.id();
+            activeSessionId = sessionId;
+            store.appendMessage(sessionId, "user", sanitizedUserMsg, List.of(),
+                    buildUserAttachmentCards(attachments), null, null);
+
             if (!attachments.isEmpty()) {
                 List<String> parts = new ArrayList<>();
                 if (attachments.hasImages()) parts.add(attachments.images().size() + " 张截图");
@@ -318,9 +325,9 @@ public class AgentRuntimeService {
             String userMsgWithDocs = sanitizedUserMsg + docSuffix;
             List<JSONObject> history = buildConversationMessages(sessionId, req, docSuffix);
             // 优先 Tier 1：原生 Tool-Calling
-            NativeLoopOutcome tier1 = tryNativeTools(sessionId, req, history, allowTailor, budget, traces, cards, cb);
+            NativeLoopOutcome tier1 = tryNativeTools(sessionId, req, history, allowTailor, budget, myReserved, traces, cards, cb);
             if (tier1.completed()) {
-                ensureFollowUpUpdatedIfNeeded(sessionId, req, traces, cards, cb);
+                ensureFollowUpUpdatedIfNeeded(sessionId, req, budget, myReserved, traces, cards, cb);
                 ChatMessageDto saved = store.appendMessage(sessionId, "assistant", tier1.reply(),
                         traces, cards, RuntimeTier.NATIVE_TOOLS.name(), tier1.modelUsed());
                 return new TurnResult(sessionId, saved.id(), tier1.reply(), RuntimeTier.NATIVE_TOOLS,
@@ -328,9 +335,9 @@ public class AgentRuntimeService {
             }
 
             // Tier 2：结构化 JSON 行动计划降级
-            PlanOutcome tier2 = tryJsonPlan(sessionId, req, userMsgWithDocs, allowTailor, budget, traces, cards, cb);
+            PlanOutcome tier2 = tryJsonPlan(sessionId, req, userMsgWithDocs, allowTailor, budget, myReserved, traces, cards, cb);
             if (tier2.completed()) {
-                ensureFollowUpUpdatedIfNeeded(sessionId, req, traces, cards, cb);
+                ensureFollowUpUpdatedIfNeeded(sessionId, req, budget, myReserved, traces, cards, cb);
                 ChatMessageDto saved = store.appendMessage(sessionId, "assistant", tier2.reply(),
                         traces, cards, RuntimeTier.JSON_PLAN.name(), tier2.modelUsed());
                 return new TurnResult(sessionId, saved.id(), tier2.reply(), RuntimeTier.JSON_PLAN,
@@ -338,14 +345,14 @@ public class AgentRuntimeService {
             }
 
             // Tier 3：弱模型场景卡确定性编排兜底
-            DeterministicOutcome tier3 = runDeterministicFallback(sessionId, req, userMsgWithDocs, allowTailor, budget, traces, cards, cb);
+            DeterministicOutcome tier3 = runDeterministicFallback(sessionId, req, userMsgWithDocs, allowTailor, budget, myReserved, traces, cards, cb);
             ChatMessageDto saved = store.appendMessage(sessionId, "assistant", tier3.reply(),
                     traces, cards, RuntimeTier.DETERMINISTIC_FALLBACK.name(), tier3.modelUsed());
             return new TurnResult(sessionId, saved.id(), tier3.reply(), RuntimeTier.DETERMINISTIC_FALLBACK,
                     tier3.modelUsed(), traces, cards, false, "已切换为程序确定性编排模式完成本轮处理。");
         } catch (AiService.AiInvocationException aiErr) {
             if ("CANCELLED".equals(aiErr.getErrorCode())) {
-                return new TurnResult(sessionId, null, "", RuntimeTier.NATIVE_TOOLS, "", traces, cards, true, "已停止本次生成");
+                return new TurnResult(activeSessionId, null, "", RuntimeTier.NATIVE_TOOLS, "", traces, cards, true, "已停止本次生成");
             }
             throw aiErr;
         } finally {
@@ -392,7 +399,12 @@ public class AgentRuntimeService {
 
         List<String> imageDataUrls = attachments.images().stream().map(ValidatedImage::dataUrl).toList();
         checkCancelled();
-        AiService.AiChatResult res = callVisionModel(VISION_SYSTEM_PROMPT, prompt.toString(), imageDataUrls, 90);
+        AiService.AiChatResult res;
+        try {
+            res = callVisionModel(VISION_SYSTEM_PROMPT, prompt.toString(), imageDataUrls, 90);
+        } catch (IllegalStateException notSupported) {
+            throw new IllegalArgumentException("当前参谋所用模型暂不支持看图，请先点击输入框下方模型选择器切换到带「识图」标的模型后重试。");
+        }
         String reply = Objects.toString(res != null ? res.content() : "", "").strip();
         if (reply.isEmpty()) {
             reply = "已查看截图，但模型未返回有效文本，请补充具体问题或稍后重试。";
@@ -422,11 +434,11 @@ public class AgentRuntimeService {
         if (aiConfigured) {
             guide = !cards.isEmpty()
                     ? "择栖参谋的 AI 对话开关当前处于关闭状态，未发起任何模型请求；已直接按本机规则评分为你挑出排名前列的岗位（见下方卡片）。如需开启智能对话分析，可在「设置 → AI 策略」开启。" + attNote
-                    : "择栖参谋的 AI 对话开关当前处于关闭状态，未消耗任何模型额度。\n\n你仍可直接使用本机全部 0-Key 能力与「我的资料」；如需开启对话协作，可在「设置 → AI 策略」一键开启。" + attNote;
+                    : "择栖参谋的 AI 对话开关当前处于关闭状态，未消耗任何模型额度。\n\n你仍可直接使用本机全部免配置能力与「我的资料」；如需开启对话协作，可在「设置 → AI 策略」一键开启。" + attNote;
         } else {
             guide = !cards.isEmpty()
-                    ? "当前尚未配置 AI 模型，已直接按本机 10 维规则评分为你筛出排名前列的本地岗位（见下方卡片）。\n\n前往「设置 → AI 模型」填入任意 OpenAI 兼容或本地 Ollama 模型后，即可解锁深度优劣对比与一岗一策简历定制。" + attNote
-                    : "当前尚未配置 AI 模型，择栖参谋的对话分析暂未启用。\n\n你可以直接先使用本机 0-Key 能力：\n- 在「简历中心」上传和编辑你的简历；\n- 在「探索寻岗」与各招聘平台采集并查看 10 维规则评分；\n- 在上方「我的资料」随时管理个人经历与偏好。\n\n准备好后前往「设置 → AI 模型」填入任意 OpenAI 兼容或本地 Ollama 模型即可开聊。" + attNote;
+                    ? "当前尚未配置 AI 模型，已直接按本机 10 维规则评分为你筛出排名前列的本地岗位（见下方卡片）。\n\n前往「设置 → AI 模型」开启 AI 能力后，即可解锁深度优劣对比与一岗一策简历定制。" + attNote
+                    : "当前为本机免费模式，择栖参谋的对话分析暂未启用。\n\n你可以直接使用本机全部基础能力：\n- 在「简历中心」上传和编辑你的简历；\n- 在「探索寻岗」与各招聘平台采集并查看 10 维规则评分；\n- 在上方「我的资料」随时管理个人经历与偏好。\n\n准备好后前往「设置 → AI 模型」配置任意兼容模型或本地 Ollama 即可开聊。" + attNote;
         }
         ChatMessageDto saved = store.appendMessage(sessionId, "assistant", guide, traces, cards,
                 RuntimeTier.ZERO_KEY.name(), "");
@@ -435,12 +447,14 @@ public class AgentRuntimeService {
 
     /** B8: 当用户明确回答某条定制草稿追问时，若模型仅提议了记忆而漏调定制更新工具，程序兜底将回答写回该定制草稿。 */
     private void ensureFollowUpUpdatedIfNeeded(
-            String sessionId, ChatRequest req, List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
+            String sessionId, ChatRequest req, long budget, long myReserved,
+            List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
         if (req == null || req.questionId() == null || req.questionId().isBlank() || req.workspaceId() == null) return;
         boolean alreadyUpdated = traces.stream()
                 .anyMatch(t -> AgentToolRegistry.TOOL_TAILOR_RESUME.equals(t.toolName()) && t.ok());
         if (alreadyUpdated) return;
+        if (isBudgetExhaustedForFollowUpCall(budget, 0L, myReserved)) return;
         JSONObject args = new JSONObject()
                 .put("workspaceId", req.workspaceId())
                 .put("questionId", req.questionId())
@@ -452,12 +466,14 @@ public class AgentRuntimeService {
         executeAndRecord(sessionId, AgentToolRegistry.TOOL_TAILOR_RESUME, args, req, traces, cards, cb);
     }
 
-    /** B4: 同轮多步工具循环的步间预算复检，前一步已逼近或触达当日上限时立刻停手，避免连发多步击穿预算。 */
-    private boolean isBudgetExhaustedForFollowUpCall(long budget) {
+    /** B4: 同轮多步工具循环的步间预算复检，结合上一步实际消耗与在途并发预留，避免连发多步击穿当日预算。 */
+    private boolean isBudgetExhaustedForFollowUpCall(long budget, long lastStepTokens, long myReserved) {
         if (budget <= 0L || tokenUsageService == null) return false;
         long used = tokenUsageService.getTodayTokens(AGENT_BUDGET_SCENES);
-        long minReserve = Math.min(1000L, Math.max(200L, budget / 3));
-        return used >= budget || (used + minReserve > budget);
+        long otherReserved = Math.max(0L, tokenUsageService.getReservedAgentTokens() - myReserved);
+        long baseReserve = Math.min(1500L, Math.max(300L, budget / 2));
+        long projectedNext = Math.max(lastStepTokens, baseReserve);
+        return (used + otherReserved) >= budget || (used + otherReserved + projectedNext > budget);
     }
 
     private record NativeLoopOutcome(boolean completed, String reply, String modelUsed, String warning) {}
@@ -465,20 +481,24 @@ public class AgentRuntimeService {
     private record DeterministicOutcome(String reply, String modelUsed) {}
 
     private NativeLoopOutcome tryNativeTools(
-            String sessionId, ChatRequest req, List<JSONObject> messages, boolean allowTailor, long budget,
+            String sessionId, ChatRequest req, List<JSONObject> messages, boolean allowTailor, long budget, long myReserved,
             List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
         JSONArray tools = registry.openAiToolsSchema(allowTailor);
         String lastModel = "";
+        long lastStepTokens = 0L;
         for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
             checkCancelled();
-            if (round > 0 && isBudgetExhaustedForFollowUpCall(budget)) {
+            if (round > 0 && isBudgetExhaustedForFollowUpCall(budget, lastStepTokens, myReserved)) {
                 String stopMsg = !cards.isEmpty()
-                        ? "已为你整理好本地资料卡片；今日参谋 Token 预算已接近上限，本次不再继续追加模型调用。"
-                        : "今日参谋 Token 预算已接近上限，本次已提前结束后续调用。";
-                return new NativeLoopOutcome(true, stopMsg, lastModel, "今日参谋 Token 预算已接近上限");
+                        ? "已为你整理好本地资料卡片；今日参谋预算已接近上限，本次不再继续追加模型调用。"
+                        : "今日参谋预算已接近上限，本次已提前结束后续调用。";
+                return new NativeLoopOutcome(true, stopMsg, lastModel, "今日参谋预算已接近上限");
             }
+            long beforeCall = tokenUsageService != null ? tokenUsageService.getTodayTokens(AGENT_BUDGET_SCENES) : 0L;
             AiService.ToolChatResult res = callModel(messages, tools, false, 90, cb::onDelta);
+            long afterCall = tokenUsageService != null ? tokenUsageService.getTodayTokens(AGENT_BUDGET_SCENES) : 0L;
+            lastStepTokens = Math.max(Math.max(0L, afterCall - beforeCall), Math.max(0L, res.totalTokens()));
             lastModel = Objects.toString(res.modelUsed(), lastModel);
             if (res.toolCallsUnsupported()) {
                 return new NativeLoopOutcome(false, "", lastModel, null);
@@ -505,6 +525,14 @@ public class AgentRuntimeService {
 
             for (AiService.ToolCall tc : res.toolCalls()) {
                 checkCancelled();
+                if (AgentToolRegistry.TOOL_TAILOR_RESUME.equals(tc.name())
+                        && isBudgetExhaustedForFollowUpCall(budget, lastStepTokens, myReserved)) {
+                    messages.add(new JSONObject()
+                            .put("role", "tool")
+                            .put("tool_call_id", tc.id())
+                            .put("content", "{\"blocked\":true,\"error\":\"今日参谋预算已接近上限，已跳过本次简历定制调用\"}"));
+                    continue;
+                }
                 JSONObject parsedArgs = parseArgsQuietly(tc.argumentsJson());
                 AgentToolRegistry.ToolOutcome outcome = executeAndRecord(sessionId, tc.name(), parsedArgs, req, traces, cards, cb);
                 messages.add(new JSONObject()
@@ -514,9 +542,9 @@ public class AgentRuntimeService {
             }
         }
         // 达到最大工具轮次后强制做最后一次无工具汇总回复（同样受步间预算护栏约束）
-        if (isBudgetExhaustedForFollowUpCall(budget)) {
-            return new NativeLoopOutcome(true, "已完成本地资料核对，请结合下方卡片继续操作（今日 Token 预算已接近上限）。",
-                    lastModel, "今日参谋 Token 预算已接近上限");
+        if (isBudgetExhaustedForFollowUpCall(budget, lastStepTokens, myReserved)) {
+            return new NativeLoopOutcome(true, "已完成本地资料核对，请结合下方卡片继续操作（今日参谋预算已接近上限）。",
+                    lastModel, "今日参谋预算已接近上限");
         }
         AiService.ToolChatResult finalRes = callModel(messages, null, false, 60, cb::onDelta);
         String finalText = Objects.toString(finalRes.content(), "").strip();
@@ -525,11 +553,11 @@ public class AgentRuntimeService {
     }
 
     private PlanOutcome tryJsonPlan(
-            String sessionId, ChatRequest req, String userMsg, boolean allowTailor, long budget,
+            String sessionId, ChatRequest req, String userMsg, boolean allowTailor, long budget, long myReserved,
             List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
         checkCancelled();
-        if (isBudgetExhaustedForFollowUpCall(budget)) {
+        if (isBudgetExhaustedForFollowUpCall(budget, 0L, myReserved)) {
             return new PlanOutcome(false, "", "");
         }
         String planPrompt = "可用工具列表：\n" + registry.jsonPlanToolsDescription(allowTailor)
@@ -541,8 +569,12 @@ public class AgentRuntimeService {
         );
         AiService.ToolChatResult planRes;
         JSONObject planJson;
+        long planTokens = 0L;
         try {
+            long beforePlan = tokenUsageService != null ? tokenUsageService.getTodayTokens(AGENT_BUDGET_SCENES) : 0L;
             planRes = callModel(planMsgs, null, true, 60, null);
+            long afterPlan = tokenUsageService != null ? tokenUsageService.getTodayTokens(AGENT_BUDGET_SCENES) : 0L;
+            planTokens = Math.max(Math.max(0L, afterPlan - beforePlan), Math.max(0L, planRes.totalTokens()));
             planJson = AiService.extractJsonObject(planRes.content());
         } catch (RuntimeException e) {
             log.info("参谋 Tier 2 JSON 计划解析失败，自动降级至 Tier 3 确定性编排: {}", e.getMessage());
@@ -566,6 +598,10 @@ public class AgentRuntimeService {
             if (act == null) continue;
             String name = act.optString("tool", "").strip();
             if (registry.spec(name) == null) continue;
+            if (AgentToolRegistry.TOOL_TAILOR_RESUME.equals(name)
+                    && isBudgetExhaustedForFollowUpCall(budget, planTokens, myReserved)) {
+                continue;
+            }
             JSONObject args = act.optJSONObject("args");
             AgentToolRegistry.ToolOutcome outcome = executeAndRecord(sessionId, name, args, req, traces, cards, cb);
             toolDigest.append("\n### 工具结果：").append(name).append("\n").append(outcome.sanitizedOutput()).append("\n");
@@ -576,8 +612,8 @@ public class AgentRuntimeService {
         }
 
         checkCancelled();
-        if (isBudgetExhaustedForFollowUpCall(budget)) {
-            return new PlanOutcome(true, "已基于本机资料整理好下方卡片（今日 Token 预算已接近上限，略过后续润色）。",
+        if (isBudgetExhaustedForFollowUpCall(budget, planTokens, myReserved)) {
+            return new PlanOutcome(true, "已基于本机资料整理好下方卡片（今日参谋预算已接近上限，略过后续润色）。",
                     Objects.toString(planRes.modelUsed(), ""));
         }
         List<JSONObject> synthMsgs = List.of(
@@ -591,12 +627,13 @@ public class AgentRuntimeService {
     }
 
     private DeterministicOutcome runDeterministicFallback(
-            String sessionId, ChatRequest req, String userMsg, boolean allowTailor, long budget,
+            String sessionId, ChatRequest req, String userMsg, boolean allowTailor, long budget, long myReserved,
             List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
         StringBuilder digest = new StringBuilder();
 
-        if (allowTailor && (req.jobId() != null || req.workspaceId() != null)) {
+        if (allowTailor && (req.jobId() != null || req.workspaceId() != null)
+                && !isBudgetExhaustedForFollowUpCall(budget, 0L, myReserved)) {
             JSONObject args = new JSONObject();
             if (req.platform() != null) args.put("platform", req.platform());
             if (req.jobId() != null) args.put("jobId", req.jobId());
@@ -615,7 +652,7 @@ public class AgentRuntimeService {
             digest.append(jobs.sanitizedOutput()).append("\n").append(resume.sanitizedOutput());
         }
 
-        if (!isBudgetExhaustedForFollowUpCall(budget)) {
+        if (!isBudgetExhaustedForFollowUpCall(budget, 0L, myReserved)) {
             try {
                 checkCancelled();
                 List<JSONObject> msgs = List.of(
@@ -642,7 +679,13 @@ public class AgentRuntimeService {
     ) {
         AgentToolRegistry.ToolSpec spec = registry.spec(toolName);
         long t0 = System.currentTimeMillis();
+        boolean trackTailorTokens = tokenUsageService != null && AgentToolRegistry.TOOL_TAILOR_RESUME.equals(toolName);
+        long tailorBefore = trackTailorTokens ? tokenUsageService.getTodayTokens(Set.of(AiScene.RESUME_OPTIMIZE)) : 0L;
         AgentToolRegistry.ToolOutcome outcome = registry.execute(sessionId, toolName, args, req);
+        if (trackTailorTokens) {
+            long tailorDelta = tokenUsageService.getTodayTokens(Set.of(AiScene.RESUME_OPTIMIZE)) - tailorBefore;
+            if (tailorDelta > 0L) tokenUsageService.addAgentAuxTokens(tailorDelta);
+        }
         long elapsed = Math.max(1L, System.currentTimeMillis() - t0);
         ToolTrace trace = new ToolTrace(
                 toolName,

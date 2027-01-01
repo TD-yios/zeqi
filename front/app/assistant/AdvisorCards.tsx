@@ -42,11 +42,17 @@ type TailorChangeItem = {
   rationale?: string
 }
 
+type TrackOption = {
+  id: number
+  name: string
+}
+
 function JobRecommendationsCard({
-  payload, onTailorJob,
+  payload, onTailorJob, zeroKeyMode = false,
 }: {
   payload: Record<string, unknown>
   onTailorJob: (prompt: string, ctx: ChatContextAttachment) => void
+  zeroKeyMode?: boolean
 }) {
   const items = Array.isArray(payload.items) ? (payload.items as JobRecItem[]) : []
   if (!items.length) return null
@@ -101,7 +107,7 @@ function JobRecommendationsCard({
                 )}
               </div>
               <div className="flex shrink-0 items-center gap-1.5">
-                {job.jobId && (
+                {!zeroKeyMode && job.jobId && (
                   <Button
                     type="button"
                     size="sm"
@@ -124,15 +130,32 @@ function JobRecommendationsCard({
                 <Link
                   href={href}
                   prefetch={false}
-                  className="inline-flex h-7 items-center gap-0.5 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground"
+                  className={
+                    zeroKeyMode
+                      ? secondary + ' inline-flex h-7 items-center gap-0.5 rounded-md px-2.5 text-xs font-medium'
+                      : 'inline-flex h-7 items-center gap-0.5 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground'
+                  }
                 >
-                  详情 <ArrowUpRight size={12} />
+                  {zeroKeyMode ? '查看岗位与依据' : '详情'} <ArrowUpRight size={12} />
                 </Link>
               </div>
             </div>
           )
         })}
       </div>
+      {zeroKeyMode && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/70 bg-muted/25 px-4 py-2 text-[11.5px] text-muted-foreground">
+          <span>当前为本机免费模式，可直接使用现有简历投递或开启 AI 解锁一岗一策改简历。</span>
+          <div className="flex items-center gap-3 shrink-0">
+            <Link href="/resumes" prefetch={false} className="text-foreground/85 hover:text-primary hover:underline">
+              查看我的简历
+            </Link>
+            <Link href="/env-config?tab=ai" prefetch={false} className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline">
+              开启 AI 能力 <ArrowUpRight size={11} />
+            </Link>
+          </div>
+        </div>
+      )}
     </div>
   )
 }
@@ -261,10 +284,11 @@ function TailorCandidateCard({
 }
 
 function MemoryProposalCard({
-  payload, liveProposal, onProposalUpdated,
+  payload, liveProposal, tracks = [], onProposalUpdated,
 }: {
   payload: Record<string, unknown>
   liveProposal?: ProposalDto
+  tracks?: TrackOption[]
   onProposalUpdated: (updated: ProposalDto) => void
 }) {
   const proposalId = String(payload.proposalId || liveProposal?.id || '')
@@ -277,6 +301,9 @@ function MemoryProposalCard({
   const [content, setContent] = useState(String(liveProposal?.summary || payload.content || inner.content || ''))
   const [anchor, setAnchor] = useState(String(inner.experienceAnchor || ''))
   const [scope, setScope] = useState(String(inner.reuseScope || 'ALL_RELATED'))
+  const [trackId, setTrackId] = useState<string>(
+    inner.trackId != null && Number(inner.trackId) > 0 ? String(inner.trackId) : ''
+  )
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
 
@@ -288,14 +315,28 @@ function MemoryProposalCard({
     if (nextContent) setContent(nextContent)
     if (typeof lp.experienceAnchor === 'string') setAnchor(lp.experienceAnchor)
     if (typeof lp.reuseScope === 'string' && lp.reuseScope) setScope(lp.reuseScope)
+    if (lp.trackId != null && Number(lp.trackId) > 0) setTrackId(String(lp.trackId))
   }, [liveProposal])
+
+  const selectedTrackName = tracks.find(t => String(t.id) === trackId)?.name
+  const missingTrackForScope = isFact && scope === 'TRACK_ONLY' && !trackId
 
   async function act(endpoint: 'confirm' | 'reject' | 'undo') {
     if (!proposalId || busy) return
+    if (endpoint === 'confirm' && missingTrackForScope) {
+      setErr('选择「仅指定求职方向」时请先选择一个求职方向，或改为其他复用范围。')
+      setEditing(true)
+      return
+    }
     setBusy(true); setErr('')
     try {
       const body = endpoint === 'confirm'
-        ? { content: content.trim(), experienceAnchor: anchor.trim(), reuseScope: scope }
+        ? {
+            content: content.trim(),
+            experienceAnchor: anchor.trim(),
+            reuseScope: scope,
+            ...(scope === 'TRACK_ONLY' && trackId ? { trackId: Number(trackId) } : {}),
+          }
         : {}
       const res = await fetch(`${API_BASE}/api/agent/proposals/${proposalId}/${endpoint}`, {
         method: 'POST',
@@ -316,6 +357,12 @@ function MemoryProposalCard({
       setBusy(false)
     }
   }
+
+  const scopeDisplayLabel = scope === 'PERSONAL_ONLY'
+    ? '仅个人记录（不写入简历）'
+    : scope === 'TRACK_ONLY'
+      ? (selectedTrackName ? `仅限「${selectedTrackName}」方向` : '仅指定求职方向')
+      : '所有相关岗位'
 
   return (
     <div className={card + ' overflow-hidden border-primary/25 bg-card'}>
@@ -347,18 +394,51 @@ function MemoryProposalCard({
               onChange={e => setContent(e.target.value)}
             />
             {isFact && (
-              <div className="grid gap-2 sm:grid-cols-2">
-                <input
-                  className={input}
-                  maxLength={120}
-                  placeholder="所属公司或职位（选填）"
-                  value={anchor}
-                  onChange={e => setAnchor(e.target.value)}
-                />
-                <select className={input} value={scope} onChange={e => setScope(e.target.value)}>
-                  <option value="ALL_RELATED">所有相关岗位可用</option>
-                  <option value="PERSONAL_ONLY">仅个人记录，不写入简历</option>
-                </select>
+              <div className="space-y-2">
+                <div className="grid gap-2 sm:grid-cols-2">
+                  <input
+                    className={input}
+                    maxLength={120}
+                    placeholder="所属公司或职位（选填）"
+                    value={anchor}
+                    onChange={e => setAnchor(e.target.value)}
+                  />
+                  <select
+                    aria-label="补充经历复用范围"
+                    className={input}
+                    value={scope}
+                    onChange={e => {
+                      const nextScope = e.target.value
+                      setScope(nextScope)
+                      if (nextScope === 'TRACK_ONLY' && !trackId && tracks.length === 1) {
+                        setTrackId(String(tracks[0].id))
+                      }
+                    }}
+                  >
+                    <option value="ALL_RELATED">所有相关岗位可用</option>
+                    <option value="TRACK_ONLY">仅指定求职方向可用</option>
+                    <option value="PERSONAL_ONLY">仅个人记录，不写入简历</option>
+                  </select>
+                </div>
+                {scope === 'TRACK_ONLY' && (
+                  tracks.length > 0 ? (
+                    <select
+                      aria-label="指定求职方向"
+                      className={input + ' privacy-mask'}
+                      value={trackId}
+                      onChange={e => setTrackId(e.target.value)}
+                    >
+                      <option value="">请选择具体的求职方向…</option>
+                      {tracks.map(t => (
+                        <option key={t.id} value={String(t.id)}>{t.name}</option>
+                      ))}
+                    </select>
+                  ) : (
+                    <p className="text-xs text-muted-foreground">
+                      暂未配置求职方向，请先前往「求职意向」添加方向或改选其他范围。
+                    </p>
+                  )
+                )}
               </div>
             )}
           </div>
@@ -368,7 +448,7 @@ function MemoryProposalCard({
             {isFact && (anchor || scope) && (
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 {anchor && <span className="privacy-mask">所属经历：{anchor}</span>}
-                <span>使用范围：{scope === 'PERSONAL_ONLY' ? '仅个人记录' : '所有相关岗位'}</span>
+                <span className="privacy-mask">使用范围：{scopeDisplayLabel}</span>
               </div>
             )}
           </>
@@ -425,10 +505,12 @@ function UiHandoffCard({ payload }: { payload: Record<string, unknown> }) {
 }
 
 export function AdvisorCardList({
-  cards, proposalsById, onTailorJob, onReplyPrompt, onProposalUpdated,
+  cards, proposalsById, tracks = [], zeroKeyMode = false, onTailorJob, onReplyPrompt, onProposalUpdated,
 }: {
   cards: AgentCard[]
   proposalsById: Record<string, ProposalDto>
+  tracks?: TrackOption[]
+  zeroKeyMode?: boolean
   onTailorJob: (prompt: string, ctx: ChatContextAttachment) => void
   onReplyPrompt: (text: string, ctx?: ChatContextAttachment) => void
   onProposalUpdated: (updated: ProposalDto) => void
@@ -438,7 +520,7 @@ export function AdvisorCardList({
     <div className="space-y-3 pt-1">
       {cards.map((c, idx) => {
         if (c.type === 'JOB_RECOMMENDATIONS') {
-          return <JobRecommendationsCard key={`rec-${idx}`} payload={c.payload} onTailorJob={onTailorJob} />
+          return <JobRecommendationsCard key={`rec-${idx}`} payload={c.payload} zeroKeyMode={zeroKeyMode} onTailorJob={onTailorJob} />
         }
         if (c.type === 'TAILOR_CANDIDATE') {
           return <TailorCandidateCard key={`tailor-${idx}`} payload={c.payload} onReplyPrompt={onReplyPrompt} />
@@ -450,6 +532,7 @@ export function AdvisorCardList({
               key={`prop-${pid || idx}`}
               payload={c.payload}
               liveProposal={pid ? proposalsById[pid] : undefined}
+              tracks={tracks}
               onProposalUpdated={onProposalUpdated}
             />
           )

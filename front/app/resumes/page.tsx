@@ -1218,7 +1218,7 @@ export default function ResumesCenterPage() {
           ? selectedTailoredId
           : remainingTailored[0]?.id ?? null
       await loadList({ selectTailoredId: nextTailoredId })
-      setNotice({ type: 'info', text: data.message || `已批量清理 ${deletedSet.size} 份 AI 简历优化记录。` })
+      setNotice({ type: 'info', text: data.message || `已批量清理 ${deletedSet.size} 份岗位定制稿。` })
     } catch {
       setNotice({ type: 'error', text: '批量清理请求失败，请检查后端服务。' })
     } finally {
@@ -1647,7 +1647,7 @@ export default function ResumesCenterPage() {
                 <span>本岗定制打招呼开场白</span>
                 <InfoTip
                   maxWidth={320}
-                  content="在 Boss 对应岗位点「打招呼」时，系统会自动优先匹配这份 AI 简历优化方案并带出这段开场白。"
+                  content="在 Boss 对应岗位点「打招呼」时，系统会自动优先匹配这份岗位定制稿并带出这段开场白。"
                 />
               </CardTitle>
               <Button
@@ -2545,15 +2545,15 @@ export default function ResumesCenterPage() {
                     </p>
                   </div>
                   <div className="rounded-xl border border-border/70 bg-slate-50/70 dark:bg-white/[0.02] p-3.5 space-y-1">
-                    <div className="font-semibold text-foreground">② 切到「AI 简历优化」</div>
+                    <div className="font-semibold text-foreground">② 切到「岗位定制稿」</div>
                     <p className="text-[11.5px] text-muted-foreground leading-5">
-                      基于原版针对任意高分岗位或外部 JD 定向优化，单独归档不污染原版母版库。
+                      基于原始简历针对任意高分岗位或外部 JD 定向定制，单独归档不污染原简历。
                     </p>
                   </div>
                   <div className="rounded-xl border border-border/70 bg-slate-50/70 dark:bg-white/[0.02] p-3.5 space-y-1">
                     <div className="font-semibold text-foreground">③ 全站零散入口收口</div>
                     <p className="text-[11.5px] text-muted-foreground leading-5">
-                      求职意向、平台配置与单岗打招呼统一选模板，有 AI 简历优化方案时打招呼自动优先推荐。
+                      求职意向、平台配置与单岗打招呼统一选简历，有已采纳的岗位定制稿时打招呼自动优先推荐。
                     </p>
                   </div>
                 </div>
@@ -3207,7 +3207,7 @@ export default function ResumesCenterPage() {
                                       {item.title || item.fileName}
                                     </div>
                                     {(item.targetCompanyName || item.targetJobTitle) && (
-                                      <div className="truncate text-[10.5px] text-muted-foreground">
+                                      <div className="privacy-mask truncate text-[10.5px] text-muted-foreground">
                                         {item.targetCompanyName ? `${item.targetCompanyName} · ` : ''}
                                         {item.targetJobTitle}
                                       </div>
@@ -3253,7 +3253,7 @@ export default function ResumesCenterPage() {
                   <Card>
                     <CardContent className="p-12 text-center text-sm text-muted-foreground">
                       <Loader2 className="h-5 w-5 animate-spin inline mr-2 text-violet-600" />
-                      正在加载 AI 简历优化看板...
+                      正在加载岗位定制工作台...
                     </CardContent>
                   </Card>
                 ) : (

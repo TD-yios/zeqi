@@ -87,6 +87,8 @@ export default function AdvisorPage() {
   const [uploadingAttachment, setUploadingAttachment] = useState(false)
   const [dragActive, setDragActive] = useState(false)
   const [enablingAgent, setEnablingAgent] = useState(false)
+  const [tracks, setTracks] = useState<Array<{ id: number; name: string }>>([])
+  const [activeSupportsVision, setActiveSupportsVision] = useState<boolean | null>(null)
 
   const [streaming, setStreaming] = useState(false)
   const [streamText, setStreamText] = useState('')
@@ -123,13 +125,60 @@ export default function AdvisorPage() {
     }
   }, [])
 
+  const switchTab = useCallback((next: 'chat' | 'profile') => {
+    setActiveTab(next)
+    try {
+      const url = new URL(window.location.href)
+      if (next === 'profile') {
+        url.searchParams.set('view', 'profile')
+        url.searchParams.delete('tab')
+      } else {
+        url.searchParams.delete('view')
+        url.searchParams.delete('tab')
+      }
+      window.history.replaceState(null, '', url.pathname + url.search)
+    } catch {}
+  }, [])
+
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    if (params.get('tab') === 'memory' || params.get('view') === 'profile') {
-      setActiveTab('profile')
+    const syncFromLocation = () => {
+      const params = new URLSearchParams(window.location.search)
+      if (params.get('tab') === 'memory' || params.get('view') === 'profile') {
+        setActiveTab('profile')
+      }
     }
+    syncFromLocation()
+    window.addEventListener('popstate', syncFromLocation)
     void loadWorkbench()
+    void fetch(`${API_BASE}/api/tracks`, { cache: 'no-store' })
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (data && Array.isArray(data.tracks)) {
+          setTracks((data.tracks as Array<{ id?: number; name?: string }>)
+            .filter(t => typeof t.id === 'number' && typeof t.name === 'string')
+            .map(t => ({ id: t.id!, name: t.name! })))
+        }
+      })
+      .catch(() => {})
+    return () => window.removeEventListener('popstate', syncFromLocation)
   }, [loadWorkbench])
+
+  useEffect(() => {
+    if (!brief?.aiConfigured) {
+      setActiveSupportsVision(null)
+      return
+    }
+    let cancelled = false
+    void fetch(`${API_BASE}/api/agent/models`, { cache: 'no-store' })
+      .then(r => r.ok ? r.json() : null)
+      .then(data => {
+        if (!cancelled && data && typeof data.activeSupportsVision === 'boolean') {
+          setActiveSupportsVision(data.activeSupportsVision)
+        }
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [brief?.aiConfigured, brief?.activeModelName])
 
   useEffect(() => {
     if (activeTab === 'chat' && (messages.length > 0 || streaming)) {
@@ -330,7 +379,17 @@ export default function AdvisorPage() {
           ? '请帮我分析附带截图中的关键信息，并结合我的求职情况给出建议。'
           : '请帮我解读附带的文档内容，并结合我的简历与求职方向给出实用建议。'
     )
-    const ctx = overrideCtx !== undefined ? overrideCtx : context
+    const ctx: ChatContextAttachment | null = overrideCtx !== undefined
+      ? (overrideCtx === null
+          ? null
+          : {
+              // 保留用户通过「关联」显式选中的简历/方向/岗位上下文，绝不因点快捷胶囊而默默丢失
+              ...(overrideCtx.jobId
+                ? { resumeId: context?.resumeId }
+                : (context ?? {})),
+              ...overrideCtx,
+            })
+      : context
 
     setError('')
     if (clearDraft) {
@@ -565,8 +624,19 @@ export default function AdvisorPage() {
             )}
           </div>
           {attachments.some(a => a.kind === 'IMAGE') && (
+            activeSupportsVision === false ? (
+              <p className="rounded-lg border border-amber-500/30 bg-amber-500/[0.07] px-2.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-300">
+                当前所选模型未开启识图能力，发送前请点击下方模型切换器选择带「识图」标的模型（截图仅本次对话使用且无法自动打码，请确认不含手机号、身份证等隐私）。
+              </p>
+            ) : (
+              <p className="text-[11px] text-muted-foreground">
+                提示：截图仅用于本次对话（不写入简历库、不保存原图），无法自动打码，发送前请确认不含手机号、身份证等隐私。
+              </p>
+            )
+          )}
+          {attachments.some(a => a.kind === 'DOCUMENT') && !attachments.some(a => a.kind === 'IMAGE') && (
             <p className="text-[11px] text-muted-foreground">
-              提示：截图无法自动打码，发送前请确认不含手机号、身份证等敏感隐私（需多模态模型支持看图）。
+              附带文档已本机脱敏，仅作本次对话参考，不会自动写入简历库（长期保存与反复定制请上传至「简历中心」）。
             </p>
           )}
         </div>
@@ -577,7 +647,7 @@ export default function AdvisorPage() {
         rows={inConversation ? 2 : 3}
         maxLength={2000}
         aria-label="向择栖参谋提问"
-        placeholder="直接交代求职任务，支持粘贴截图或拖入 PDF / Word 文档…"
+        placeholder="直接交代求职任务，或粘贴截图 / 拖入 PDF、Word 文档（仅本次对话参考，不写入简历库）…"
         className="privacy-mask max-h-40 min-h-[48px] w-full resize-none bg-transparent px-1.5 py-1 text-[14.5px] leading-6 text-foreground outline-none placeholder:text-muted-foreground/80"
         value={draft}
         onChange={e => setDraft(e.target.value)}
@@ -618,7 +688,7 @@ export default function AdvisorPage() {
             type="button"
             disabled={streaming || uploadingAttachment}
             onClick={() => fileInputRef.current?.click()}
-            title="上传截图（支持 Ctrl+V 粘贴或拖拽）或 PDF / Word / TXT 文档（自动脱敏）"
+            title="附带截图（Ctrl+V 粘贴或拖拽）或 PDF / Word / TXT 文档，仅本次对话参考，不写入简历库"
             className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-card px-2.5 text-xs text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50 cursor-pointer"
           >
             <ImagePlus size={13.5} className="shrink-0" />
@@ -628,9 +698,9 @@ export default function AdvisorPage() {
           {showZeroKeyPill ? (
             <div className="inline-flex h-8 items-center gap-2 rounded-full border border-border/80 bg-card px-3 text-[11.5px] text-muted-foreground">
               <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
-              <span>当前为本机 0-Key 模式</span>
+              <span>当前为本机免费模式</span>
               <Link href="/env-config?tab=ai" prefetch={false} className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline">
-                配置模型 <ArrowUpRight size={11} />
+                开启 AI 能力 <ArrowUpRight size={11} />
               </Link>
             </div>
           ) : brief?.aiConfigured ? (
@@ -640,6 +710,7 @@ export default function AdvisorPage() {
               onModelChanged={nextModel => {
                 setBrief(prev => (prev ? { ...prev, activeModelName: nextModel } : prev))
               }}
+              onVisionSupportChange={setActiveSupportsVision}
             />
           ) : null}
         </div>
@@ -687,7 +758,7 @@ export default function AdvisorPage() {
               </h1>
               <InfoTip
                 maxWidth={340}
-                content="基于你的本机简历、补充经历与本地岗位库提供挑岗、改简历与面试准备；所有个人资料仅存本机，外发前自动脱敏。如需隐藏本模块或设置每日 Token 预算，可前往「设置 → AI 策略」。"
+                content="基于你的本机简历、补充经历与本地岗位库提供挑岗、改简历与面试准备；所有个人资料仅存本机，外发前自动脱敏。如需隐藏对话入口或调整每日预算阈值，可前往「设置 → AI 策略」。"
               />
             </div>
           </>
@@ -698,7 +769,7 @@ export default function AdvisorPage() {
               type="button"
               role="tab"
               aria-selected={activeTab === 'chat'}
-              onClick={() => setActiveTab('chat')}
+              onClick={() => switchTab('chat')}
               className={floatingTabButtonClass(activeTab === 'chat', 'primary')}
             >
               <Sparkles className="h-3.5 w-3.5 shrink-0" />
@@ -709,7 +780,7 @@ export default function AdvisorPage() {
               type="button"
               role="tab"
               aria-selected={activeTab === 'profile'}
-              onClick={() => setActiveTab('profile')}
+              onClick={() => switchTab('profile')}
               className={floatingTabButtonClass(activeTab === 'profile', 'primary')}
             >
               <BookUser className="h-3.5 w-3.5 shrink-0" />
@@ -780,7 +851,7 @@ export default function AdvisorPage() {
               </span>
               <p className="text-sm font-semibold text-foreground">松开即可附带截图或文档</p>
               <p className="text-xs text-muted-foreground">
-                支持 PNG / JPG / WebP 截图，以及 PDF / Word (.docx) / TXT / Markdown 文档（自动本地脱敏）
+                支持 PNG / JPG / WebP 截图及 PDF / Word (.docx) / TXT 文档（自动本机脱敏，仅本次对话参考，不写入简历库）
               </p>
             </div>
           )}
@@ -827,47 +898,133 @@ export default function AdvisorPage() {
                 <Button size="sm" disabled={enablingAgent} onClick={() => void enableAdvisorNow()}>
                   {enablingAgent ? '开启中…' : '重新开启择栖参谋'}
                 </Button>
-                <Button size="sm" variant="outline" onClick={() => setActiveTab('profile')}>
+                <Button size="sm" variant="outline" onClick={() => switchTab('profile')}>
                   查看我的资料
                 </Button>
               </div>
             </div>
           ) : !inConversation ? (
-            /* 极简 4 层居中主舞台：呼吸问候 → 核心控制台 → 单排轻量技能胶囊 → 不截断短句滚动情报带 */
+            /* 极简居中主舞台：问候 → 固定最高优待办（有急事才显） → 核心控制台 → 单排技能胶囊 → 次要滚动情报带 */
             <div className="relative z-10 min-h-0 flex-1 overflow-y-auto px-5 sm:px-8">
               {loading && !brief ? (
                 <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                   正在整理你的求职进展…
                 </div>
-              ) : (
+              ) : (() => {
+                const onboardingHl = brief?.highlights?.find(h => h.kind === 'ONBOARDING')
+                const exploreHl = brief?.highlights?.find(h => h.kind === 'EXPLORE')
+                const interviewProg = brief?.recentProgress?.find(p => p.kind === 'INTERVIEW')
+                const draftProg = brief?.recentProgress?.find(p => p.kind === 'DRAFT_PENDING')
+
+                const pinnedAction = onboardingHl
+                  ? {
+                      tag: '第一步',
+                      title: onboardingHl.title,
+                      detail: onboardingHl.detail,
+                      actionLabel: onboardingHl.actionLabel,
+                      href: onboardingHl.href || '/resumes',
+                      privacyMask: false,
+                      onAction: undefined as (() => void) | undefined,
+                    }
+                  : interviewProg
+                    ? {
+                        tag: '即将面试',
+                        title: `${interviewProg.company}${interviewProg.title ? ` · ${interviewProg.title}` : ''}`,
+                        detail: interviewProg.summary,
+                        actionLabel: interviewProg.actionLabel,
+                        href: interviewProg.actionType === 'CHAT_PROMPT' ? null : (interviewProg.href || '/offers'),
+                        privacyMask: true,
+                        onAction: interviewProg.actionType === 'CHAT_PROMPT' && interviewProg.promptText
+                          ? () => void sendMessage(interviewProg.promptText!, {
+                              label: `${interviewProg.company} · ${interviewProg.title}`,
+                              platform: interviewProg.platform || undefined,
+                              jobId: interviewProg.jobId || undefined,
+                              trackId: interviewProg.trackId || undefined,
+                              sceneHint: 'INTERVIEW_PREP',
+                            })
+                          : undefined,
+                      }
+                    : draftProg
+                      ? {
+                          tag: '待采纳草稿',
+                          title: `${draftProg.company}${draftProg.title ? ` · ${draftProg.title}` : ''}`,
+                          detail: draftProg.summary,
+                          actionLabel: draftProg.actionLabel,
+                          href: draftProg.href || '/resumes?tab=tailored',
+                          privacyMask: true,
+                          onAction: undefined as (() => void) | undefined,
+                        }
+                      : exploreHl
+                        ? {
+                            tag: '下一步',
+                            title: exploreHl.title,
+                            detail: exploreHl.detail,
+                            actionLabel: exploreHl.actionLabel,
+                            href: exploreHl.href || '/preferences',
+                            privacyMask: false,
+                            onAction: undefined as (() => void) | undefined,
+                          }
+                        : null
+
+                return (
                 <div className="mx-auto flex min-h-full max-w-[700px] flex-col justify-center py-8">
-                  {/* 层 1：呼吸光晕徽章 + 极简单句问候 */}
+                  {/* 层 1：温润瓷感徽章 + 极简单句问候 */}
                   <motion.div
                     initial={reducedMotion ? false : { opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.28, ease: 'easeOut' }}
-                    className="mb-7 text-center"
+                    className="mb-6 text-center"
                   >
-                    <div className="relative mx-auto mb-3.5 flex h-12 w-12 items-center justify-center">
-                      {!reducedMotion && (
-                        <motion.span
-                          aria-hidden="true"
-                          animate={{ scale: [1, 1.2, 1], opacity: [0.22, 0.45, 0.22] }}
-                          transition={{ duration: 3.8, repeat: Infinity, ease: 'easeInOut' }}
-                          className="absolute inset-0 rounded-2xl bg-primary/20 blur-[8px]"
-                        />
-                      )}
-                      <span className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/25 bg-gradient-to-br from-primary/15 via-primary/[0.07] to-card text-primary shadow-[0_4px_14px_-4px_hsl(var(--primary)/0.25)] ring-1 ring-inset ring-white/70 dark:ring-white/10">
+                    <div className="relative mx-auto mb-3.5 flex h-11 w-11 items-center justify-center">
+                      <span className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/25 bg-primary/10 text-primary shadow-xs">
                         <Sparkles size={20} />
                       </span>
                     </div>
                     <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[26px]">
-                      {brief?.greeting || '你好'}，今天想先解决哪件事？
+                      {onboardingHl
+                        ? `${brief?.greeting || '你好'}，先上传第一份简历开始吧`
+                        : `${brief?.greeting || '你好'}，今天想先解决哪件事？`}
                     </h2>
                   </motion.div>
 
+                  {/* 置顶最高优先级行动提醒（仅在冷启动 / 即将面试 / 待采纳草稿 / 缺方向时固定呈现，避免重要提醒埋进轮播） */}
+                  {pinnedAction && (
+                    <motion.div
+                      initial={reducedMotion ? false : { opacity: 0, y: 8 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      transition={{ duration: 0.24, ease: 'easeOut' }}
+                      aria-label="当前最优先行动"
+                      className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/25 bg-card/95 px-4 py-3 shadow-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="rounded-full bg-primary/12 px-2 py-0.5 text-[11px] font-semibold text-primary">
+                            {pinnedAction.tag}
+                          </span>
+                          <span className={`truncate text-sm font-semibold text-foreground ${pinnedAction.privacyMask ? 'privacy-mask' : ''}`}>
+                            {pinnedAction.title}
+                          </span>
+                        </div>
+                        <p className={`text-xs leading-5 text-muted-foreground ${pinnedAction.privacyMask ? 'privacy-mask' : ''}`}>
+                          {pinnedAction.detail}
+                        </p>
+                      </div>
+                      {pinnedAction.onAction ? (
+                        <Button type="button" size="sm" className="h-8 shrink-0 rounded-full px-3.5 text-xs" onClick={pinnedAction.onAction}>
+                          {pinnedAction.actionLabel}
+                        </Button>
+                      ) : pinnedAction.href ? (
+                        <Button size="sm" asChild className="h-8 shrink-0 rounded-full px-3.5 text-xs">
+                          <Link href={pinnedAction.href} prefetch={false}>
+                            {pinnedAction.actionLabel} <ArrowUpRight size={13} />
+                          </Link>
+                        </Button>
+                      ) : null}
+                    </motion.div>
+                  )}
+
                   {error && (
-                    <div role="alert" className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+                    <div role="alert" className="privacy-mask mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
                       <span>{error}</span>
                       <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
                     </div>
@@ -891,18 +1048,29 @@ export default function AdvisorPage() {
                   >
                     {SKILL_PILLS.map(skill => {
                       const Icon = skill.icon
+                      const needsAi = showZeroKeyPill && !skill.localFree
                       return (
                         <button
                           key={skill.label}
                           type="button"
+                          title={needsAi ? '该功能需在「设置 → AI 模型」开启 AI 能力后使用' : undefined}
                           onClick={() => void sendMessage(skill.prompt, { label: skill.label, sceneHint: skill.sceneHint })}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-card/95 px-3.5 py-1.5 text-[13px] font-medium text-foreground/85 shadow-[0_1px_3px_rgba(15,23,42,0.04)] transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-card hover:text-primary hover:shadow-sm cursor-pointer"
+                          className={`inline-flex items-center gap-1.5 rounded-full border bg-card/95 px-3.5 py-1.5 text-[13px] font-medium shadow-[0_1px_3px_rgba(15,23,42,0.04)] transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-card hover:text-primary hover:shadow-sm cursor-pointer ${
+                            needsAi
+                              ? 'border-border/60 text-muted-foreground'
+                              : 'border-border/80 text-foreground/85'
+                          }`}
                         >
-                          <Icon size={13.5} className="shrink-0 text-primary/80" />
+                          <Icon size={13.5} className={`shrink-0 ${needsAi ? 'text-muted-foreground/75' : 'text-primary/80'}`} />
                           <span>{skill.label}</span>
                           {skill.localFree && showZeroKeyPill && (
                             <span className="rounded-full bg-primary/10 px-1.5 py-0.2 text-[10px] font-medium text-primary">
                               本机免费
+                            </span>
+                          )}
+                          {needsAi && (
+                            <span className="rounded-full bg-muted px-1.5 py-0.2 text-[10px] font-normal text-muted-foreground">
+                              需开启 AI
                             </span>
                           )}
                         </button>
@@ -920,12 +1088,13 @@ export default function AdvisorPage() {
                       <AdvisorLiveTicker
                         brief={brief}
                         onSendPrompt={(text, ctx) => void sendMessage(text, ctx)}
-                        onOpenProfile={() => setActiveTab('profile')}
+                        onOpenProfile={() => switchTab('profile')}
                       />
                     </motion.div>
                   )}
                 </div>
-              )}
+                )
+              })()}
             </div>
           ) : (
             <>
@@ -996,6 +1165,8 @@ export default function AdvisorPage() {
                             <AdvisorCardList
                               cards={msg.cards}
                               proposalsById={proposalsById}
+                              tracks={tracks}
+                              zeroKeyMode={msg.tierUsed === 'ZERO_KEY'}
                               onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
                               onReplyPrompt={(prefix, ctx) => {
                                 setDraft(prefix)
@@ -1034,6 +1205,8 @@ export default function AdvisorPage() {
                         <AdvisorCardList
                           cards={streamCards}
                           proposalsById={proposalsById}
+                          tracks={tracks}
+                          zeroKeyMode={showZeroKeyPill}
                           onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
                           onReplyPrompt={(prefix, ctx) => {
                             setDraft(prefix)
@@ -1056,7 +1229,7 @@ export default function AdvisorPage() {
               <div className="shrink-0 border-t border-border/60 bg-card px-4 sm:px-8 py-3">
                 <div className="mx-auto max-w-3xl space-y-2">
                   {error && (
-                    <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+                    <div role="alert" className="privacy-mask flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
                       <span>{error}</span>
                       <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
                     </div>

@@ -299,7 +299,7 @@ describe('Workbench regressions in the embedded frontend', {
     })
     const main = page.getByRole('main')
     await main.getByText(/今日新增 8 个符合求职方向的岗位/).waitFor()
-    await main.getByText(/当前为本机 0-Key 模式/).waitFor()
+    await main.getByText(/当前为本机免费模式/).waitFor()
     // 动态滚动情报带支持切换查看近期求职进展，并切回焦点条触发流式对话
     await main.getByRole('tab', { name: '切换到第 2 条动态' }).click()
     await main.getByText(/青禾零售 · 电商运营主管/).waitFor()
@@ -1311,35 +1311,50 @@ describe('Workbench regressions in the embedded frontend', {
     })
     const sw = settingsPage.getByRole('switch', { name: '参谋 AI 对话开关' })
     const sidebarLink = settingsPage.locator('.zeqi-sidebar a', { hasText: '择栖参谋' })
+    const profileFallbackLink = settingsPage.locator('.zeqi-sidebar a', { hasText: '职业资料' })
     await sw.waitFor()
     await sidebarLink.waitFor({ state: 'visible' })
     assert.equal(await sw.getAttribute('aria-checked'), 'true')
     await sw.click()
     await sidebarLink.waitFor({ state: 'detached' })
-    assert.equal(await sidebarLink.count(), 0)
+    await profileFallbackLink.waitFor({ state: 'visible' })
+    assert.equal(await profileFallbackLink.getAttribute('href'), '/assistant?view=profile')
     await sw.click()
     await sidebarLink.waitFor({ state: 'visible' })
-    assert.equal(await sidebarLink.count(), 1)
+    assert.equal(await profileFallbackLink.count(), 0)
     await settingsPage.getByRole('button', { name: '10 万', exact: true }).click()
-    await settingsPage.getByText(/每日 Token 上限已设为 100,000/).waitFor()
+    await settingsPage.getByText(/每日预算上限已设为 100,000/).waitFor()
     assert.equal(settingsPayloads.length, 3)
     assert.equal(settingsPayloads[0].agentEnabled, false)
     assert.equal(settingsPayloads[1].agentEnabled, true)
     assert.equal(settingsPayloads[2].dailyTokenBudget, 100000)
 
-    // 2. 参谋页统一 FloatingTabBar 原地切换「我的资料」、无多余齿轮按钮，控制台原地切模型、「关联」、传图/文档附件与 Markdown 富文本正常
+    // 2. 参谋页：置顶面试高优行动、统一 FloatingTabBar 原地切换「我的资料」、Portal 模型切换、关联简历不因点技能胶囊丢失、传图/文档附件与 Markdown 富文本正常
+    brief.recentProgress = [{
+      kind: 'INTERVIEW',
+      platform: 'boss',
+      jobId: 88,
+      company: '青禾零售',
+      title: '门店运营主管',
+      summary: '已安排明天下午 15:00 面试，建议提前过一遍真实经历追问。',
+      actionLabel: '帮我准备面试',
+      actionType: 'CHAT_PROMPT',
+      promptText: '请结合我的简历和已确认经历帮我准备青禾零售面试',
+    }]
     const chatPayloads = []
     const modelSwitchPayloads = []
     const ctxPage = await openPage(t, '/assistant', (path, req) => {
       if (path === '/api/agent/workbench') return brief
+      if (path === '/api/tracks') return { success: true, tracks: [{ id: 7, name: '门店运营方向' }] }
       if (path === '/api/agent/models') {
         return {
           followPrimary: true,
           activeProviderId: 'p-1',
           activeProviderName: '主力网关',
           activeModel: brief.activeModelName,
+          activeSupportsVision: brief.activeModelName === 'gpt-4o',
           providers: [
-            { id: 'p-1', name: '主力网关', primary: true, defaultModel: 'DeepSeek-V3', models: ['DeepSeek-V3', 'gpt-4o'], supportsVision: true },
+            { id: 'p-1', name: '主力网关', primary: true, defaultModel: 'DeepSeek-V3', models: ['DeepSeek-V3', 'gpt-4o'], supportsVision: true, visionModels: ['gpt-4o'] },
           ],
         }
       }
@@ -1353,8 +1368,9 @@ describe('Workbench regressions in the embedded frontend', {
           activeProviderId: body.providerId || 'p-1',
           activeProviderName: '主力网关',
           activeModel: brief.activeModelName,
+          activeSupportsVision: brief.activeModelName === 'gpt-4o',
           providers: [
-            { id: 'p-1', name: '主力网关', primary: true, defaultModel: 'DeepSeek-V3', models: ['DeepSeek-V3', 'gpt-4o'], supportsVision: true },
+            { id: 'p-1', name: '主力网关', primary: true, defaultModel: 'DeepSeek-V3', models: ['DeepSeek-V3', 'gpt-4o'], supportsVision: true, visionModels: ['gpt-4o'] },
           ],
         }
       }
@@ -1371,9 +1387,21 @@ describe('Workbench regressions in the embedded frontend', {
       }
     })
     assert.equal(await ctxPage.getByRole('link', { name: '参谋设置' }).count(), 0)
-    // 原地切模型：点模型胶囊直接弹层选择 gpt-4o，无需跳转设置页
+    // 欢迎页第一眼固定亮出即将面试提醒（不藏进轮播）
+    await ctxPage.getByLabel('当前最优先行动').getByText(/即将面试/).waitFor()
+    await ctxPage.getByLabel('当前最优先行动').getByText(/青禾零售 · 门店运营主管/).waitFor()
+    // 先关联简历 #1，再点击快捷技能胶囊「帮我挑岗位」：请求必须完整保留用户显式选中的 resumeId=1
+    await ctxPage.getByRole('button', { name: '关联本地岗位或简历' }).click()
+    await ctxPage.getByRole('button', { name: '我的简历' }).click()
+    await ctxPage.getByRole('button', { name: /电商运营主管/ }).click()
+    await ctxPage.getByText('已关联：简历 · 电商运营主管').waitFor()
+    await ctxPage.getByRole('button', { name: '帮我挑岗位' }).click()
+    await ctxPage.locator('strong', { hasText: '青禾零售' }).waitFor()
+    assert.equal(chatPayloads[0].resumeId, 1)
+    assert.equal(chatPayloads[0].sceneHint, 'RECOMMEND_JOBS')
+    // 原地切模型：点模型胶囊通过 Portal 弹层选择 gpt-4o，无需跳转设置页
     await ctxPage.getByRole('button', { name: /切换参谋模型/ }).click()
-    await ctxPage.getByRole('dialog', { name: '选择择栖参谋模型' }).getByRole('button', { name: 'gpt-4o' }).click()
+    await ctxPage.getByRole('dialog', { name: '选择择栖参谋模型' }).getByRole('button', { name: /gpt-4o/ }).click()
     await ctxPage.getByRole('button', { name: /切换参谋模型（当前：gpt-4o）/ }).waitFor()
     assert.equal(modelSwitchPayloads.length, 1)
     assert.equal(modelSwitchPayloads[0].providerId, 'p-1')
@@ -1393,16 +1421,14 @@ describe('Workbench regressions in the embedded frontend', {
     ])
     await ctxPage.getByText('HR沟通截图.png').waitFor()
     await ctxPage.getByText(/320 字 · 已脱敏/).waitFor()
-    await ctxPage.getByText(/截图无法自动打码/).waitFor()
+    await ctxPage.getByText(/截图仅用于本次对话/).waitFor()
     await ctxPage.getByRole('button', { name: '发送' }).click()
-    await ctxPage.locator('strong', { hasText: '青禾零售' }).waitFor()
-    assert.equal(await ctxPage.getByText('**青禾零售**').count(), 0)
-    await ctxPage.getByText(/已核对 1 项本地资料/).waitFor()
-    assert.equal(chatPayloads.length, 1)
-    assert.equal(chatPayloads[0].attachments.length, 2)
-    assert.equal(chatPayloads[0].attachments[0].kind, 'IMAGE')
-    assert.equal(chatPayloads[0].attachments[1].kind, 'DOCUMENT')
-    assert.equal(chatPayloads[0].attachments[1].name, '外部运营JD.pdf')
+    await ctxPage.getByText(/已核对 1 项本地资料/).first().waitFor()
+    assert.equal(chatPayloads.length, 2)
+    assert.equal(chatPayloads[1].attachments.length, 2)
+    assert.equal(chatPayloads[1].attachments[0].kind, 'IMAGE')
+    assert.equal(chatPayloads[1].attachments[1].kind, 'DOCUMENT')
+    assert.equal(chatPayloads[1].attachments[1].name, '外部运营JD.pdf')
 
     // 3. 简历中心：0 份定制稿时点「针对岗位优化」原地弹窗，关闭后仍停留在「我的简历」且预览态无重复导出/预览按钮
     const resumePage = await openPage(t, '/resumes', resumeApi(true))

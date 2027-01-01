@@ -147,11 +147,11 @@ function PromptSettingsBody({
       })
       const data = await res.json().catch(() => ({}))
       if (!res.ok || !data.success) {
-        setFeedback({ success: false, text: data.message || "保存 AI 参谋高级设置失败" })
+        setFeedback({ success: false, text: data.message || "保存深度研判高级设置失败" })
         return
       }
       applySettings(data)
-      const msg = data.message || "已保存 AI 参谋高级设置（下次重评或生成面试攻略立即生效）"
+      const msg = data.message || "已保存深度研判高级设置（下次重评或生成面试攻略立即生效）"
       setFeedback({ success: true, text: msg })
       onSaved?.(msg)
     } catch {
@@ -165,14 +165,14 @@ function PromptSettingsBody({
     return (
       <div className="py-10 flex items-center justify-center gap-2 text-xs text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin text-violet-500" />
-        <span>加载 AI 参谋提示词配置...</span>
+        <span>加载深度研判提示词配置...</span>
       </div>
     )
   }
   if (!loaded) {
     return (
       <div role="alert" className="flex items-center justify-between gap-3 text-xs">
-        <span>{feedback?.text || "加载 AI 参谋提示词配置失败"}</span>
+        <span>{feedback?.text || "加载深度研判提示词配置失败"}</span>
         <Button type="button" size="sm" variant="outline" onClick={() => setLoadAttempt((n) => n + 1)}>重试读取</Button>
       </div>
     )

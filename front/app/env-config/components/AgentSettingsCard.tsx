@@ -78,7 +78,7 @@ export default function AgentSettingsCard() {
       const resolved = Boolean(data.agentEnabled ?? next)
       setAgentEnabled(resolved)
       notifyAgentEnabledChanged(resolved)
-      setFeedback({ ok: true, text: resolved ? '已开启择栖参谋，左侧导航栏入口已恢复' : '已关闭择栖参谋，已从左侧导航栏隐藏且绝不外发模型请求' })
+      setFeedback({ ok: true, text: resolved ? '已开启择栖参谋，左侧导航栏已恢复「择栖参谋」入口' : '已关闭择栖参谋对话（左侧导航保留「职业资料」入口），且绝不外发模型请求' })
     } catch {
       setFeedback({ ok: false, text: '保存参谋对话开关失败，请稍后重试。' })
     } finally {
@@ -105,8 +105,8 @@ export default function AgentSettingsCard() {
       setFeedback({
         ok: true,
         text: resolved === 0
-          ? '已保存：择栖参谋每日 Token 硬上限已关闭（不限制）'
-          : `已保存：择栖参谋每日 Token 上限已设为 ${resolved.toLocaleString()}`,
+          ? '已保存：择栖参谋每日预算上限已关闭（不限制）'
+          : `已保存：择栖参谋每日预算上限已设为 ${resolved.toLocaleString()} Tokens（达线后停止后续调用）`,
       })
     } catch {
       setFeedback({ ok: false, text: '保存每日 Token 上限失败，请稍后重试。' })
@@ -129,13 +129,13 @@ export default function AgentSettingsCard() {
             )}
             <InfoTip
               maxWidth={340}
-              content="控制是否在左侧导航栏展示并启用「择栖参谋」，同时管理每日 Token 消耗硬上限。关闭后自动从侧栏隐藏且绝不外发模型请求，你的简历与职业资料仍保留本机。"
+              content="控制是否在左侧导航栏启用「择栖参谋」AI 对话，并设置每日额度预算阈值。关闭后左侧导航改为展示「职业资料」且绝不外发模型请求，你的简历与职业资料仍完整保留在本机。"
             />
           </CardTitle>
 
           <div className="flex shrink-0 items-center gap-2.5">
             <span className={`text-xs font-medium ${agentEnabled ? 'text-primary' : 'text-muted-foreground'}`}>
-              {agentEnabled ? '择栖参谋已开启' : '择栖参谋已关闭（侧栏隐藏）'}
+              {agentEnabled ? '择栖参谋已开启' : '参谋对话已关闭（保留职业资料）'}
             </span>
             <Switch
               checked={agentEnabled}
@@ -150,7 +150,7 @@ export default function AgentSettingsCard() {
       <CardContent className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-muted/35 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
           <span>
-            关闭后将从左侧导航栏隐藏「择栖参谋」且绝不外发模型请求；开启后仅在你主动发问时按需消耗额度。
+            关闭后将隐藏「择栖参谋」AI 对话入口（侧栏保留「职业资料」入口），且绝不外发模型请求；开启后仅在你主动发问时按需消耗额度。
           </span>
           <div className="flex shrink-0 items-center gap-3">
             {agentEnabled && (
@@ -175,10 +175,10 @@ export default function AgentSettingsCard() {
         <div className="space-y-2.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Label htmlFor="agent-daily-token-budget" className="text-xs font-medium text-foreground">
-              参谋每日 Token 硬上限
+              参谋每日预算阈值（Token 额度）
             </Label>
             <span className="text-xs tabular-nums text-muted-foreground">
-              今日已用 <strong className="font-semibold text-foreground">{todayTokens.toLocaleString()}</strong> Tokens
+              今日已用 <strong className="font-semibold text-foreground">{todayTokens.toLocaleString()}</strong>
               {dailyBudget > 0 ? ` / ${dailyBudget.toLocaleString()}` : '（当前不限制）'}
             </span>
           </div>
@@ -229,7 +229,7 @@ export default function AgentSettingsCard() {
           </div>
 
           <p className="text-[11px] text-muted-foreground">
-            填 0 表示关闭硬预算限制，默认 200,000；多轮工具调用接近上限时会自动收口，避免单轮对话意外烧费。
+            填 0 表示不限制，默认 200,000；接近或达到阈值后会自动停止后续调用（单次正在生成的回复可能略有浮动，含参谋触发的简历定制消耗）。
           </p>
         </div>
 
