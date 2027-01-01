@@ -265,7 +265,7 @@ export default function TailorAdviceModal({
             </CardTitle>
             {activeMaster && (
               <div className="inline-flex items-center gap-1.5 text-xs">
-                <span className="text-muted-foreground">基于原版：</span>
+                <span className="text-muted-foreground shrink-0">使用简历：</span>
                 <select
                   disabled={privacyMode}
                   value={activeMaster.id}
@@ -273,12 +273,12 @@ export default function TailorAdviceModal({
                     const id = Number(e.target.value)
                     if (id > 0) onSelectMasterId(id)
                   }}
-                  className="h-7 max-w-[240px] rounded-lg border border-input bg-card px-2 text-xs font-medium text-foreground privacy-mask-strong"
+                  className="h-8 max-w-[280px] truncate rounded-lg border border-input bg-card px-2.5 text-xs font-medium leading-none text-foreground privacy-mask-strong"
                 >
                   {masterResumes.map((m) => (
                     <option key={m.id} value={m.id}>
                       {m.title || m.fileName}
-                      {m.active ? '（默认）' : m.generatedOrigin === 'AI_OPTIMIZED' ? '（优化母版）' : ''}
+                      {m.active ? '（默认）' : m.generatedOrigin === 'AI_OPTIMIZED' ? '（优化另存）' : ''}
                     </option>
                   ))}
                 </select>
@@ -344,13 +344,13 @@ export default function TailorAdviceModal({
         )}
 
         {sourceMode==='GENERAL' ? (
-          <p className="rounded-xl bg-muted/60 p-4 text-sm leading-6 text-muted-foreground">先把通用简历写清楚。核对经历、提炼真实成果，并找出值得补充的细节。采纳后可另存为新母版。</p>
+          <p className="rounded-xl bg-muted/60 p-4 text-sm leading-6 text-muted-foreground">先把通用简历写清楚。核对经历、提炼真实成果，并找出值得补充的细节。采纳后可另存为新简历。</p>
         ) : sourceMode==='TRACK' ? (
           <label className="flex flex-wrap items-center gap-3 text-sm">目标方向
             {selectedTrack ? <select disabled={privacyMode} className="privacy-mask-strong rounded-lg border border-input bg-card px-3 py-2" value={selectedTrack.id}
               onChange={e=>setDirection(Number(e.target.value))}>{tracks.map(t=><option key={t.id} value={t.id}>{t.name}</option>)}</select>
               : <Link href="/preferences" className="text-primary">先创建一个求职方向</Link>}
-            <span className="text-xs text-muted-foreground">突出方向共性能力，采纳后可另存母版并自行绑定。</span>
+            <span className="text-xs text-muted-foreground">突出方向共性能力，采纳后可另存为新简历并自行绑定。</span>
           </label>
         ) : sourceMode === 'collected' ? (
           <div className="space-y-2.5">
@@ -506,7 +506,7 @@ export default function TailorAdviceModal({
               }
               confirmAiAction({
                 title: '生成新的简历候选稿？',
-                description: '将使用本机脱敏的母版与相关已确认素材。新候选稿会替换同一目标下原有的待确认草稿，已采纳的定稿保持不变。',
+                description: '将使用本机脱敏的简历与相关已确认素材。新候选稿会替换同一目标下原有的待确认草稿，已采纳的定稿保持不变。',
                 confirmLabel: '确认生成',
                 onConfirm: () => void handleGenerate(),
               })

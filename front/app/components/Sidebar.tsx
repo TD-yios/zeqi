@@ -15,7 +15,6 @@ import {
   Eye,
   EyeOff,
   FileText,
-  BookUser,
   Globe,
   LayoutDashboard,
   ListChecks,
@@ -584,14 +583,6 @@ export default function Sidebar({
       indicatorColor: 'bg-primary',
     },
     {
-      href: '/assistant',
-      label: '择栖参谋',
-      icon: Sparkles,
-      activeStyle: 'bg-primary/10 text-primary shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]',
-      iconColor: 'text-primary/80 group-hover:text-primary',
-      indicatorColor: 'bg-primary',
-    },
-    {
       href: '/notifications',
       label: '消息推送',
       icon: Bell,
@@ -619,6 +610,7 @@ export default function Sidebar({
       : { dot: 'bg-slate-400', label: '连线' }
 
   const isHomeActive = pathname === '/'
+  const isAdvisorActive = pathname === '/assistant' || pathname.startsWith('/assistant/')
   const isMarketActive = pathname === '/market' || pathname.startsWith('/market/')
   const isExploreActive = pathname === '/explore' || pathname.startsWith('/explore/')
   const isOffersActive = pathname === '/offers' || pathname.startsWith('/offers/')
@@ -835,6 +827,31 @@ export default function Sidebar({
                 }`}
               />
               {!collapsed && <span className="truncate text-[13.5px]">总览主页</span>}
+            </Link>
+          </Tooltip>
+
+          <Tooltip content={collapsed ? '择栖参谋（挑岗、改简历、挖经历与面试准备）' : undefined} side="right" asBlock>
+            <Link
+              href="/assistant"
+              prefetch={false}
+              aria-label={collapsed ? '择栖参谋' : undefined}
+              className={`group relative flex items-center rounded-xl transition-all duration-150 ${
+                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+              } ${
+                isAdvisorActive
+                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
+                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
+              }`}
+            >
+              {isAdvisorActive && !collapsed && (
+                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
+              )}
+              <Sparkles
+                className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
+                  isAdvisorActive ? 'text-primary' : 'text-primary/80 group-hover:text-primary'
+                }`}
+              />
+              {!collapsed && <span className="truncate text-[13.5px]">择栖参谋</span>}
             </Link>
           </Tooltip>
 

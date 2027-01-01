@@ -76,6 +76,16 @@ import {
   TrendingUp,
 } from 'lucide-react'
 
+function formatPipelineActionTime(raw?: string | null): string {
+  const s = (raw || '').trim()
+  if (!s) return ''
+  const m = s.match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}:\d{2})/)
+  if (m) return `${m[2]}-${m[3]} ${m[4]}`
+  const d = s.match(/^(\d{4})-(\d{2})-(\d{2})$/)
+  if (d) return `${d[2]}-${d[3]}`
+  return s.replace('T', ' ').slice(0, 16)
+}
+
 type PlatformSummary = {
   code: string
   name: string
@@ -1736,7 +1746,7 @@ export default function HomeOverviewPage() {
                         <div className="text-[11px] text-muted-foreground truncate">
                           {item.companyName || '未知公司'}
                           {item.salary ? ` · ${item.salary}` : ''}
-                          {item.nextActionAt ? ` · ${item.nextActionAt}` : ''}
+                          {item.nextActionAt ? ` · ${formatPipelineActionTime(item.nextActionAt)}` : ''}
                         </div>
                       </div>
                     </div>

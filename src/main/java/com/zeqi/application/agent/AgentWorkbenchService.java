@@ -58,12 +58,20 @@ public class AgentWorkbenchService {
             String cutoff24h = LocalDateTime.now().minusHours(24).toString().substring(0, 19);
             int recentJobs = countRecentJobs(cutoff24h);
             int highScoreJobs = count("""
-                    SELECT count(DISTINCT platform||':'||job_key) FROM job_evaluation
-                    WHERE grade IN ('S','A') AND coalesce(stale_flag,0)=0
+                    SELECT count(DISTINCT e.platform||':'||e.job_key) FROM job_evaluation e
+                    WHERE e.grade IN ('S','A') AND coalesce(e.stale_flag,0)=0 AND coalesce(e.veto_triggered,0)=0
+                      AND NOT EXISTS (
+                        SELECT 1 FROM job_application_tracker t
+                        WHERE t.platform=e.platform AND t.job_key=e.job_key AND t.removed_at IS NULL
+                      )
                     """);
             int riskJobs = count("""
-                    SELECT count(DISTINCT platform||':'||job_key) FROM job_evaluation
-                    WHERE coalesce(veto_triggered,0)=1 AND coalesce(stale_flag,0)=0
+                    SELECT count(DISTINCT e.platform||':'||e.job_key) FROM job_evaluation e
+                    WHERE coalesce(e.veto_triggered,0)=1 AND coalesce(e.stale_flag,0)=0
+                      AND NOT EXISTS (
+                        SELECT 1 FROM job_application_tracker t
+                        WHERE t.platform=e.platform AND t.job_key=e.job_key AND t.removed_at IS NULL
+                      )
                     """);
 
             List<WorkbenchHighlight> highlights = new ArrayList<>();
@@ -86,10 +94,18 @@ public class AgentWorkbenchService {
                 ));
             } else if (recentJobs > 0 || highScoreJobs > 0) {
                 String title = recentJobs > 0
-                        ? "近 24 小时新发现 " + recentJobs + " 个符合方向的岗位"
-                        : "当前本地岗位库已有 " + highScoreJobs + " 个高匹配岗位";
-                String detail = (highScoreJobs > 0 ? "其中 " + highScoreJobs + " 个达到 S/A 级优先关注" : "已按你的条件完成初步筛选")
-                        + (riskJobs > 0 ? "，另有 " + riskJobs + " 个触发了红线风险提示。" : "。");
+                        ? "近 24 小时新发现 " + recentJobs + " 个岗位"
+                        : "当前岗位库共有 " + highScoreJobs + " 个 S/A 级高匹配岗位";
+                String detail;
+                if (recentJobs > 0) {
+                    detail = (highScoreJobs > 0
+                            ? "当前库内累计 " + highScoreJobs + " 个 S/A 级待处理优质岗"
+                            : "已按你的条件完成初步筛选")
+                            + (riskJobs > 0 ? "，另有 " + riskJobs + " 个触发了红线风险提示。" : "。");
+                } else {
+                    detail = "已按你的求职条件完成评估"
+                            + (riskJobs > 0 ? "，另有 " + riskJobs + " 个触发了红线风险提示。" : "。");
+                }
                 highlights.add(new WorkbenchHighlight(
                         "RECOMMENDATION",
                         title,
@@ -206,21 +222,30 @@ public class AgentWorkbenchService {
     private void collectAnalyzedPendingTailorProgress(List<WorkbenchProgressItem> progress, int maxItems, boolean chatReady) {
         if (maxItems <= 0) return;
         try {
+            // 仅提醒尚未投递、无红线否决且达到 S/A 级的高优先深度研判岗位，避免拿 B/C 级备选岗凑数（#2）
             var rows = store.db.queryForList("""
                     SELECT e.platform, e.source_row_id, e.track_id, e.company_name, e.grade, e.total_score
                     FROM job_evaluation e
                     WHERE e.eval_stage='AI_DEEP' AND coalesce(e.stale_flag,0)=0
+                      AND e.grade IN ('S','A') AND coalesce(e.veto_triggered,0)=0
                       AND e.source_row_id IS NOT NULL
+                      AND NOT EXISTS (
+                        SELECT 1 FROM job_application_tracker t
+                        WHERE t.platform=e.platform AND t.job_key=e.job_key AND t.removed_at IS NULL
+                      )
                       AND NOT EXISTS (
                         SELECT 1 FROM user_resume r
                         WHERE r.resume_kind='TAILORED' AND r.target_platform=e.platform
                           AND r.target_job_id=e.source_row_id AND coalesce(r.has_accepted,0)=1
                       )
                     ORDER BY e.total_score DESC, e.updated_at DESC LIMIT ?
-                    """, maxItems);
+                    """, maxItems + 4);
+            int added = 0;
             for (var r : rows) {
+                if (added >= maxItems) break;
                 String platform = ScoringModels.normalizePlatform(Objects.toString(r.get("platform"), "boss"));
                 Long jobId = r.get("source_row_id") instanceof Number n ? n.longValue() : null;
+                if (isJobInactiveOrDelivered(platform, jobId)) continue;
                 Long trackId = r.get("track_id") instanceof Number n ? n.longValue() : null;
                 String company = Objects.toString(r.get("company_name"), "目标公司");
                 String title = resolveJobTitle(platform, jobId);
@@ -233,8 +258,23 @@ public class AgentWorkbenchService {
                         "/resumes?tab=tailored&platform=" + platform + (jobId != null ? "&jobId=" + jobId : ""),
                         "请帮我针对「" + company + " · " + title + "」生成一份针对性定制简历草稿。"
                 ));
+                added++;
             }
         } catch (Exception ignored) {}
+    }
+
+    private boolean isJobInactiveOrDelivered(String platform, Long jobId) {
+        if (jobId == null || adapters == null) return false;
+        try {
+            CanonicalJob job = adapters.find(platform).map(a -> a.getJobById(jobId)).orElse(null);
+            if (job == null) return false;
+            if (Boolean.TRUE.equals(job.getUserIgnored()) || Boolean.TRUE.equals(job.getUserArchived())) return true;
+            if ("CLOSED".equalsIgnoreCase(job.getObservationStatus())) return true;
+            String ds = Objects.toString(job.getDeliveryStatus(), "");
+            return ds.contains("已投") || ds.contains("已打招呼") || ds.contains("已沟通") || ds.contains("面试");
+        } catch (Exception ignored) {
+            return false;
+        }
     }
 
     private String resolveJobTitle(String platform, Long jobId) {

@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { BookUser, CheckCircle2, RefreshCw, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -105,7 +106,7 @@ export function ProfileDrawer({
     return () => { clearTimeout(timer); abort.abort() }
   }, [open, data, revision, observedAt, term])
 
-  if (!open) return null
+  if (!open || typeof document === 'undefined') return null
 
   async function save({ path, method = 'POST', body, success }: Change) {
     if (!data || writing.current) return false
@@ -178,8 +179,8 @@ export function ProfileDrawer({
     ask: (title, message, change, tone = 'info') => setPrompt({ title, message, change, tone }),
   }
 
-  return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-foreground/25 backdrop-blur-[1px]" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
+  return createPortal(
+    <div className="fixed inset-0 z-[60] flex justify-end bg-foreground/25 backdrop-blur-[1px]" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
       <aside
         aria-label="我的资料"
         className="flex h-full w-[min(96vw,880px)] flex-col border-l border-border bg-background shadow-2xl"
@@ -279,6 +280,7 @@ export function ProfileDrawer({
         onClose={() => setPrompt(null)}
         onConfirm={async () => { if (prompt) await save(prompt.change); setPrompt(null) }}
       />
-    </div>
+    </div>,
+    document.body
   )
 }

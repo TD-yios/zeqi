@@ -208,13 +208,13 @@ export default function TailorAdviceBoard({
   const [skipped,setSkipped] = useState<string[]>([])
   const questions = (tailorReport?.followUpQuestions ?? []).filter(q=>(isPending || q.answer) && !skipped.includes(q.id))
   const useTwoColumns = questions.some(q=>!q.answer)
-  const title = {accept:'确认采纳新版？',discard:'放弃本次候选稿？',rollback:'撤回至上一版定稿？',copy:'另存一份副本？',master:'另存为新母版？'}
+  const title = {accept:'确认采纳新版？',discard:'放弃本次候选稿？',rollback:'撤回至上一版定稿？',copy:'另存一份副本？',master:'另存为新简历？'}
   const explanation = {
-    accept: active?'将替换当前正文和开场白。可以撤回到本次采纳前的版本。':'核对任职时间、职责及数据后再采纳。采纳不会修改来源母版。',
+    accept: active?'将替换当前正文和开场白。可以撤回到本次采纳前的版本。':'核对任职时间、职责及数据后再采纳。采纳不会修改来源简历。',
     discard:active?'当前投递定稿会保留。':'尚无已采纳版本，放弃后将移除这份候选记录。',
     rollback:'将恢复上一版正文、开场白、优化依据和素材引用，配套图片需要重新核对。',
     copy:'副本独立保存，不会自动用于本岗投递。',
-    master:'原母版不会被修改。你可以在新母版页主动绑定求职方向，新增描述不会自动成为经历素材。',
+    master:'来源简历不会被修改。你可以在新简历页主动绑定求职方向，新增描述不会自动成为经历素材。',
   }
   const regenerate = (params:Record<string,unknown> = {}) => confirmAiAction({
     title: params.answer ? '将回答融入候选稿？' : '重新生成候选稿？',
@@ -250,7 +250,7 @@ export default function TailorAdviceBoard({
           </div>}
           <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
             <span className="rounded-md bg-primary/10 px-2 py-1 font-medium text-primary">{isPending?'AI 候选草稿':isCopy?'独立副本':resume.targetJobId?'当前有效投递定稿':'已采纳定稿'}</span>
-            {parentMaster && <button className="privacy-mask max-w-[260px] truncate hover:text-primary" onClick={()=>onJumpMaster(parentMaster.id)}>母版 · {parentMaster.title}</button>}
+            {parentMaster && <button className="privacy-mask max-w-[260px] truncate hover:text-primary" onClick={()=>onJumpMaster(parentMaster.id)}>来源简历 · {parentMaster.title}</button>}
             {resume.tailorStale && <span className="text-amber-800 dark:text-amber-300">依据已变更，请核对</span>}
           </div>
         </div>
@@ -287,7 +287,7 @@ export default function TailorAdviceBoard({
             <span className="mr-auto tabular-nums text-muted-foreground">{(showActive?fallbackMarkdown:tailoredDraft).length} 字</span>
             {!isPending && resume.canRollback && <Button variant="ghost" size="sm" disabled={dirty||busy} onClick={()=>setConfirm('rollback')}><RotateCcw/>撤销上次</Button>}
             {!isPending && <Button variant="ghost" size="sm" disabled={busy||dirty} onClick={()=>setConfirm('copy')}>另存副本</Button>}
-            {!isPending && (resume.tailorMode==='GENERAL'||resume.tailorMode==='TRACK') && <Button variant="secondary" size="sm" disabled={dirty||busy} onClick={()=>setConfirm('master')}>另存为新母版</Button>}
+            {!isPending && (resume.tailorMode==='GENERAL'||resume.tailorMode==='TRACK') && <Button variant="secondary" size="sm" disabled={dirty||busy} onClick={()=>setConfirm('master')}>另存为新简历</Button>}
           </div>
         </CardContent>
       </Card>
@@ -307,7 +307,7 @@ export default function TailorAdviceBoard({
       <summary className="cursor-pointer font-medium">补充要求再润色</summary>
       <div className="mt-3 flex flex-wrap items-center gap-3">
         <Input className="privacy-mask min-w-[210px] flex-1" aria-label="补充要求" placeholder="例如，突出门店带教经验" value={note} onChange={e=>setNote(e.target.value)}/>
-        <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={fromMaster} onChange={e=>setFromMaster(e.target.checked)}/>重新从母版生成</label>
+        <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={fromMaster} onChange={e=>setFromMaster(e.target.checked)}/>重新从来源简历生成</label>
         <Button variant="secondary" size="sm" disabled={busy||dirty||!aiConfigured} onClick={()=>regenerate()}>生成新的候选稿</Button>
       </div>
     </details>
@@ -433,7 +433,7 @@ export default function TailorAdviceBoard({
                 ) : (
                   <>
                     <p className="text-[11.5px] text-muted-foreground leading-5">
-                      {modeLabel ? '可用「本机抬头」补齐联系方式后导出 PDF，也可以另存为新母版，继续按岗位定制。'
+                      {modeLabel ? '可用「本机抬头」补齐联系方式后导出 PDF，也可以另存为新简历，继续按岗位定制。'
                         : '用「本机抬头」配置仅存本机的联系方式并导出 A4 PDF，再将 PDF 和开场白用于官网网申或邮件投递。'}
                     </p>
                     <div className="flex flex-wrap items-center gap-2">
@@ -547,7 +547,7 @@ export default function TailorAdviceBoard({
                       : 'bg-muted text-muted-foreground'
                   }`}
                 >
-                  {resume.hasImageResume ? '已配置专属图' : '沿用来源原版'}
+                  {resume.hasImageResume ? '已配置专属图' : '沿用来源简历'}
                 </span>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -626,7 +626,7 @@ export default function TailorAdviceBoard({
                   </button>
                 ) : (
                   <div className="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-6 text-center text-[11.5px] leading-5 text-muted-foreground">
-                    可按左侧定制正文一键渲染，或上传你排版好的专属图片；不配置时 Boss 打招呼将自动沿用来源原版的图片简历。
+                    可按左侧定制正文一键渲染，或上传你排版好的专属图片；不配置时 Boss 打招呼将自动沿用来源简历的图片简历。
                   </div>
                 )}
               </CardContent>
@@ -651,7 +651,7 @@ export default function TailorAdviceBoard({
         if (busy || (confirm==='accept' && changedElsewhere)) return
         setConfirmError('')
         const params = confirm==='accept'?{markdown:tailoredDraft,greeting:greetingDraft}:
-          confirm==='master'?{title:resume.title+' · 母版'}:{}
+          confirm==='master'?{title:resume.title+' · 新版'}:{}
         const ok = await onVersion(confirm,params,setConfirmError)
         if (ok) {
           setConfirm(null)
@@ -673,7 +673,7 @@ export default function TailorAdviceBoard({
         title="移除专属定稿图片？"
         subtitle={resume.title || resume.targetJobTitle || undefined}
         privacyMaskSubtitle
-        description="将恢复沿用原版图片简历，不影响已生成的改写建议。"
+        description="将恢复沿用来源简历的图片简历，不影响已生成的改写建议。"
         confirmLabel="确认移除"
         loading={imageBusy}
         loadingLabel="移除中..."
@@ -694,9 +694,9 @@ export default function TailorAdviceBoard({
             }
           }}
           tone="danger"
-          title={`删除优化稿「${resume.title || resume.fileName}」？`}
+          title={`删除定制稿「${resume.title || resume.fileName}」？`}
           privacyMaskTitle
-          description="永久移除该岗位的改写建议、专属开场白与定稿图，不影响来源原版母版。"
+          description="永久移除该岗位的改写建议、专属开场白与定稿图，不影响来源简历。"
           confirmLabel="确认删除"
           loading={deletingResume}
           loadingLabel="删除中..."

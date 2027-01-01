@@ -111,9 +111,25 @@ class AgentRuntimeM4Test {
                 INSERT INTO user_resume(title,file_name,file_ext,file_size,file_sha256,relative_path,resume_kind,is_active,created_at,updated_at)
                 VALUES ('电商运营主管','resume.md','md',100,'sha_demo','resumes/demo.md','MASTER',1,?,?)
                 """, now, now);
+        // 合法 S 级未投递 -> 应计入高分且进入 TAILOR_PENDING
         store.db.update("""
                 INSERT INTO job_evaluation(platform,source_row_id,job_key,company_name,eval_stage,total_score,grade,veto_triggered,stale_flag,created_at,updated_at)
                 VALUES ('boss',101,'jk_1','青禾健康食品','AI_DEEP',88,'S',0,0,?,?)
+                """, now, now);
+        // B 级研判 -> 绝不进入 TAILOR_PENDING
+        store.db.update("""
+                INSERT INTO job_evaluation(platform,source_row_id,job_key,company_name,eval_stage,total_score,grade,veto_triggered,stale_flag,created_at,updated_at)
+                VALUES ('boss',104,'jk_b','普通科技','AI_DEEP',68,'B',0,0,?,?)
+                """, now, now);
+        // 触发红线的 A 级 -> 既不计入 S/A 高分也不进入 TAILOR_PENDING
+        store.db.update("""
+                INSERT INTO job_evaluation(platform,source_row_id,job_key,company_name,eval_stage,total_score,grade,veto_triggered,stale_flag,created_at,updated_at)
+                VALUES ('boss',105,'jk_v','红线公司','AI_DEEP',82,'A',1,0,?,?)
+                """, now, now);
+        // 已进入求职漏斗的 S 级 -> 不重复计入待处理高分，也不再催改简历
+        store.db.update("""
+                INSERT INTO job_evaluation(platform,source_row_id,job_key,company_name,eval_stage,total_score,grade,veto_triggered,stale_flag,created_at,updated_at)
+                VALUES ('boss',102,'jk_2','桂林山韵茶业','AI_DEEP',90,'S',0,0,?,?)
                 """, now, now);
         store.db.update("""
                 INSERT INTO job_application_tracker(platform,job_key,source_row_id,company_name,job_name,stage,next_action_at,created_at,updated_at)
@@ -132,6 +148,8 @@ class AgentRuntimeM4Test {
         assertEquals("桂林山韵茶业", brief.recentProgress().get(0).company());
         assertEquals("TAILOR_PENDING", brief.recentProgress().get(1).kind());
         assertEquals("青禾健康食品", brief.recentProgress().get(1).company());
+        assertFalse(brief.highlights().isEmpty());
+        assertFalse(brief.highlights().getFirst().detail().contains("其中 55 个"));
     }
 
     @Test

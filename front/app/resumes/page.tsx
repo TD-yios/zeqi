@@ -1545,7 +1545,6 @@ export default function ResumesCenterPage() {
 
   const startTailorFromMaster = (masterId: number) => {
     setTailorSourceMasterId(masterId)
-    setTopTab('tailored')
     setAdviceModalOpen(true)
   }
 
@@ -1705,32 +1704,34 @@ export default function ResumesCenterPage() {
               )}
             </CardTitle>
             <div className="flex flex-wrap items-center gap-1.5">
-              <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/15 p-0.5 text-[11px]">
-                {(
-                  [
-                    { key: 'preview', label: '预览', icon: Eye },
-                    { key: 'edit', label: '编辑', icon: FileEdit },
-                    { key: 'split', label: '分屏', icon: Columns2 },
-                  ] as const
-                ).map((m) => {
-                  const Icon = m.icon
-                  return (
-                    <button
-                      key={m.key}
-                      type="button"
-                      onClick={() => setEditorMode(m.key)}
-                      className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium cursor-pointer ${
-                        editorMode === m.key
-                          ? 'bg-primary text-primary-foreground'
-                          : 'text-muted-foreground hover:text-foreground'
-                      }`}
-                    >
-                      <Icon className="h-3 w-3" />
-                      {m.label}
-                    </button>
-                  )
-                })}
-              </div>
+              {(showGreetingBox || editorMode !== 'preview') && (
+                <div className="inline-flex rounded-lg border border-slate-200 dark:border-white/15 p-0.5 text-[11px]">
+                  {(
+                    [
+                      { key: 'preview', label: '预览', icon: Eye },
+                      { key: 'edit', label: '编辑', icon: FileEdit },
+                      { key: 'split', label: '分屏', icon: Columns2 },
+                    ] as const
+                  ).map((m) => {
+                    const Icon = m.icon
+                    return (
+                      <button
+                        key={m.key}
+                        type="button"
+                        onClick={() => setEditorMode(m.key)}
+                        className={`inline-flex items-center gap-1 rounded px-2 py-0.5 font-medium cursor-pointer ${
+                          editorMode === m.key
+                            ? 'bg-primary text-primary-foreground'
+                            : 'text-muted-foreground hover:text-foreground'
+                        }`}
+                      >
+                        <Icon className="h-3 w-3" />
+                        {m.label}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
 
               {!showGreetingBox && editorMode !== 'preview' && (
                 <Tooltip content="按「识别结果与画像」里修改过的信息，重新生成规整的简历正文">
@@ -1862,25 +1863,12 @@ export default function ResumesCenterPage() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={!markdownDraft.trim()}
-                  onClick={() => {
-                    const error = printTailoredResumeMarkdown(selectedResume.title, markdownDraft)
-                    if (error) setNotice({ type: 'error', text: error })
-                  }}
-                  className="h-8 rounded-lg px-2.5 text-xs"
-                >
-                  <Printer className="mr-1 h-3 w-3" />
-                  导出 / 打印 A4 PDF
-                </Button>
-                <Button
-                  type="button"
-                  size="sm"
                   disabled={imageBusy || !markdownDraft.trim()}
                   onClick={() => void handleRenderMarkdownImage()}
-                  className="h-8 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground px-3 text-xs"
+                  className="h-8 rounded-lg px-2.5 text-xs shadow-none"
                 >
                   {imageBusy ? <Loader2 className="mr-1 h-3 w-3 animate-spin" /> : <FileImage className="mr-1 h-3 w-3" />}
-                  渲染为 Boss 图片简历
+                  生成图片简历
                 </Button>
               </div>
             </div>
@@ -2621,7 +2609,7 @@ export default function ResumesCenterPage() {
                       <CardContent className="px-4 sm:px-5 pt-4 pb-3.5 space-y-2.5">
                         {/* 第 1 行：标题 + 状态徽章 | 右侧仅保留 4 项日常核心动作（针对岗位优化 / 编辑 / 导出 PDF / ···） */}
                         <div className="flex flex-wrap items-center justify-between gap-2.5">
-                          <div className="min-w-0 flex-1">
+                          <div className="min-w-[min(100%,380px)] flex-1">
                             {editingTitle ? (
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Input
@@ -3155,7 +3143,7 @@ export default function ResumesCenterPage() {
                     className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
                   >
                     <ArrowLeft className="h-3.5 w-3.5" />
-                    <span>全部优化稿 ({tailoredResumes.length})</span>
+                    <span>全部定制稿 ({tailoredResumes.length})</span>
                   </Button>
 
                   {tailoredResumes.length > 1 && (
@@ -3312,11 +3300,11 @@ export default function ResumesCenterPage() {
         )
       )}
 
-      {/* 新建岗位优化建议弹窗（仅在已有至少 1 份建议时弹出，0 份时直接内联展示） */}
+      {/* 新建岗位优化建议弹窗（在「我的简历」原地弹出，或在「岗位定制稿」已有记录时弹出） */}
       <TailorAdviceModal
-            existing={tailoredResumes}
-            tracks={tracks}
-        open={adviceModalOpen && tailoredResumes.length > 0}
+        existing={tailoredResumes}
+        tracks={tracks}
+        open={adviceModalOpen && (topTab === 'masters' || tailoredResumes.length > 0)}
         pendingSuggestion={pendingSuggestion}
         onPendingSuggestionChange={setPendingSuggestion}
         masterResumes={masterResumes}
@@ -3331,6 +3319,7 @@ export default function ResumesCenterPage() {
           const alreadyViewingSame = inspectIdRef.current === savedId
           setImageVersion(Date.now())
           setAdviceModalOpen(false)
+          setTopTab('tailored')
           setSelectedTailoredId(savedId)
           setTailoredView('detail')
           await loadList({ selectTailoredId: savedId })

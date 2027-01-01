@@ -99,7 +99,7 @@ function ProfileEditor({
         {aiBanner ? (
           <div className="rounded-xl border border-primary/20 bg-primary/[0.05] px-4 py-3 text-xs leading-5 text-foreground/90">
             <p className="font-medium text-primary">
-              已基于原始母版「<span className="privacy-mask">{aiBanner.title}</span>」生成草稿（尚未写入档案）
+              已基于简历「<span className="privacy-mask">{aiBanner.title}</span>」生成草稿（尚未写入档案）
             </p>
             <p className="mt-1 text-muted-foreground">
               请按实际情况核对调整后再保存。如果同时投递跨度较大的多个方向，建议填写共性定位或精简留空。
@@ -281,14 +281,14 @@ export function DossierPanel(props: Actions) {
             ) : null}
             {data.masters.length > 1 && (
               <select
-                aria-label="选择预览或提炼的原始母版"
+                aria-label="选择预览或提炼的简历"
                 disabled={privacyMode || aiBusy || busy}
                 value={activeMaster?.id || ''}
                 onChange={e => setSelectedMasterId(Number(e.target.value))}
-                className="privacy-mask max-w-[180px] truncate rounded-lg border border-border bg-background/60 px-2.5 py-1 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring/40"
+                className="privacy-mask max-w-[260px] truncate rounded-lg border border-border bg-background/60 px-2.5 py-1 text-xs text-foreground outline-none focus:ring-2 focus:ring-ring/40"
               >
                 {data.masters.map(m => (
-                  <option key={m.id} value={m.id}>{m.active ? `${m.title}（当前活跃）` : m.title}</option>
+                  <option key={m.id} value={m.id}>{m.active ? `${m.title}（默认）` : m.title}</option>
                 ))}
               </select>
             )}
@@ -301,7 +301,7 @@ export function DossierPanel(props: Actions) {
                 variant={d ? 'ghost' : aiReady ? 'default' : 'ghost'}
                 className={d || !aiReady ? secondary : ''}
                 disabled={busy || aiBusy || !aiReady}
-                title={!data.aiConfigured ? '请先在「设置 → AI 模型」中配置模型' : `基于原始母版「${activeMaster?.title || ''}」提炼职业画像`}
+                title={!data.aiConfigured ? '请先在「设置 → AI 模型」中配置模型' : `基于简历「${activeMaster?.title || ''}」提炼职业画像`}
                 onClick={() => void handleAiDraft()}
               >
                 {aiBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
@@ -394,7 +394,7 @@ export function DossierPanel(props: Actions) {
               </p>
             )}
             <p className="privacy-mask whitespace-pre-wrap break-words text-sm leading-6 text-foreground/90">
-              {activeMaster.summaryText || `已读取原始母版「${activeMaster.title}」。点击右上角「AI 提炼」或「确认并保存」，可把你的定位与核心优势整理进职业档案。`}
+              {activeMaster.summaryText || `已读取简历「${activeMaster.title}」。点击右上角「AI 提炼」或「确认并保存」，可把你的定位与核心优势整理进职业档案。`}
             </p>
             {skillsToShow.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
@@ -407,10 +407,10 @@ export function DossierPanel(props: Actions) {
             )}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
               <span>
-                资料自动读取自原始母版「<span className="privacy-mask">{activeMaster.title}</span>」· 保存后将参与深度研判与打招呼辅助
+                资料自动读取自简历「<span className="privacy-mask">{activeMaster.title}</span>」· 保存后将参与深度研判与打招呼辅助
               </span>
               <Link href="/resumes" prefetch={false} className="inline-flex items-center gap-1 text-primary hover:underline">
-                查看母版简历 <ArrowUpRight size={13} />
+                查看我的简历 <ArrowUpRight size={13} />
               </Link>
             </div>
           </div>

@@ -341,24 +341,25 @@ describe('Workbench regressions in the embedded frontend', {
     })
     const main = page.getByRole('main')
     await main.getByRole('button', { name: '我的资料' }).click()
-    await main.getByRole('link', { name: /前往求职意向/ }).waitFor()
-    await main.getByText('8–12K').waitFor()
-    await openManageMenuItem(main, page, '历史版本')
-    await main.locator('summary').click()
-    await main.getByRole('button', { name: '恢复此版' }).click()
+    const drawer = page.getByRole('complementary', { name: '我的资料' })
+    await drawer.getByRole('link', { name: /前往求职意向/ }).waitFor()
+    await drawer.getByText('8–12K').waitFor()
+    await openManageMenuItem(drawer, page, '历史版本')
+    await drawer.locator('summary').click()
+    await drawer.getByRole('button', { name: '恢复此版' }).click()
     await page.getByRole('button', { name: '取消', exact: true }).and(page.locator(':focus')).waitFor()
     await page.keyboard.press('Enter')
     await page.getByRole('dialog').waitFor({ state: 'hidden' })
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
-    assert.equal(await main.getByText('旧版摘要').evaluate(el => el.classList.contains('privacy-mask')), true)
-    assert.equal(await main.getByText(/8–12K/).evaluate(el => el.classList.contains('privacy-mask-strong')), true)
-    await main.getByRole('button', { name: '编辑', exact: true }).click()
+    assert.equal(await drawer.getByText('旧版摘要').evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await drawer.getByText(/8–12K/).evaluate(el => el.classList.contains('privacy-mask-strong')), true)
+    await drawer.getByRole('button', { name: '编辑', exact: true }).click()
     const dialog = page.getByRole('dialog')
     await dialog.getByRole('button', { name: '保存画像' }).click()
     await dialog.getByText('请核对填写内容').waitFor()
     await dialog.getByRole('button', { name: '取消' }).click()
-    assert.equal(await main.getByText('请核对填写内容').count(), 0)
+    assert.equal(await drawer.getByText('请核对填写内容').count(), 0)
   })
 
   test('M3.5 零手填预览、AI 提炼草稿确认、批量忽略历史线索与快照覆盖提示', async t => {
@@ -391,16 +392,17 @@ describe('Workbench regressions in the embedded frontend', {
     })
     const main = page.getByRole('main')
     await main.getByRole('button', { name: '我的资料' }).click()
-    const button = name => main.getByRole('button', { name })
+    const drawer = page.getByRole('complementary', { name: '我的资料' })
+    const button = name => drawer.getByRole('button', { name })
     // 未建档时直接零手填预览母版内容
-    await main.getByText('专注社区门店与私域运营').waitFor()
-    await main.getByText('社群运营').waitFor()
+    await drawer.getByText('专注社区门店与私域运营').waitFor()
+    await drawer.getByText('社群运营').waitFor()
     // 历史待确认线索支持一键全部忽略，清空后横幅消失
-    await main.getByText('电子商务主管 · 电商部').waitFor()
-    assert.equal(await main.getByText('简历中的经历').count(), 0)
+    await drawer.getByText('电子商务主管 · 电商部').waitFor()
+    assert.equal(await drawer.getByText('简历中的经历').count(), 0)
     await button('全部忽略').click()
     await page.getByRole('dialog').getByRole('button', { name: '确认', exact: true }).click()
-    await main.getByText('待核对的历史线索').waitFor({ state: 'hidden' })
+    await drawer.getByText('待核对的历史线索').waitFor({ state: 'hidden' })
     // AI 提炼仅打开预览草稿，取消不写库
     await button('AI 提炼').click()
     const aiDialog = page.getByRole('dialog', { name: '核对 AI 提炼的职业画像' })
@@ -416,9 +418,9 @@ describe('Workbench regressions in the embedded frontend', {
     await editor.getByRole('button', { name: '确认保存' }).click()
     await editor.getByText('请核对经历').waitFor()
     await editor.getByRole('button', { name: '取消' }).click()
-    assert.equal(await main.getByText('请核对经历').count(), 0)
+    assert.equal(await drawer.getByText('请核对经历').count(), 0)
     await button('锁定记录').click()
-    await openManageMenuItem(main, page, '时光机快照')
+    await openManageMenuItem(drawer, page, '时光机快照')
     await button('恢复').click()
     await page.getByText(/快照之后还有改动/).waitFor()
     await page.getByRole('button', { name: '取消', exact: true }).and(page.locator(':focus')).waitFor()
@@ -427,7 +429,7 @@ describe('Workbench regressions in the embedded frontend', {
     assert.deepEqual(calls, ['/api/career/memory/pending/dismiss-all', '/api/career/dossier/ai-draft', '/api/career/memory/store', '/api/career/memory/store/lock'])
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
-    assert.equal(await main.getByText('保存的快照').evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await drawer.getByText('保存的快照').evaluate(el => el.classList.contains('privacy-mask')), true)
   })
 
   test('M3 本机体检可按来源筛选，搜索不把内容放进网址，隐私模式遮蔽并禁用文件操作', async t => {
@@ -445,28 +447,28 @@ describe('Workbench regressions in the embedded frontend', {
         return {ids:['store']}
       }
     })
-    const main=page.getByRole('main')
-    const button=name=>main.getByRole('button',{name})
-    await openManageMenuItem(main, page, '记忆体检')
-    await main.getByText('不同简历版本的求职反馈').waitFor()
-    await main.getByRole('table').getByText(/商业运营岗位定稿/).waitFor()
-    assert.doesNotMatch(await main.getByRole('table').innerText(),/简历 12/)
+    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    const button=name=>drawer.getByRole('button',{name})
+    await openManageMenuItem(drawer, page, '记忆体检')
+    await drawer.getByText('不同简历版本的求职反馈').waitFor()
+    await drawer.getByRole('table').getByText(/商业运营岗位定稿/).waitFor()
+    assert.doesNotMatch(await drawer.getByRole('table').innerText(),/简历 12/)
     await button('已到期').click()
-    await main.getByText('通勤计划').waitFor()
-    await main.getByRole('searchbox').fill('门店排班')
-    await main.getByText('搜索结果 · 1 条').waitFor()
-    assert.equal(await main.getByText('通勤计划').count(),0)
+    await drawer.getByText('通勤计划').waitFor()
+    await drawer.getByRole('searchbox').fill('门店排班')
+    await drawer.getByText('搜索结果 · 1 条').waitFor()
+    assert.equal(await drawer.getByText('通勤计划').count(),0)
     assert.deepEqual(lookups,[['POST','1','','门店排班']])
     // 与全局快捷键约定一致，输入法编辑期间不抢键。
-    await main.getByRole('searchbox').press('Tab')
+    await drawer.getByRole('searchbox').press('Tab')
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
-    await main.getByRole('button', { name: '管理', exact: true }).click()
+    await drawer.getByRole('button', { name: '管理', exact: true }).click()
     assert.ok(await page.locator('.zeqi-menu-popover button', { hasText: '导入资料' }).isDisabled())
     assert.ok(await page.locator('.zeqi-menu-popover button', { hasText: '导出资料' }).isDisabled())
     await page.keyboard.press('Escape')
-    assert.ok(await main.getByRole('searchbox').evaluate(e=>e.classList.contains('privacy-mask-strong')))
-    assert.ok(await main.getByRole('table').evaluate(e=>!!e.closest('.privacy-mask-strong')))
+    assert.ok(await drawer.getByRole('searchbox').evaluate(e=>e.classList.contains('privacy-mask-strong')))
+    assert.ok(await drawer.getByRole('table').evaluate(e=>!!e.closest('.privacy-mask-strong')))
   })
 
   test('M3 替换须明确勾选，冲突留在弹窗，导出携带修订号和本地校验头',async t=>{
@@ -482,8 +484,8 @@ describe('Workbench regressions in the embedded frontend', {
         return {__raw:true,response:{status:409,json:{message:'资料已变化，请核对后重试'}}}
       }
     })
-    const main=page.getByRole('main')
-    await openManageMenuItem(main, page, '导入资料')
+    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    await openManageMenuItem(drawer, page, '导入资料')
     const dialog=page.getByRole('dialog')
     await dialog.locator('input[type=file]').setInputFiles({name:'sample.json',mimeType:'application/json',buffer:Buffer.from('{"formatVersion":1}')})
     await dialog.getByRole('radio',{name:/替换/}).check()
@@ -496,7 +498,7 @@ describe('Workbench regressions in the embedded frontend', {
     await dialog.getByRole('alert').waitFor({state:'hidden'})
     assert.ok(await submit.isDisabled())
     await dialog.getByRole('button',{name:'取消'}).click()
-    await openManageMenuItem(main, page, '导出资料')
+    await openManageMenuItem(drawer, page, '导出资料')
     await dialog.getByRole('combobox').selectOption('md')
     const download=page.waitForEvent('download')
     await dialog.getByRole('button',{name:'下载资料'}).click()
@@ -520,14 +522,14 @@ describe('Workbench regressions in the embedded frontend', {
         return {}
       }
     })
-    const main=page.getByRole('main')
-    await openManageMenuItem(main, page, '记忆体检')
-    await main.getByRole('searchbox').fill('排班')
-    await main.getByText('搜索结果 · 0 条').waitFor()
-    await main.getByRole('button',{name:'修复搜索'}).click()
+    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    await openManageMenuItem(drawer, page, '记忆体检')
+    await drawer.getByRole('searchbox').fill('排班')
+    await drawer.getByText('搜索结果 · 0 条').waitFor()
+    await drawer.getByRole('button',{name:'修复搜索'}).click()
     await page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click()
-    await main.getByText('搜索结果 · 1 条').waitFor()
-    await main.getByText('店长经历').waitFor()
+    await drawer.getByText('搜索结果 · 1 条').waitFor()
+    await drawer.getByText('店长经历').waitFor()
     assert.deepEqual(queries,['排班','排班'])
   })
 
@@ -546,8 +548,8 @@ describe('Workbench regressions in the embedded frontend', {
         return {__raw:true,response:{status:200,headers:{'content-disposition':'attachment; filename="zeqi-career.json"'},body:content}}
       }
     })
-    const main=page.getByRole('main')
-    await openManageMenuItem(main, page, '导出资料')
+    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    await openManageMenuItem(drawer, page, '导出资料')
     // 在应用所在页面安装替身，通过 DOM 读取调用记录，避免测试驱动的隔离上下文影响结果。
     await page.addScriptTag({content:`
       const calls=[]
@@ -753,7 +755,7 @@ describe('Workbench regressions in the embedded frontend', {
     const started=page.waitForRequest(req=>req.url().endsWith('/42/versions/edit'))
     await main.getByRole('button',{name:'保存草稿'}).click()
     await started
-    await main.getByRole('button',{name:/全部优化稿/}).click()
+    await main.getByRole('button',{name:/全部定制稿/}).click()
     await main.getByText('旧标题',{exact:true}).waitFor()
     finish()
     await main.getByText('刷新后标题',{exact:true}).waitFor()
@@ -1264,5 +1266,73 @@ describe('Workbench regressions in the embedded frontend', {
     })
     await corruptedPage.getByRole('heading', { name: '访问密码配置文件损坏 · 已保持锁定保护' }).waitFor()
     await corruptedPage.getByText('删除损坏文件').waitFor()
+  })
+
+  test('UX 打磨回归：参谋关闭态确认发问、独立设置 Switch 开关与简历原地优化弹窗', async (t) => {
+    const settingsPayloads = []
+    let streamCalls = 0
+    const brief = {
+      greeting: '下午好',
+      headline: '今天有 1 件事值得你留意',
+      aiConfigured: true,
+      agentEnabled: false,
+      masterCount: 1,
+      tailoredCount: 0,
+      trackCount: 1,
+      recentJobsCount: 4,
+      highScoreJobsCount: 2,
+      pendingProposalsCount: 0,
+      todayAgentTokens: 0,
+      dailyTokenBudget: 200000,
+      highlights: [],
+      recentProgress: [],
+      recentSessions: [],
+    }
+    const page = await openPage(t, '/assistant', (path, req) => {
+      if (path === '/api/agent/workbench') return brief
+      if (path === '/api/agent/settings' && req.method() === 'PUT') {
+        const body = req.postDataJSON()
+        settingsPayloads.push(body)
+        if (typeof body.agentEnabled === 'boolean') brief.agentEnabled = body.agentEnabled
+        return { agentEnabled: brief.agentEnabled, dailyTokenBudget: brief.dailyTokenBudget }
+      }
+      if (path === '/api/agent/chat/stream') {
+        streamCalls++
+        return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: 'event: done\ndata: {"runId":"r1","sessionId":"s1","messageId":"m1","reply":"ok","traces":[],"cards":[]}\n\n' } }
+      }
+    })
+    const main = page.getByRole('main')
+    await main.getByRole('heading', { name: '下午好', exact: true }).waitFor()
+    await main.getByText('本机免费', { exact: true }).waitFor()
+
+    // 关闭态点需模型快捷按钮 -> 弹轻确认；取消后零调用零建空会话
+    await main.getByRole('button', { name: '帮我改简历' }).click()
+    const confirm = page.getByRole('dialog', { name: '开启参谋 AI 对话并发送？' })
+    await confirm.waitFor()
+    await confirm.getByRole('button', { name: '暂不开启', exact: true }).click()
+    await confirm.waitFor({ state: 'hidden' })
+    assert.equal(settingsPayloads.length, 0)
+    assert.equal(streamCalls, 0)
+
+    // 独立参谋设置弹层使用标准 Switch 组件
+    await main.getByRole('button', { name: '参谋设置', exact: true }).click()
+    const sw = main.getByRole('switch', { name: '参谋 AI 对话开关' })
+    assert.equal(await sw.getAttribute('aria-checked'), 'false')
+    await sw.click()
+    assert.equal(settingsPayloads.length, 1)
+    assert.equal(settingsPayloads[0].agentEnabled, true)
+
+    // 简历中心：0 份定制稿时点「针对岗位优化」原地弹窗，关闭后仍停留在「我的简历」且预览态无重复导出/预览按钮
+    const resumePage = await openPage(t, '/resumes', resumeApi(true))
+    await resumePage.getByText('简历正文预览').waitFor()
+    assert.equal(await resumePage.getByRole('button', { name: '导出 / 打印 A4 PDF' }).count(), 0)
+    assert.equal(await resumePage.getByRole('button', { name: '分屏', exact: true }).count(), 0)
+    await resumePage.getByRole('button', { name: '针对岗位优化' }).click()
+    const tailorDialog = resumePage.getByRole('dialog', { name: '生成 AI 简历优化方案' })
+    await tailorDialog.waitFor()
+    assert.equal(await resumePage.getByRole('tab', { name: /我的简历/ }).getAttribute('aria-selected'), 'true')
+    await tailorDialog.getByRole('button', { name: '关闭弹窗' }).click()
+    await tailorDialog.waitFor({ state: 'hidden' })
+    assert.equal(await resumePage.getByRole('tab', { name: /我的简历/ }).getAttribute('aria-selected'), 'true')
   })
 })

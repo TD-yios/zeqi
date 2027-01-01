@@ -2441,6 +2441,23 @@ class ResumeCenterTest {
         assertTrue(afterRenameSummary.isManuallyEditedText(), "仅修改标题不得丢失 manuallyEditedText 标记");
     }
 
+    @Test
+    void localParserSummaryStripsMarkdownHeadingAndEmphasisTokens() {
+        ResumeParserService parser = new ResumeParserService(null, null);
+        String md = """
+                # 个人简历
+                ## 个人优势
+                - **6 年**国内电商运营经验，熟悉天猫与抖音小店从 0 到 1 孵化。
+                ### 工作经历
+                - 负责品牌旗舰店日常经营与大促复盘。
+                """;
+        var parsed = parser.parse(md, false);
+        String summary = parsed.draft().getSummaryText();
+        assertNotNull(summary);
+        assertFalse(summary.contains("#"), "0-Key 本地打招呼简介不得混入 Markdown # 标题符号: " + summary);
+        assertFalse(summary.contains("**"), "0-Key 本地打招呼简介不得混入 Markdown 粗体符号: " + summary);
+    }
+
     private static boolean importSuggestion(UserResumeService service, Long parent, ResumeModels.SaveTailoredResumeRequest req) {
         try {
             return service.importJobSuggestion(parent, req);
