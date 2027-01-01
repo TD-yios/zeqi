@@ -997,6 +997,119 @@ class AgentRuntimeM4Test {
         assertTrue(autoIntOut.sanitizedOutput().contains("方向一面试岗"));
         assertFalse(autoIntOut.sanitizedOutput().contains("方向二面试岗"));
 
+        // 6.1 分轮次 Stage 2 面试攻略精准匹配：按用户提问（三面老板面）命中对应轮次，不串读一面内容
+        String multiRoundPrepJson = """
+                {
+                  "roundType": "ROUND_1",
+                  "roundLabel": "一面 · 专业 / 技术面",
+                  "openingPitch": "一面实操自我介绍",
+                  "predictedQuestions": [{"category":"业务实操","question":"一面实操追问","answerStrategy":"一面答法"}],
+                  "roundPacks": {
+                    "ROUND_1": {
+                      "roundType": "ROUND_1",
+                      "roundLabel": "一面 · 专业 / 技术面",
+                      "openingPitch": "一面实操自我介绍",
+                      "predictedQuestions": [{"category":"业务实操","question":"一面实操追问","answerStrategy":"一面答法"}]
+                    },
+                    "ROUND_3_BOSS": {
+                      "roundType": "ROUND_3_BOSS",
+                      "roundLabel": "三面 / 终面 · 老板面",
+                      "roundStrategyTip": "老板面重信任感与商业思考",
+                      "openingPitch": "老板面沉稳高管视角开场",
+                      "predictedQuestions": [{"category":"动机与稳定性","question":"为什么加入我们创业业务线","answerStrategy":"老板面务实答法"}]
+                    }
+                  }
+                }
+                """;
+        store.db.update("UPDATE job_evaluation SET interview_prep_json=? WHERE platform='boss' AND job_key='jk_101' AND track_id=1",
+                multiRoundPrepJson);
+        var bossRoundOut = cRegistry.execute("s-c3", AgentToolRegistry.TOOL_INTERVIEW_BRIEF,
+                new JSONObject(), new ChatRequest(null, "明天要三面老板面，帮我准备一下", "INTERVIEW_PREP", "boss", 101L, 1L, null));
+        assertTrue(bossRoundOut.ok());
+        assertTrue(bossRoundOut.sanitizedOutput().contains("\"targetRoundType\":\"ROUND_3_BOSS\""));
+        assertTrue(bossRoundOut.sanitizedOutput().contains("\"exactRoundHit\":true"));
+        assertTrue(bossRoundOut.sanitizedOutput().contains("老板面沉稳高管视角开场"));
+        assertFalse(bossRoundOut.sanitizedOutput().contains("一面实操自我介绍"));
+
+        // 6.2 未命中指定轮次时不拿 HR 等其他单轮攻略冒充，仅回退 GENERAL；若为旧研判则显式标 stale=true
+        String hrOnlyWithStalePrepJson = """
+                {
+                  "roundType": "HR",
+                  "roundLabel": "HR 面",
+                  "sourceAnalyzedAt": "2026-12-01T10:00:00",
+                  "openingPitch": "HR专属谈薪开场白",
+                  "predictedQuestions": [{"category":"薪资与期望","question":"谈薪底线","answerStrategy":"HR答法"}],
+                  "roundPacks": {
+                    "HR": {
+                      "roundType": "HR",
+                      "roundLabel": "HR 面",
+                      "sourceAnalyzedAt": "2026-12-01T10:00:00",
+                      "openingPitch": "HR专属谈薪开场白",
+                      "predictedQuestions": [{"category":"薪资与期望","question":"谈薪底线","answerStrategy":"HR答法"}]
+                    },
+                    "GENERAL": {
+                      "roundType": "GENERAL",
+                      "roundLabel": "通用总览",
+                      "sourceAnalyzedAt": "2026-12-01T10:00:00",
+                      "openingPitch": "通用总览开场白",
+                      "predictedQuestions": [{"category":"业务实操","question":"通用题","answerStrategy":"通用答法"}]
+                    }
+                  }
+                }
+                """;
+        store.db.update("UPDATE job_evaluation SET interview_prep_json=?, analyzed_at='2027-01-01T10:00:00' WHERE platform='boss' AND job_key='jk_101' AND track_id=1",
+                hrOnlyWithStalePrepJson);
+        var missRound2Out = cRegistry.execute("s-c3", AgentToolRegistry.TOOL_INTERVIEW_BRIEF,
+                new JSONObject(), new ChatRequest(null, "明天二面总监面怎么准备", "INTERVIEW_PREP", "boss", 101L, 1L, null));
+        assertTrue(missRound2Out.ok());
+        assertTrue(missRound2Out.sanitizedOutput().contains("\"targetRoundType\":\"ROUND_2\""));
+        assertTrue(missRound2Out.sanitizedOutput().contains("\"exactRoundHit\":false"));
+        assertTrue(missRound2Out.sanitizedOutput().contains("\"matchedRoundType\":\"GENERAL\""));
+        assertTrue(missRound2Out.sanitizedOutput().contains("\"stale\":true"));
+        assertTrue(missRound2Out.sanitizedOutput().contains("通用总览开场白"));
+        assertFalse(missRound2Out.sanitizedOutput().contains("HR专属谈薪开场白"), "询问未生成的二面绝不可串用 HR 专属攻略");
+
+        // 6.3 重载上下文压测：大攻略 + 6 条情报 + 长 JD 不触发外层 8000 字 JSON 截断损坏，且优先保留最新第 6 条情报、完整保留 guidance 与 jobDetail
+        String bigMarkdown = "# 面试作战包\n" + "项目复盘与方案取舍要点说明。".repeat(260);
+        String bigPrepJson = new JSONObject()
+                .put("roundType", "ROUND_2")
+                .put("roundLabel", "二面 · 主管 / 总监面")
+                .put("openingPitch", "二面开场白")
+                .put("markdownBrief", bigMarkdown)
+                .put("predictedQuestions", new org.json.JSONArray().put(
+                        new JSONObject().put("category", "方案取舍").put("question", "如何推进").put("answerStrategy", "分步拆解")))
+                .toString();
+        String bigStage1Q = "[" + "{\"category\":\"团队\",\"question\":\"长问题说明\",\"purpose\":\"核实目的\"},".repeat(30) + "{}]";
+        store.db.update("UPDATE job_evaluation SET interview_prep_json=?, interview_questions_json=? WHERE platform='boss' AND job_key='jk_101' AND track_id=1",
+                bigPrepJson, bigStage1Q);
+        List<com.zeqi.application.scoring.dto.M3DecisionModels.JobIntelLogDto> sixLogs = new ArrayList<>();
+        java.time.LocalDateTime baseTs = java.time.LocalDateTime.of(2027, 1, 1, 10, 0);
+        for (int i = 1; i <= 6; i++) {
+            sixLogs.add(com.zeqi.application.scoring.dto.M3DecisionModels.JobIntelLogDto.builder()
+                    .id((long) i)
+                    .sourceType(com.zeqi.application.scoring.dto.M3DecisionModels.SOURCE_INTERVIEW_ROUND_1)
+                    .title("面试记录" + i)
+                    .content("第" + i + "条情报正文：" + "核心业务细节讨论。".repeat(25))
+                    .createdAt(baseTs.plusHours(i).toString())
+                    .updatedAt(baseTs.plusHours(i).toString())
+                    .build());
+        }
+        org.mockito.Mockito.when(intelSvc.listIntelLogs("boss", "jk_101")).thenReturn(sixLogs);
+        var heavyOut = cRegistry.execute("s-c3", AgentToolRegistry.TOOL_INTERVIEW_BRIEF,
+                new JSONObject(), new ChatRequest(null, "准备二面主管面", "INTERVIEW_PREP", "boss", 101L, 1L, null));
+        assertTrue(heavyOut.ok());
+        String rawHeavy = heavyOut.sanitizedOutput();
+        int firstNl = rawHeavy.indexOf('\n');
+        int endMarker = rawHeavy.lastIndexOf("\n【外部数据结束】");
+        assertTrue(firstNl > 0 && endMarker > firstNl);
+        JSONObject parsedHeavy = new JSONObject(rawHeavy.substring(firstNl + 1, endMarker));
+        assertTrue(parsedHeavy.has("guidance"), "不得因外层 8000 字截断丢失 guidance");
+        assertTrue(parsedHeavy.has("jobDetail"), "不得因外层 8000 字截断丢失 jobDetail");
+        assertTrue(parsedHeavy.getJSONObject("jobDetail").has("jobDescription"), "jobDetail 必须保留岗位 JD");
+        String intelStr = parsedHeavy.getJSONArray("confirmedJobIntel").toString();
+        assertTrue(intelStr.contains("面试记录6"), "6 条情报时必须优先保留最新的第 6 条");
+        assertFalse(intelStr.contains("面试记录1"), "超过 5 条上限时应淘汰最旧的第 1 条而非最新记录");
+
         // 7. 岗位定制稿审阅：真实区分待采纳候选稿（CANDIDATE）与当前投递定稿（ACCEPTED），且保持原始简历作事实基准
         var resumeSvcMock = org.mockito.Mockito.mock(com.zeqi.application.scoring.service.UserResumeService.class);
         var masterSummary = com.zeqi.application.scoring.dto.ResumeModels.ResumeSummaryDto.builder()

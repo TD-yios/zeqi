@@ -662,6 +662,10 @@ public class ApplicationTrackerService implements ApplicationRunner {
         tracker.setPlatform(platform);
         tracker.setJobKey(jobKey);
         tracker.setSourceRowId(job.getId());
+        List<Long> jobTracks = JobTrackService.parseTrackIds(job.getTrackIdsJson());
+        if (!jobTracks.isEmpty()) {
+            tracker.setTrackId(jobTracks.get(0));
+        }
         tracker.setCompanyName(job.getCompanyName());
         tracker.setJobName(job.getJobName());
         tracker.setStage(stage);
@@ -1482,6 +1486,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
         }
 
         Set<String> prepKeys = new HashSet<>();
+        Map<String, Long> evalTrackByKey = new HashMap<>();
         if (evaluationMapper != null) {
             QueryWrapper<JobEvaluationEntity> aiQw = new QueryWrapper<JobEvaluationEntity>()
                     .eq("eval_stage", ScoringModels.STAGE_AI_DEEP);
@@ -1489,8 +1494,16 @@ public class ApplicationTrackerService implements ApplicationRunner {
                 aiQw.eq("platform", filterPlatform);
             }
             for (JobEvaluationEntity e : evaluationMapper.selectList(aiQw)) {
-                if (e.getJobKey() != null && AiDeepAnalysisService.parseInterviewPrep(e.getInterviewPrepJson()) != null) {
-                    prepKeys.add(ScoringModels.normalizePlatform(e.getPlatform()) + ":" + e.getJobKey());
+                if (e.getJobKey() == null) continue;
+                String key = ScoringModels.normalizePlatform(e.getPlatform()) + ":" + e.getJobKey();
+                boolean hasPrep = AiDeepAnalysisService.parseInterviewPrep(e.getInterviewPrepJson()) != null;
+                if (hasPrep) {
+                    prepKeys.add(key);
+                    if (e.getTrackId() != null && e.getTrackId() > 0) {
+                        evalTrackByKey.put(key, e.getTrackId());
+                    }
+                } else if (e.getTrackId() != null && e.getTrackId() > 0) {
+                    evalTrackByKey.putIfAbsent(key, e.getTrackId());
                 }
             }
         }
@@ -1507,6 +1520,16 @@ public class ApplicationTrackerService implements ApplicationRunner {
                 ApplicationTrackerDto dto = toDto(row, job != null ? job.getSalary() : null, prepKeys.contains(compositeKey));
                 if (job != null && job.getId() != null) {
                     dto.setSourceRowId(job.getId());
+                }
+                if (dto.getTrackId() == null || dto.getTrackId() <= 0) {
+                    Long fallbackTrack = evalTrackByKey.get(compositeKey);
+                    if (fallbackTrack == null && job != null) {
+                        List<Long> jobTracks = JobTrackService.parseTrackIds(job.getTrackIdsJson());
+                        if (!jobTracks.isEmpty()) fallbackTrack = jobTracks.get(0);
+                    }
+                    if (fallbackTrack != null && fallbackTrack > 0) {
+                        dto.setTrackId(fallbackTrack);
+                    }
                 }
                 activeDtos.add(dto);
             }
@@ -1646,6 +1669,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
                 .platform(e.getPlatform())
                 .jobKey(e.getJobKey())
                 .sourceRowId(e.getSourceRowId())
+                .trackId(e.getTrackId())
                 .companyName(e.getCompanyName())
                 .jobName(e.getJobName())
                 .salary(salary)

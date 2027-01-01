@@ -14,6 +14,7 @@ import {
   requestOpenRemoteBrowser,
 } from '@/lib/remote-browser'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { buildInterviewPrepDeepLink } from '@/lib/interview-rounds'
 import {
   isRiskOrCapRecommendReason,
   maskVetoReasonForPrivacy,
@@ -254,6 +255,7 @@ type OverviewSummary = {
       id?: number
       platform?: string
       sourceRowId?: number
+      trackId?: number | null
       companyName?: string
       jobName?: string
       salary?: string
@@ -1767,12 +1769,23 @@ export default function HomeOverviewPage() {
                   const itemPlatform = normalizePlatformId(item.platform)
                   const itemPlatformDesc = getPlatformDescriptor(itemPlatform)
                   const itemBaseHref = item.platform ? itemPlatformDesc.routePath : primaryHref
+                  const isInterviewStage = item.stage === 'INTERVIEW_SCHEDULED' || item.stage === 'INTERVIEWING'
+                  const trackQs = item.trackId != null && item.trackId > 0 ? `&trackId=${item.trackId}` : ''
+                  const targetHref = item.sourceRowId
+                    ? isInterviewStage
+                      ? buildInterviewPrepDeepLink({
+                          basePath: itemBaseHref,
+                          jobId: item.sourceRowId,
+                          trackId: item.trackId,
+                          interviewRound: item.interviewRound,
+                        })
+                      : `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}${trackQs}`
+                    : item.id == null ? '/offers?tab=follow' : `/offers?tab=follow&trackerId=${item.id}`
                   return (
                   <Link
                     key={`${itemPlatform}-${item.sourceRowId ?? idx}`}
                     prefetch={false}
-                    href={item.sourceRowId ? `${itemBaseHref}?tab=advisor&jobId=${item.sourceRowId}`
-                      : item.id == null ? '/offers?tab=follow' : `/offers?tab=follow&trackerId=${item.id}`}
+                    href={targetHref}
                     className="group rounded-xl border border-slate-200/85 dark:border-white/10 bg-slate-50/55 dark:bg-white/[0.03] px-3 py-2.5 flex items-center justify-between gap-2.5 hover:border-primary/40 hover:bg-white/90 dark:hover:bg-white/[0.06] transition-colors"
                   >
                     <div className="min-w-0 flex items-center gap-2.5 flex-1">

@@ -30,6 +30,11 @@ import {
 } from '@/lib/analysis-tasks'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { getPlatformDescriptor, type PlatformId } from '@/lib/platforms'
+import {
+  buildInterviewPrepDeepLink,
+  getInterviewRoundMeta,
+  inferInterviewRoundType,
+} from '@/lib/interview-rounds'
 import { OFFERS_BADGE_REFRESH_EVENT, notifyOffersBadgeRefresh, type CommAutoSyncConfig } from '@/lib/offers-badge'
 import CommAutoSyncPopover from './components/CommAutoSyncPopover'
 import CommReplyAdvisorModal, { type CommReplySnapshotRef } from './components/CommReplyAdvisorModal'
@@ -80,6 +85,7 @@ import {
   Lock,
   MessageSquare,
   MessageSquarePlus,
+  Mic,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -2807,16 +2813,31 @@ function OffersWorkbenchInner() {
                                 const isInterview = stage === 'INTERVIEW_SCHEDULED' || stage === 'INTERVIEWING'
                                 const isOffer = stage === 'OFFER'
                                 const isRejected = stage === 'REJECTED'
+                                const roundHint = selectedItem.interviewRound?.trim()
+                                const inferredRound = inferInterviewRoundType(roundHint)
+                                const roundLabelForPrompt = inferredRound
+                                  ? getInterviewRoundMeta(inferredRound).label
+                                  : roundHint || ''
+                                const roundShortLabel = inferredRound
+                                  ? getInterviewRoundMeta(inferredRound).shortLabel
+                                  : ''
+                                const roundPrefix = roundLabelForPrompt ? `这场「${roundLabelForPrompt}」` : '这场面试'
+                                const reverseTarget =
+                                  inferredRound === 'HR'
+                                    ? 'HR'
+                                    : inferredRound
+                                      ? '本轮面试官'
+                                      : '面试官或 HR'
                                 const quickPrompts = isInterview
                                   ? [
                                       {
-                                        label: '帮我准备这场面试的核心追问',
-                                        prompt: `请结合我的真实简历经历、已确认事实与「${targetTitle}」的岗位要求，帮我准备这场面试最可能考察的核心问题与追问思路。`,
+                                        label: roundShortLabel ? `准备「${roundShortLabel}」核心追问` : '帮我准备这场面试的核心追问',
+                                        prompt: `请结合我的真实简历经历、已确认事实与「${targetTitle}」的岗位要求，按${roundPrefix}面试官的考察视角，帮我准备最可能考察的核心问题与追问思路。`,
                                         sceneHint: 'INTERVIEW_PREP',
                                       },
                                       {
-                                        label: '梳理面试时值得向 HR/主管核实的问题',
-                                        prompt: `结合「${targetTitle}」已有岗位信息与未知维度，给我列出 4 个面试时最值得向面试官或 HR 核实的实际问题。`,
+                                        label: inferredRound === 'HR' ? '梳理面试时值得向 HR 核实的问题' : '梳理本轮值得向面试官核实的问题',
+                                        prompt: `结合「${targetTitle}」已有岗位信息、前序一手情报与未知维度，按${roundPrefix}场景给我列出 4 个最值得反问${reverseTarget}的实际问题。`,
                                         sceneHint: 'INTERVIEW_PREP',
                                       },
                                       {
@@ -2877,6 +2898,21 @@ function OffersWorkbenchInner() {
                               <span>问参谋</span>
                             </button>
                           )}
+                          {selectedItem.jobId != null &&
+                            (selectedItem.stage === 'INTERVIEW_SCHEDULED' || selectedItem.stage === 'INTERVIEWING') && (
+                              <Link
+                                href={buildInterviewPrepDeepLink({
+                                  basePath: getPlatformDescriptor(selectedItem.platform).routePath,
+                                  jobId: selectedItem.jobId,
+                                  trackId: selectedItem.trackId,
+                                  interviewRound: selectedItem.interviewRound,
+                                })}
+                                className="inline-flex items-center gap-1 rounded-lg border border-primary/35 bg-primary/[0.06] px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/12 transition-colors"
+                              >
+                                <Mic className="h-3 w-3" />
+                                <span>面试攻略</span>
+                              </Link>
+                            )}
                           {selectedItem.jobId != null ? (
                             <Link
                               href={`${getPlatformDescriptor(selectedItem.platform).routePath}?tab=jobs&jobId=${selectedItem.jobId}${selectedItem.trackId != null && selectedItem.trackId > 0 ? `&trackId=${selectedItem.trackId}` : ''}`}

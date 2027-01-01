@@ -4,10 +4,12 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.zeqi.application.career.AgentCoreContextProvider;
 import com.zeqi.application.career.CareerFactSelectorService;
 import com.zeqi.application.scoring.dto.M3DecisionModels;
+import com.zeqi.application.scoring.dto.Phase3Models;
 import com.zeqi.application.scoring.dto.ResumeModels;
 import com.zeqi.application.scoring.dto.ScoringModels;
 import com.zeqi.application.scoring.entity.JobTrackEntity;
 import com.zeqi.application.scoring.entity.UserResumeEntity;
+import com.zeqi.application.scoring.service.AiDeepAnalysisService;
 import com.zeqi.application.scoring.service.CompanyResearchService;
 import com.zeqi.application.scoring.service.JobFeedbackService;
 import com.zeqi.application.scoring.service.JobIntelService;
@@ -156,11 +158,12 @@ public class AgentToolRegistry {
                         "city", prop("string", "城市提示（可选）")
                 )));
         register(TOOL_INTERVIEW_BRIEF, "整理岗位面试准备资料", AuthLevel.L1_AUTO_READ,
-                "聚合目标岗位 JD、已有未过期的 Stage 2 面试攻略缓存、用户脱敏原始简历、最相关的已确认补充经历与该岗位一手情报，用于生成贴合真实经历的面试追问、证据缺口与反问清单。",
+                "聚合目标岗位 JD、对应场次（一面专业/技术面、二面主管/总监面、三面老板面、HR面或通用总览）的已有 Stage 2 面试攻略缓存、用户脱敏原始简历、最相关的已确认补充经历与该岗位一手情报，用于生成贴合本轮面试官视角的追问、证据缺口与反问清单。",
                 schema(Map.of(
                         "platform", prop("string", "平台代码，如 boss（可选，默认使用当前关联岗位）"),
                         "jobId", prop("integer", "本地岗位 ID（可选，默认使用当前关联岗位）"),
-                        "trackId", prop("integer", "求职方向 ID（可选）")
+                        "trackId", prop("integer", "求职方向 ID（可选）"),
+                        "roundType", prop("string", "目标面试场次（可选）：GENERAL / ROUND_1 / ROUND_2 / ROUND_3_BOSS / HR")
                 )));
         register(TOOL_FUNNEL_REVIEW, "汇总四阶段求职复盘数据", AuthLevel.L1_AUTO_READ,
                 "严格区分「找岗筛选（用户主动忽略/拉黑原因）」「投递与沉默」「沟通推进」「面试与简历版本观察」四段本地数据，绝不把用户主动忽略混同为企业拒绝。",
@@ -210,7 +213,7 @@ public class AgentToolRegistry {
                 schema(Map.of(
                         "platform", prop("string", "平台代码，如 boss（可选，默认当前绑定岗位）"),
                         "jobId", prop("integer", "本地岗位 ID（可选，默认当前绑定岗位）"),
-                        "sourceType", prop("string", "HR_CHAT | INTERVIEW_ROUND_1 | INTERVIEW_ROUND_2 | INTERVIEW_HR | OFFER_TERMS | USER_INVESTIGATION"),
+                        "sourceType", prop("string", "HR_CHAT | INTERVIEW_ROUND_1 | INTERVIEW_ROUND_2 | INTERVIEW_ROUND_3 | INTERVIEW_HR | OFFER_TERMS | USER_INVESTIGATION"),
                         "title", prop("string", "简短标题，如 HR 沟通薪资与作息"),
                         "summary", prop("string", "客观精炼总结，不超过 260 字"),
                         "items", prop("array", "逐条结构化候选事实数组，每项含 {label, fieldKey, value, certainty: CONFIRMED|TYPICAL|UNCERTAIN}")
@@ -533,6 +536,8 @@ public class AgentToolRegistry {
         Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
         Long explicitResumeId = preferUserLong(ctxReq != null ? ctxReq.resumeId() : null, args, "resumeId");
 
+        String explicitRoundArg = optStr(args, "roundType", null);
+        String trackerInterviewRound = null;
         Map<String, Object> out = new LinkedHashMap<>();
         String targetJobHint = ctxReq != null ? Objects.toString(ctxReq.message(), "") : "";
 
@@ -542,13 +547,13 @@ public class AgentToolRegistry {
                 boolean hasTrack = trackId != null && trackId > 0;
                 List<Map<String, Object>> rows = hasTrack
                         ? agentStore.db.queryForList("""
-                                SELECT platform, source_row_id, track_id, company_name, job_name, next_action_at
+                                SELECT platform, source_row_id, track_id, company_name, job_name, interview_round, next_action_at
                                 FROM job_application_tracker
                                 WHERE removed_at IS NULL AND stage IN ('INTERVIEW_SCHEDULED','INTERVIEWING') AND track_id = ?
                                 ORDER BY coalesce(next_action_at, updated_at) ASC LIMIT 1
                                 """, trackId)
                         : agentStore.db.queryForList("""
-                                SELECT platform, source_row_id, track_id, company_name, job_name, next_action_at
+                                SELECT platform, source_row_id, track_id, company_name, job_name, interview_round, next_action_at
                                 FROM job_application_tracker
                                 WHERE removed_at IS NULL AND stage IN ('INTERVIEW_SCHEDULED','INTERVIEWING')
                                 ORDER BY coalesce(next_action_at, updated_at) ASC LIMIT 1
@@ -560,11 +565,15 @@ public class AgentToolRegistry {
                     if ((trackId == null || trackId <= 0) && r.get("track_id") instanceof Number tn && tn.longValue() > 0) {
                         trackId = tn.longValue();
                     }
-                    out.put("autoMatchedUpcomingInterview", Map.of(
-                            "company", Objects.toString(r.get("company_name"), ""),
-                            "jobName", Objects.toString(r.get("job_name"), ""),
-                            "nextActionAt", Objects.toString(r.get("next_action_at"), "")
-                    ));
+                    trackerInterviewRound = Objects.toString(r.get("interview_round"), "").trim();
+                    Map<String, Object> matched = new LinkedHashMap<>();
+                    matched.put("company", Objects.toString(r.get("company_name"), ""));
+                    matched.put("jobName", Objects.toString(r.get("job_name"), ""));
+                    if (!trackerInterviewRound.isBlank()) {
+                        matched.put("interviewRound", AgentEgressSanitizer.sanitizeField(trackerInterviewRound));
+                    }
+                    matched.put("nextActionAt", Objects.toString(r.get("next_action_at"), ""));
+                    out.put("autoMatchedUpcomingInterview", matched);
                 }
             } catch (Exception ignored) {}
         }
@@ -574,9 +583,14 @@ public class AgentToolRegistry {
         if (toolFacade != null && jobId != null && jobId > 0) {
             try {
                 Map<String, Object> det = toolFacade.getJobDetail(null, platform, jobId, null, trackId, INTERNAL_READ_CTX);
-                compactJobDetail = new LinkedHashMap<>(det);
-                if (compactJobDetail.get("jobDescription") instanceof String jd && jd.length() > 1800) {
-                    compactJobDetail.put("jobDescription", AgentEgressSanitizer.clip(jd, 1800));
+                compactJobDetail = new LinkedHashMap<>();
+                for (String k : List.of("platform", "jobId", "jobKey", "trackId", "job", "mergedStructuredFacts")) {
+                    if (det.containsKey(k) && det.get(k) != null) {
+                        compactJobDetail.put(k, det.get(k));
+                    }
+                }
+                if (det.get("jobDescription") instanceof String jd && !jd.isBlank()) {
+                    compactJobDetail.put("jobDescription", AgentEgressSanitizer.clip(jd, 1100));
                 }
                 if (det.get("job") instanceof Map<?, ?> j) {
                     targetJobHint = Objects.toString(j.get("title"), "") + " " + Objects.toString(j.get("company"), "")
@@ -594,6 +608,44 @@ public class AgentToolRegistry {
                 if (resolvedDefault > 0) trackId = resolvedDefault;
             } catch (Exception ignored) {}
         }
+        if ((trackerInterviewRound == null || trackerInterviewRound.isBlank())
+                && agentStore != null && platform != null && ((jobId != null && jobId > 0) || (jobKey != null && !jobKey.isBlank()))) {
+            try {
+                String normPlat = ScoringModels.normalizePlatform(platform);
+                List<Map<String, Object>> trRows = (jobKey != null && !jobKey.isBlank())
+                        ? agentStore.db.queryForList(
+                                "SELECT interview_round FROM job_application_tracker WHERE removed_at IS NULL AND platform=? AND job_key=? ORDER BY updated_at DESC LIMIT 1",
+                                normPlat, jobKey)
+                        : agentStore.db.queryForList(
+                                "SELECT interview_round FROM job_application_tracker WHERE removed_at IS NULL AND platform=? AND source_row_id=? ORDER BY updated_at DESC LIMIT 1",
+                                normPlat, jobId);
+                if (!trRows.isEmpty()) {
+                    trackerInterviewRound = Objects.toString(trRows.getFirst().get("interview_round"), "").trim();
+                }
+            } catch (Exception ignored) {}
+        }
+
+        String targetRoundType = null;
+        if (explicitRoundArg != null && !explicitRoundArg.isBlank()) {
+            targetRoundType = Phase3Models.normalizeInterviewRoundType(explicitRoundArg);
+        } else {
+            String msgRound = Phase3Models.inferInterviewRoundType(ctxReq != null ? ctxReq.message() : null);
+            targetRoundType = msgRound != null ? msgRound : Phase3Models.inferInterviewRoundType(trackerInterviewRound);
+        }
+        if (trackerInterviewRound != null && !trackerInterviewRound.isBlank()) {
+            out.put("trackerInterviewRound", AgentEgressSanitizer.sanitizeField(trackerInterviewRound));
+        }
+        if (targetRoundType != null) {
+            out.put("targetRoundType", targetRoundType);
+            out.put("targetRoundLabel", Phase3Models.interviewRoundLabel(targetRoundType));
+        }
+        String roundFocusHint = targetRoundType != null
+                ? "当前聚焦场次为「" + Phase3Models.interviewRoundLabel(targetRoundType) + "」，请务必按该场次面试官的真实考察视角组织重点，并承接 confirmedJobIntel 中前序轮次的一手实录，已问清的问题不要重复反问。"
+                : "若用户未指定轮次，可先给通用备考重点，并顺手提示可按一面（专业/技术面）、二面（主管/总监面）、三面（老板面）或 HR 面分别演练。";
+        out.put("guidance", roundFocusHint + " 请严格围绕以上真实简历、当前正在审阅的定制稿（如有）与已确认补充经历组织四部分内容：1）本轮最可能考察的核心能力与视角；2）结合本人真实经历的针对性深挖追问；3）当前简历与岗位要求之间的证据缺口；4）适合向本轮面试官/HR 核实的反问清单。若已有 existingInterviewPrep 请在其基础上补充聚焦，不空泛套话。");
+        if (compactJobDetail != null) {
+            out.put("jobDetail", compactJobDetail);
+        }
 
         // 优先把高价值的 Stage 2 面试攻略、已确认经历与一手情报放在 JSON 前段，防止超长 JD 挤掉攻略触发 8000 字截断；
         // 严格按 track_id 隔离，避免同一岗位在不同求职方向间串用面试攻略。
@@ -604,14 +656,14 @@ public class AgentToolRegistry {
                 if (trackId != null && trackId > 0) {
                     if (jobKey != null && !jobKey.isBlank()) {
                         evalRows = agentStore.db.queryForList("""
-                                SELECT interview_prep_json, interview_questions_json, updated_at
+                                SELECT interview_prep_json, interview_questions_json, analyzed_at, scoring_revision, updated_at
                                 FROM job_evaluation
                                 WHERE platform=? AND job_key=? AND track_id=? AND eval_stage='AI_DEEP' AND coalesce(stale_flag,0)=0
                                 ORDER BY updated_at DESC LIMIT 1
                                 """, normPlat, jobKey, trackId);
                     } else {
                         evalRows = agentStore.db.queryForList("""
-                                SELECT interview_prep_json, interview_questions_json, updated_at
+                                SELECT interview_prep_json, interview_questions_json, analyzed_at, scoring_revision, updated_at
                                 FROM job_evaluation
                                 WHERE platform=? AND source_row_id=? AND track_id=? AND eval_stage='AI_DEEP' AND coalesce(stale_flag,0)=0
                                 ORDER BY updated_at DESC LIMIT 1
@@ -619,7 +671,7 @@ public class AgentToolRegistry {
                     }
                 } else {
                     evalRows = agentStore.db.queryForList("""
-                            SELECT interview_prep_json, interview_questions_json, updated_at
+                            SELECT interview_prep_json, interview_questions_json, analyzed_at, scoring_revision, updated_at
                             FROM job_evaluation
                             WHERE platform=? AND source_row_id=? AND eval_stage='AI_DEEP' AND coalesce(stale_flag,0)=0
                             ORDER BY updated_at DESC LIMIT 1
@@ -629,12 +681,73 @@ public class AgentToolRegistry {
                     var er = evalRows.getFirst();
                     String prepJson = Objects.toString(er.get("interview_prep_json"), "");
                     String qJson = Objects.toString(er.get("interview_questions_json"), "");
+                    LocalDateTime evalAnalyzedAt = parseLocalDateTimeQuietly(Objects.toString(er.get("analyzed_at"), null));
+                    Long evalScoringRev = er.get("scoring_revision") instanceof Number n ? n.longValue() : null;
                     if (!prepJson.isBlank() || !qJson.isBlank()) {
                         Map<String, Object> existingPrep = new LinkedHashMap<>();
                         existingPrep.put("reusedExistingPrep", true);
                         existingPrep.put("updatedAt", Objects.toString(er.get("updated_at"), ""));
-                        if (!prepJson.isBlank()) existingPrep.put("stage2Prep", AgentEgressSanitizer.clip(prepJson, 2200));
-                        if (!qJson.isBlank()) existingPrep.put("reverseQuestions", AgentEgressSanitizer.clip(qJson, 1200));
+                        if (!prepJson.isBlank()) {
+                            Phase3Models.InterviewPrepPackDto parsedPrep = AiDeepAnalysisService.parseInterviewPrep(prepJson);
+                            if (parsedPrep != null) {
+                                Map<String, Phase3Models.InterviewPrepPackDto> rounds = parsedPrep.getRoundPacks();
+                                if (rounds != null && !rounds.isEmpty()) {
+                                    existingPrep.put("savedRounds", rounds.keySet().stream()
+                                            .map(r -> r + "(" + Phase3Models.interviewRoundLabel(r) + ")")
+                                            .toList());
+                                }
+                                Phase3Models.InterviewPrepPackDto chosen;
+                                boolean exactRoundHit;
+                                if (targetRoundType != null) {
+                                    chosen = AiDeepAnalysisService.findRoundPack(parsedPrep, targetRoundType);
+                                    exactRoundHit = chosen != null;
+                                    // 未命中指定轮次时，仅允许回退到通用总览，绝不拿 HR 面等其他专属轮次冒充当前轮次
+                                    if (chosen == null && !Phase3Models.INTERVIEW_ROUND_GENERAL.equals(targetRoundType)) {
+                                        chosen = AiDeepAnalysisService.findRoundPack(parsedPrep, Phase3Models.INTERVIEW_ROUND_GENERAL);
+                                    }
+                                } else {
+                                    chosen = AiDeepAnalysisService.findRoundPack(parsedPrep, Phase3Models.INTERVIEW_ROUND_GENERAL);
+                                    if (chosen == null) chosen = parsedPrep;
+                                    exactRoundHit = false;
+                                }
+                                existingPrep.put("exactRoundHit", exactRoundHit);
+                                if (chosen != null) {
+                                    boolean roundStale = (evalAnalyzedAt != null && chosen.getSourceAnalyzedAt() != null
+                                            && !Objects.equals(chosen.getSourceAnalyzedAt(), evalAnalyzedAt))
+                                            || (evalScoringRev != null && chosen.getSourceScoringRevision() != null
+                                            && !Objects.equals(chosen.getSourceScoringRevision(), evalScoringRev));
+                                    existingPrep.put("matchedRoundType", Phase3Models.normalizeInterviewRoundType(chosen.getRoundType()));
+                                    existingPrep.put("matchedRoundLabel", Phase3Models.interviewRoundLabel(chosen.getRoundType()));
+                                    existingPrep.put("stale", roundStale);
+                                    if (roundStale) {
+                                        existingPrep.put("staleNotice", "该轮攻略生成于旧版研判，请仅作历史参考，并优先以最新岗位要求、简历与一手情报为准。");
+                                    }
+                                    if (chosen.getMarkdownBrief() != null && !chosen.getMarkdownBrief().isBlank()) {
+                                        existingPrep.put("stage2Prep", AgentEgressSanitizer.clip(chosen.getMarkdownBrief(), 2000));
+                                    } else {
+                                        Map<String, Object> compactPrep = new LinkedHashMap<>();
+                                        if (chosen.getRoundStrategyTip() != null) compactPrep.put("roundStrategyTip", chosen.getRoundStrategyTip());
+                                        if (chosen.getCustomFocusNote() != null) compactPrep.put("customFocusNote", chosen.getCustomFocusNote());
+                                        if (chosen.getOpeningPitch() != null) compactPrep.put("openingPitch", chosen.getOpeningPitch());
+                                        if (chosen.getPredictedQuestions() != null) compactPrep.put("predictedQuestions", chosen.getPredictedQuestions());
+                                        if (chosen.getStarScripts() != null) compactPrep.put("starScripts", chosen.getStarScripts());
+                                        if (chosen.getWeaknessDefenses() != null) compactPrep.put("weaknessDefenses", chosen.getWeaknessDefenses());
+                                        if (chosen.getReverseQuestions() != null) compactPrep.put("reverseQuestions", chosen.getReverseQuestions());
+                                        if (chosen.getSalaryNegotiationScript() != null) compactPrep.put("salaryNegotiationScript", chosen.getSalaryNegotiationScript());
+                                        existingPrep.put("stage2Prep", AgentEgressSanitizer.clip(json.writeValueAsString(compactPrep), 2000));
+                                    }
+                                } else {
+                                    existingPrep.put("reusedExistingPrep", false);
+                                    existingPrep.put("notice", "本岗尚未生成「" + Phase3Models.interviewRoundLabel(targetRoundType)
+                                            + "」或通用攻略，请直接基于最新 JD、真实简历、已确认补充经历与一手情报组织本轮准备。");
+                                }
+                            } else {
+                                existingPrep.put("stage2Prep", AgentEgressSanitizer.clip(prepJson, 2000));
+                            }
+                        }
+                        if (!qJson.isBlank() && !existingPrep.containsKey("stage2Prep")) {
+                            existingPrep.put("reverseQuestions", AgentEgressSanitizer.clip(qJson, 900));
+                        }
                         out.put("existingInterviewPrep", existingPrep);
                     }
                 }
@@ -649,34 +762,50 @@ public class AgentToolRegistry {
                 masterId = resolved.resume().getId();
                 String rawText = extractSourceResumeText(resolved);
                 out.put("resumeMarkdown", AgentEgressSanitizer.clip(
-                        AgentEgressSanitizer.sanitizeResume(rawText, Objects.toString(resolved.resume().getTitle(), "")), 2400));
+                        AgentEgressSanitizer.sanitizeResume(rawText, Objects.toString(resolved.resume().getTitle(), "")), 1600));
             }
         }
         if (careerContext != null) {
             var interviewCtx = careerContext.interview(trackId, masterId, targetJobHint);
             if (!interviewCtx.text().isBlank()) {
-                out.put("confirmedExperiences", interviewCtx.text());
+                out.put("confirmedExperiences", AgentEgressSanitizer.clip(interviewCtx.text(), 600));
             }
         }
         if (jobIntelService != null && platform != null && jobKey != null && !jobKey.isBlank()) {
             try {
                 var logs = jobIntelService.listIntelLogs(platform, jobKey);
                 if (!logs.isEmpty()) {
-                    out.put("confirmedJobIntel", logs.stream().limit(5).map(l -> Map.of(
-                            "sourceType", Objects.toString(l.getSourceType(), ""),
-                            "title", Objects.toString(l.getTitle(), ""),
-                            "content", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(l.getContent()), 220)
-                    )).toList());
+                    // listIntelLogs 按时间升序，优先保留最近更新的 5 条并在总字数预算内按时间正序输出，避免新反馈被旧记录挤掉
+                    Comparator<M3DecisionModels.JobIntelLogDto> newestFirst = Comparator
+                            .comparing(M3DecisionModels.JobIntelLogDto::getUpdatedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
+                            .thenComparing(M3DecisionModels.JobIntelLogDto::getCreatedAt, Comparator.nullsFirst(Comparator.naturalOrder()))
+                            .thenComparing(M3DecisionModels.JobIntelLogDto::getId, Comparator.nullsFirst(Comparator.naturalOrder()))
+                            .reversed();
+                    List<M3DecisionModels.JobIntelLogDto> recentDesc = logs.stream().sorted(newestFirst).toList();
+                    List<Map<String, Object>> selectedIntel = new ArrayList<>();
+                    int intelBudgetUsed = 0;
+                    for (var l : recentDesc) {
+                        if (selectedIntel.size() >= 5) break;
+                        String content = AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(l.getContent()), 350);
+                        String title = AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(l.getTitle()), 80);
+                        int entryLen = content.length() + title.length() + 40;
+                        if (!selectedIntel.isEmpty() && intelBudgetUsed + entryLen > 1200) break;
+                        Map<String, Object> item = new LinkedHashMap<>();
+                        item.put("sourceType", Objects.toString(l.getSourceType(), ""));
+                        item.put("sourceLabel", M3DecisionModels.sourceTypeLabel(l.getSourceType()));
+                        item.put("title", title);
+                        item.put("content", content);
+                        selectedIntel.add(item);
+                        intelBudgetUsed += entryLen;
+                    }
+                    Collections.reverse(selectedIntel);
+                    out.put("confirmedJobIntel", selectedIntel);
                 }
             } catch (Exception ignored) {}
         }
         Map<String, Object> reviewedDraft = buildReviewedTailoredDraft(ctxReq);
         if (reviewedDraft != null) {
             out.put("tailoredDraftBeingReviewed", reviewedDraft);
-        }
-        out.put("guidance", "请严格围绕以上真实简历、当前正在审阅的定制稿（如有）与已确认补充经历组织四部分内容：1）该岗最可能考察的核心能力；2）结合本人真实经历的针对性深挖追问；3）当前简历与岗位要求之间的证据缺口；4）面试时建议向主管或 HR 核实的反问清单。若已有 existingInterviewPrep 请在其基础上补充聚焦，不空泛套话。");
-        if (compactJobDetail != null) {
-            out.put("jobDetail", compactJobDetail);
         }
 
         String sanitized = AgentEgressSanitizer.wrapUntrustedData("面试准备聚合资料", json.writeValueAsString(out));

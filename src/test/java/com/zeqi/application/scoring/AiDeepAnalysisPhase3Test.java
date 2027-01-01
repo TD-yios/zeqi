@@ -2624,6 +2624,221 @@ class AiDeepAnalysisPhase3Test {
         assertTrue(nativeMsg.contains("Responses"));
     }
 
+    @Test
+    void stage2InterviewPrepSupportsMultiRoundCoexistenceIntelInjectionAndLegacyCompat() throws Exception {
+        // 1. 轮次推断、归一化与三面/老板面一手情报枚举验证（含词边界与防误判回归）
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("一面技术面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("初试业务面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("HR刚约了我明天一面技术面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("一面 1hr"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("一面涉及 Chrome/Thread"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("准备一面，简历写了 MVP/VPC"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("一面业务面，想了解部门分工"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType(
+                "请结合「青禾商业科技 · 增长运营主管」的岗位要求，按这场「一面 · 专业 / 技术面」面试官视角准备"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("「星辰科技 · 技术总监」一面技术面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("「某司 · HRBP」一面业务面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("二面部门总监"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("二面部门面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("主管"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("三面老板面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("老板"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("终面CEO"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_HR, Phase3Models.inferInterviewRoundType("HR终面"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_HR, Phase3Models.inferInterviewRoundType("HRBP"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_HR, Phase3Models.inferInterviewRoundType("人事谈薪面"));
+        assertNull(Phase3Models.inferInterviewRoundType("随便聊聊"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_GENERAL, Phase3Models.normalizeInterviewRoundType(null));
+        assertTrue(com.zeqi.application.scoring.dto.M3DecisionModels.VALID_SOURCE_TYPES.contains(
+                com.zeqi.application.scoring.dto.M3DecisionModels.SOURCE_INTERVIEW_ROUND_3));
+        assertEquals("三面 / 老板面", com.zeqi.application.scoring.dto.M3DecisionModels.sourceTypeLabel(
+                com.zeqi.application.scoring.dto.M3DecisionModels.SOURCE_INTERVIEW_ROUND_3));
+
+        // 2. 兼容旧版单份未分轮 JSON：自动归一为 GENERAL 并补齐 roundPacks
+        String legacyJson = """
+                {
+                  "openingPitch": "旧版通用自我介绍",
+                  "predictedQuestions": [{"category":"核心技术","question":"旧题","whyAsked":"考察","answerStrategy":"旧策略"}]
+                }
+                """;
+        InterviewPrepPackDto parsedLegacy = AiDeepAnalysisService.parseInterviewPrep(legacyJson);
+        assertNotNull(parsedLegacy);
+        assertEquals(Phase3Models.INTERVIEW_ROUND_GENERAL, parsedLegacy.getRoundType());
+        assertEquals(1, parsedLegacy.getRoundPacks().size());
+        assertNotNull(AiDeepAnalysisService.findRoundPack(parsedLegacy, Phase3Models.INTERVIEW_ROUND_GENERAL));
+        assertNull(AiDeepAnalysisService.findRoundPack(parsedLegacy, Phase3Models.INTERVIEW_ROUND_2));
+
+        // 3. 多轮独立生成共存 + 一手情报与追踪轮次脱敏注入 + 缓存命中
+        TestHarness h = createHarness("stage2_multi_round.db", WebSearchService.PROVIDER_NONE, "");
+        BossJobDataEntity job = sampleJob(601L, "enc_mr_601", "usr_mr_601", "青禾商业科技", "增长运营主管", "16-24K");
+        job.setIndustry("新消费零售");
+        job.setTrackIdsJson("[7]");
+        job.setJobDescription("负责会员复购增长与活动复盘，统筹私域运营，跨部门协同产品与门店落地。");
+        when(h.bossService.getBossJobById(601L)).thenReturn(job);
+        when(h.bossService.listAllBossJobs()).thenReturn(List.of(job));
+
+        var mockIntelSvc = mock(com.zeqi.application.scoring.service.JobIntelService.class);
+        List<com.zeqi.application.scoring.dto.M3DecisionModels.JobIntelLogDto> intelLogs = new ArrayList<>();
+        when(mockIntelSvc.listIntelLogs(eq("boss"), anyString())).thenAnswer(inv -> List.copyOf(intelLogs));
+        when(mockIntelSvc.buildSanitizedIntelContext(eq("boss"), anyString())).thenAnswer(inv -> {
+            if (intelLogs.isEmpty()) {
+                return com.zeqi.application.scoring.service.JobIntelService.SanitizedIntelContext.empty();
+            }
+            // 构造超过 2200 字的情报块，验证最新一条位于末尾的反馈不会被二次截断砍掉
+            String padding = "历史沟通背景记录，".repeat(260);
+            String promptBlock = "【一线沟通/面试纪要】\n- [HR 沟通] " + padding
+                    + "\n- [一面反馈] 面试官重点追问了私域复购漏斗，已确认周末双休不打卡，汇报给增长总监，下一轮重点是渠道定价。";
+            return new com.zeqi.application.scoring.service.JobIntelService.SanitizedIntelContext(
+                    intelLogs.size(),
+                    1,
+                    promptBlock,
+                    Set.of(),
+                    "intel-hash-v" + intelLogs.size()
+            );
+        });
+        h.aiDeepService.setJobIntelServiceForTesting(mockIntelSvc);
+
+        List<String> capturedSys = new ArrayList<>();
+        List<String> capturedUser = new ArrayList<>();
+        AtomicInteger stage2Calls = new AtomicInteger(0);
+        h.aiDeepService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
+            if (sys.contains("predictedQuestions")) {
+                int callNo = stage2Calls.incrementAndGet();
+                capturedSys.add(sys);
+                capturedUser.add(user);
+                String tag = sys.contains("【本轮场次焦点：HR 面") ? "HR"
+                        : sys.contains("【本轮场次焦点：三面 / 终面 · 老板面") ? "BOSS"
+                        : sys.contains("【本轮场次焦点：二面 · 主管 / 总监面") ? "R2"
+                        : "R1";
+                return stubAnswer(String.format("""
+                        {
+                          "roundStrategyTip": "%s 轮心法（第 %d 次生成）",
+                          "openingPitch": "%s 轮定制开场白（第 %d 次）",
+                          "predictedQuestions": [{"category":"业务实操","question":"%s 轮核心问题","whyAsked":"验证匹配","answerStrategy":"%s 轮高分答法"}],
+                          "starScripts": [{"title":"%s 轮 STAR","targetCompetency":"业务推进","situation":"S","task":"T","action":"A","resultGuide":"R","avoidPitfall":"避坑"}],
+                          "weaknessDefenses": [{"weakness":"短板","likelyFollowUp":"追问","defenseScript":"化解"}],
+                          "reverseQuestions": [{"category":"团队与汇报","question":"%s 轮反问","purpose":"核实重点"}],
+                          "salaryNegotiationScript": "%s 轮谈薪策略"
+                        }
+                        """, tag, callNo, tag, callNo, tag, tag, tag, tag, tag));
+            }
+            return stageOneResponse("您好，关注到贵司增长运营岗位，希望交流。");
+        });
+
+        // Stage 1
+        h.aiDeepService.analyzeBossJob(job, null);
+
+        // 生成一面（此时无一手情报）
+        InterviewPrepPackDto r1 = h.aiDeepService.generateInterviewPrepForJob("boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_1);
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, r1.getRoundType());
+        assertEquals("一面 · 专业 / 技术面", r1.getRoundLabel());
+        assertEquals(0, r1.getSourceIntelCount());
+        assertTrue(capturedSys.get(0).contains("一面 · 专业 / 技术面"));
+        assertTrue(r1.getMarkdownBrief().contains("一面 · 专业 / 技术面"));
+
+        // 录入一面反馈情报 + 更新追踪轮次（含手机号测试脱敏，同时验证追踪记录自动写入岗位 trackId=7）
+        intelLogs.add(com.zeqi.application.scoring.dto.M3DecisionModels.JobIntelLogDto.builder()
+                .id(1L).sourceType(com.zeqi.application.scoring.dto.M3DecisionModels.SOURCE_INTERVIEW_ROUND_1)
+                .title("一面实录").content("追问私域复购漏斗，确认双休").build());
+        var createdTracker = h.trackerService.upsertBossJobTracker(601L, "INTERVIEWING", "二面主管面", "周四 15:00", null,
+                "一面已问完私域拆解，面试官微信手机 13800138000，二面重点聊跨部门协作");
+        assertEquals(7L, createdTracker.getTrackId(), "新建追踪记录必须继承岗位所属方向 trackId");
+        @SuppressWarnings("unchecked")
+        List<Phase3Models.ApplicationTrackerDto> pipelineItems =
+                (List<Phase3Models.ApplicationTrackerDto>) h.trackerService.getPipelineSummary().get("items");
+        assertEquals(7L, pipelineItems.get(0).getTrackId(), "首页投后漏斗项必须透传 trackId");
+
+        // 报告读取时，旧的一面对新情报应给出温和提示 intelUpdatedAfterPrep=true
+        AiDeepReportDto midReport = h.aiDeepService.getAiReportForBossJob(601L, null);
+        assertTrue(midReport.getInterviewPrep().isIntelUpdatedAfterPrep());
+        assertTrue(midReport.getInterviewPrep().getRoundPacks().get(Phase3Models.INTERVIEW_ROUND_1).isIntelUpdatedAfterPrep());
+
+        // 生成二面：不覆盖一面，且自动注入脱敏后的一手情报与追踪轮次备注
+        InterviewPrepPackDto r2 = h.aiDeepService.generateInterviewPrepForJob("boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_2);
+        assertEquals(2, stage2Calls.get());
+        assertEquals(Phase3Models.INTERVIEW_ROUND_2, r2.getRoundType());
+        assertEquals(1, r2.getSourceIntelCount());
+        assertFalse(r2.isIntelUpdatedAfterPrep());
+        assertTrue(capturedSys.get(1).contains("二面 · 主管 / 总监面"));
+        assertTrue(capturedUser.get(1).contains("私域复购漏斗"), "二面 Prompt 必须自动带入一面一手实录");
+        assertTrue(capturedUser.get(1).contains("下一轮重点是渠道定价"), "超过 2200 字时不得二次截断砍掉末尾最新情报");
+        assertTrue(capturedUser.get(1).contains("二面主管面"), "二面 Prompt 必须带入当前追踪轮次");
+        assertTrue(capturedUser.get(1).contains("跨部门协作"), "二面 Prompt 应带入投后复盘备注");
+        assertFalse(capturedUser.get(1).contains("13800138000"), "发往外部模型前必须先脱敏手机号");
+        assertEquals(2, r2.getRoundPacks().size());
+        assertTrue(r2.getRoundPacks().containsKey(Phase3Models.INTERVIEW_ROUND_1), "生成二面不得覆盖已保存的一面");
+        assertTrue(r2.getRoundPacks().containsKey(Phase3Models.INTERVIEW_ROUND_2));
+
+        // 接着生成三面老板面与 HR 面，四轮完整共存
+        InterviewPrepPackDto r3 = h.aiDeepService.generateInterviewPrepForJob("boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_3_BOSS);
+        InterviewPrepPackDto hr = h.aiDeepService.generateInterviewPrepForJob("boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_HR);
+        assertEquals(4, stage2Calls.get());
+        assertEquals(List.of(
+                Phase3Models.INTERVIEW_ROUND_1,
+                Phase3Models.INTERVIEW_ROUND_2,
+                Phase3Models.INTERVIEW_ROUND_3_BOSS,
+                Phase3Models.INTERVIEW_ROUND_HR
+        ), new ArrayList<>(hr.getRoundPacks().keySet()));
+        assertTrue(r3.getOpeningPitch().contains("BOSS 轮"));
+        assertTrue(hr.getOpeningPitch().contains("HR 轮"));
+
+        // force=false 切回已生成的一面必须命中缓存，0 次新模型调用
+        InterviewPrepPackDto r1Cached = h.aiDeepService.generateInterviewPrepForJob("boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_1);
+        assertEquals(4, stage2Calls.get(), "已生成轮次 force=false 必须命中缓存");
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, r1Cached.getRoundType());
+        assertTrue(r1Cached.getOpeningPitch().contains("R1 轮"));
+        assertEquals(4, r1Cached.getRoundPacks().size());
+
+        // force=true 仅重生成二面并携带脱敏后的本轮补充考题/考官特点，其他 3 轮内容保持原样
+        String hrPitchBefore = hr.getRoundPacks().get(Phase3Models.INTERVIEW_ROUND_HR).getOpeningPitch();
+        InterviewPrepPackDto r2Regen = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, true, null, Phase3Models.INTERVIEW_ROUND_2,
+                "面经提到二面必考活动 ROI 复盘，考官偏压力面，联系 13911112222");
+        assertEquals(5, stage2Calls.get());
+        assertTrue(r2Regen.getOpeningPitch().contains("第 5 次"));
+        assertEquals(hrPitchBefore, r2Regen.getRoundPacks().get(Phase3Models.INTERVIEW_ROUND_HR).getOpeningPitch());
+        assertEquals(4, r2Regen.getRoundPacks().size());
+        assertTrue(capturedUser.get(4).contains("活动 ROI 复盘"), "自定义已知考题必须注入 Prompt");
+        assertTrue(capturedUser.get(4).contains("考官偏压力面"), "自定义面试官特点必须注入 Prompt");
+        assertFalse(capturedUser.get(4).contains("13911112222"), "自定义补充内容外发前必须脱敏");
+        assertNotNull(r2Regen.getCustomFocusNote());
+        assertTrue(r2Regen.getCustomFocusNote().contains("活动 ROI 复盘"));
+        assertFalse(r2Regen.getCustomFocusNote().contains("13911112222"));
+        assertTrue(r2Regen.getMarkdownBrief().contains("活动 ROI 复盘"));
+
+        // 不传新补充重点时 force=false 仍命中缓存；显式传入新补充重点时按新重点更新该轮
+        InterviewPrepPackDto r2StillCached = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_2, null);
+        assertEquals(5, stage2Calls.get(), "未修改补充重点的 force=false 应继续命中缓存");
+        assertEquals(r2Regen.getCustomFocusNote(), r2StillCached.getCustomFocusNote());
+
+        InterviewPrepPackDto r2WithNewFocus = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_2, "本轮要求英文自我介绍");
+        assertEquals(6, stage2Calls.get(), "传入不同的非空补充重点应触发更新生成");
+        assertEquals("本轮要求英文自我介绍", r2WithNewFocus.getCustomFocusNote());
+
+        // 短中文轮次/复盘首行/短考题不得被误脱敏为 [已脱敏姓名]，且从“压力面”改“英文开场”须识别为新重点
+        h.trackerService.upsertBossJobTracker(601L, "INTERVIEWING", "一面", "周五 10:00", null, "一面复盘\n重点追问留存口径");
+        InterviewPrepPackDto shortFocus1 = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, true, null, Phase3Models.INTERVIEW_ROUND_1, "压力面");
+        assertEquals(7, stage2Calls.get());
+        assertEquals("压力面", shortFocus1.getCustomFocusNote(), "短中文考题不得误判为个人姓名");
+        assertTrue(capturedUser.get(6).contains("压力面"));
+        assertTrue(capturedUser.get(6).contains("一面复盘"));
+        assertFalse(capturedUser.get(6).contains("[已脱敏姓名]"));
+
+        InterviewPrepPackDto shortFocus2 = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, false, null, Phase3Models.INTERVIEW_ROUND_1, "英文开场");
+        assertEquals(8, stage2Calls.get(), "两个不同短中文重点不得被同质脱敏后误命中旧缓存");
+        assertEquals("英文开场", shortFocus2.getCustomFocusNote());
+
+        // 删除全部一手情报后，曾结合过情报的攻略仍须标记 intelUpdatedAfterPrep=true
+        intelLogs.clear();
+        AiDeepReportDto afterIntelCleared = h.aiDeepService.getAiReportForBossJob(601L, null);
+        assertTrue(afterIntelCleared.getInterviewPrep().getRoundPacks().get(Phase3Models.INTERVIEW_ROUND_2).isIntelUpdatedAfterPrep(),
+                "删除全部情报后，结合过旧情报的轮次攻略必须提示情报已变更");
+    }
+
     private static AiService.AiChatResult stageOneResponse(String greeting) {
         JSONObject result = new JSONObject().put("dimensions", new JSONObject().put("role_skill_fit",
                 new JSONObject().put("status", "SCORED").put("score", 80).put("reason", "岗位要求与技能匹配")));

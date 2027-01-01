@@ -152,7 +152,8 @@ const SOURCE_TYPES = [
   { key: "HR_CHAT", label: "HR 沟通" },
   { key: "INTERVIEW_ROUND_1", label: "一面反馈" },
   { key: "INTERVIEW_ROUND_2", label: "二面 / 总监面" },
-  { key: "INTERVIEW_HR", label: "HR 终面" },
+  { key: "INTERVIEW_ROUND_3", label: "三面 / 老板面" },
+  { key: "INTERVIEW_HR", label: "HR 面" },
   { key: "OFFER_TERMS", label: "Offer 条款" },
   { key: "USER_INVESTIGATION", label: "其他核实" },
 ] as const

@@ -29,6 +29,7 @@ import {
 } from '@/lib/remote-browser'
 import { effectiveDetailClickLimit, formatScanQuotaPhrase } from '@/lib/collection-limits'
 import { getPlatformDescriptor, normalizePlatformId, type PlatformId } from '@/lib/platforms'
+import { parseExplicitInterviewRoundParam, type InterviewRoundType } from '@/lib/interview-rounds'
 import { resolveWorkbenchLocation } from '@/lib/track-location'
 import { createSSEWithBackoff } from '@/lib/sse'
 import AnalysisContent, {
@@ -160,6 +161,8 @@ export default function PlatformWorkbenchShell({
       const url = new URL(window.location.href)
       url.searchParams.set('tab', next)
       url.searchParams.delete('jobId')
+      url.searchParams.delete('stage')
+      url.searchParams.delete('round')
       window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
     } catch {}
   }, [])
@@ -191,6 +194,8 @@ export default function PlatformWorkbenchShell({
     liveLogCount: 0,
   })
   const [advisorFocusJobId, setAdvisorFocusJobId] = useState<number | null>(null)
+  const [advisorFocusStage, setAdvisorFocusStage] = useState<'stage1' | 'stage2' | 'stage3' | null>(null)
+  const [advisorFocusRound, setAdvisorFocusRound] = useState<InterviewRoundType | null>(null)
   const [jobsFocusJobId, setJobsFocusJobId] = useState<number | null>(null)
   const [advisorPoolMeta, setAdvisorPoolMeta] = useState<{ total: number; active: number }>({
     total: 0,
@@ -320,6 +325,11 @@ export default function PlatformWorkbenchShell({
       if (Number.isFinite(parsedId) && parsedId > 0) {
         if (tab === 'advisor') {
           setAdvisorFocusJobId(parsedId)
+          const stageParam = params.get('stage')
+          setAdvisorFocusStage(
+            stageParam === 'stage1' || stageParam === 'stage2' || stageParam === 'stage3' ? stageParam : null
+          )
+          setAdvisorFocusRound(parseExplicitInterviewRoundParam(params.get('round')))
         } else {
           if (!tab) setActiveViewState('jobs')
           setJobsFocusJobId(parsedId)
@@ -1637,7 +1647,13 @@ export default function PlatformWorkbenchShell({
           platform={platform}
           selectedTrackId={selectedTrackId}
           focusJobId={advisorFocusJobId}
-          onFocusConsumed={() => setAdvisorFocusJobId(null)}
+          focusStage={advisorFocusStage}
+          focusRound={advisorFocusRound}
+          onFocusConsumed={() => {
+            setAdvisorFocusJobId(null)
+            setAdvisorFocusStage(null)
+            setAdvisorFocusRound(null)
+          }}
           externalRefreshSignal={dataRefreshSeq}
           onNavigateToJobs={() => setActiveView('jobs')}
           onDataMutated={() => {

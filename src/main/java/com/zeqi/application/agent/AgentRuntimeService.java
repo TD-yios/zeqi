@@ -81,7 +81,7 @@ public class AgentRuntimeService {
             当前对话已关联具体本地岗位。如果截图中明确出现了关于该岗位的一手待遇/作息/试用期/团队/面试信息（例如大小周、双休、试用期月数或折薪、实聊月薪/月数、年终奖、汇报对象、团队规模、五险一金等），请在回答正文的最末尾另起一行附加以下格式块，供用户逐项核对确认是否记入该岗位档案（无此类信息时不要输出此块）：
             <<<JOB_INTEL_JSON>>>
             {
-              "sourceType": "HR_CHAT|INTERVIEW_ROUND_1|INTERVIEW_ROUND_2|INTERVIEW_HR|OFFER_TERMS|USER_INVESTIGATION",
+              "sourceType": "HR_CHAT|INTERVIEW_ROUND_1|INTERVIEW_ROUND_2|INTERVIEW_ROUND_3|INTERVIEW_HR|OFFER_TERMS|USER_INVESTIGATION",
               "title": "简短标题（如 HR 沟通薪资与作息）",
               "summary": "一句话客观总结",
               "items": [

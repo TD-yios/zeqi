@@ -526,7 +526,7 @@ public class JobIntelService {
         return !applied.equals(intelInputHash(logs));
     }
 
-    private static String intelInputHash(List<JobIntelLogDto> logs) {
+    static String intelInputHash(List<JobIntelLogDto> logs) {
         if (logs == null || logs.isEmpty()) return "";
         try {
             byte[] snapshot = MAPPER.writeValueAsBytes(logs);
