@@ -1788,4 +1788,151 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(await bossPage.getByText('慢解析旧Offer.pdf').count(), 0)
     assert.equal(await bossPage.getByText('这是历史岗位 B 的历史回复').count(), 0)
   })
+
+  test('v1.3.0 上手引导回归：总览参谋单行提示可永久关闭、受开关门禁与 5 步向导收尾指引', async t => {
+    const buildOverviewPayload = (activeTotalCount) => ({
+      success: true,
+      generatedAt: '2027-01-02T00:00:00',
+      activeTrackId: null,
+      tracks: [],
+      profileSummary: {
+        configured: activeTotalCount > 0,
+        homeCity: '杭州',
+        targetRoles: ['电商运营主管'],
+        expectedSalaryMinK: 12,
+        expectedSalaryMaxK: 16,
+        coreSkills: ['私域运营'],
+        bonusSkills: [],
+        preferredDistricts: ['西湖区'],
+        dimensionStars: {},
+      },
+      alerts: [],
+      funnelKpi: {
+        activeTotalCount,
+        globalActiveTotalCount: activeTotalCount,
+        totalUniqueJobs: activeTotalCount,
+        recent7dNewCount: activeTotalCount,
+        pendingHighGradeCount: activeTotalCount,
+        pendingHighGradeActiveHrCount: activeTotalCount,
+        pendingTotalCount: activeTotalCount,
+        todayDeliveredCount: 0,
+        dailyGreetLimit: 20,
+        totalDeliveredCount: 0,
+        scoringEnabledPlatformCount: 1,
+        totalPlatformCount: 1,
+        loggedInPlatformCount: 1,
+        geoExactCount: 0,
+        geoTotalCount: 0,
+        amapConfigured: false,
+      },
+      priorityItems: [],
+      platforms: [{
+        code: 'boss',
+        name: 'Boss直聘',
+        href: '/boss',
+        scoringEnabled: true,
+        isLoggedIn: true,
+        savedSession: true,
+        isRunning: false,
+        monitorEnabled: false,
+        autoGreet: false,
+        pausedByRisk: false,
+        totalJobs: activeTotalCount,
+        activeJobs: activeTotalCount,
+        pendingHighGrade: activeTotalCount,
+        todayDelivered: 0,
+        dailyGreetLimit: 20,
+        supportsQuickScan: true,
+        supportsLoginTrigger: true,
+      }],
+      marketPulse: {
+        salaryValidCount: 0,
+        topGapSkills: [],
+        topDistricts: [],
+      },
+      recentRuns: [],
+    })
+
+    const createApi = (activeTotalCount, agentEnabled) => (pathname) => {
+      if (pathname === '/api/overview/summary') return buildOverviewPayload(activeTotalCount)
+      if (pathname === '/api/agent/workbench') {
+        return {
+          greeting: '上午好',
+          headline: '今天有 1 件事值得你关注',
+          aiConfigured: false,
+          agentEnabled,
+          hasMasterResume: false,
+          trackCount: 0,
+          recentJobCount: activeTotalCount,
+          pendingMemoryCount: 0,
+          todayAgentTokens: 0,
+          dailyTokenBudget: 200000,
+          highlights: [],
+          recentProgress: [],
+          recentSessions: [],
+        }
+      }
+      if (pathname === '/api/ai/routing/overview') {
+        return { success: true, anyConfigured: false, providers: [] }
+      }
+      if (pathname === '/api/resumes') {
+        return { success: true, resumes: [], activeResumeId: null, resumeSyncSupportedPlatforms: ['boss'] }
+      }
+      if (pathname === '/api/tracks') {
+        return { success: true, tracks: [], scoringPresets: [] }
+      }
+      if (pathname === '/api/scoring/profile') {
+        return { success: true, profile: { homeCity: '杭州', preferredDistricts: [], hardFloorSalaryK: 0, hardVetoRules: {} } }
+      }
+      if (pathname === '/api/scoring/offers/comm/auto-sync/config') {
+        return { success: true, config: { periodicEnabled: false, intervalMinutes: 30, onLoginEnabled: false } }
+      }
+      if (pathname === '/api/boss/config/blacklist') return []
+      if (pathname === '/api/resumes/onboarding-tasks') {
+        return { success: true, snapshot: { resumeSyncs: {}, latestResumeSync: null, smartFill: null } }
+      }
+      return { success: true, items: [], tasks: [] }
+    }
+
+    // 1. 已有岗位老用户 + 参谋开启：展示 1 行可永久关闭的方案 B 提示；点关闭后刷新永不复现
+    const page = await openPage(t, '/', createApi(3, true))
+    const notice = page.getByRole('region', { name: '择栖参谋新功能提示' })
+    await notice.waitFor()
+    await notice.getByText('Alt+K').waitFor()
+    await notice.getByRole('link', { name: '去试试 →' }).waitFor()
+    await notice.getByRole('button', { name: '关闭择栖参谋新功能提示' }).click()
+    await notice.waitFor({ state: 'detached' })
+    await page.reload()
+    await page.getByRole('heading', { name: /择栖总览/ }).waitFor()
+    await page.waitForTimeout(150)
+    assert.equal(await page.getByRole('region', { name: '择栖参谋新功能提示' }).count(), 0)
+
+    // 2. 点击「上手向导」弹框：Step 1 不出现晦涩 0-Key，改为本机免费模式；Step 5 展示 3 条速览 + 去择栖参谋入口
+    await page.getByRole('button', { name: '上手向导' }).click()
+    const wizard = page.getByRole('dialog', { name: '择栖快速上手向导' })
+    await wizard.waitFor()
+    await wizard.getByRole('button', { name: /暂不配置，先用本机免费模式/ }).waitFor()
+    assert.equal(await wizard.getByText('0-Key').count(), 0)
+    await wizard.getByRole('button', { name: /立即开扫/ }).click()
+    await wizard.getByText('接下来怎么用最省事（3 件事）').waitFor()
+    await wizard.getByRole('link', { name: '去择栖参谋' }).waitFor()
+
+    // 3. 参谋总开关关闭时：不打扰、不显示老用户提示，且 Step 5 不显示去择栖参谋按钮与参谋快捷键引导
+    const disabledPage = await openPage(t, '/', createApi(3, false))
+    await disabledPage.getByRole('heading', { name: /择栖总览/ }).waitFor()
+    await disabledPage.waitForTimeout(150)
+    assert.equal(await disabledPage.getByRole('region', { name: '择栖参谋新功能提示' }).count(), 0)
+    await disabledPage.getByRole('button', { name: '上手向导' }).click()
+    const disabledWizard = disabledPage.getByRole('dialog', { name: '择栖快速上手向导' })
+    await disabledWizard.waitFor()
+    await disabledWizard.getByRole('button', { name: /立即开扫/ }).click()
+    assert.equal(await disabledWizard.getByRole('link', { name: '去择栖参谋' }).count(), 0)
+    assert.equal(await disabledWizard.getByText('接下来怎么用最省事（3 件事）').count(), 0)
+    await disabledWizard.getByText(/当前已关闭择栖参谋.*Alt\+P/).waitFor()
+
+    // 4. 0 岗冷启动新用户：进入 5 步专注首屏，不叠出老用户单行横幅
+    const coldPage = await openPage(t, '/', createApi(0, true))
+    await coldPage.getByRole('heading', { name: '欢迎来到择栖' }).waitFor()
+    assert.equal(await coldPage.getByRole('region', { name: '择栖参谋新功能提示' }).count(), 0)
+  })
 })

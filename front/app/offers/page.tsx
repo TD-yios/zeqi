@@ -617,7 +617,7 @@ function OffersWorkbenchInner() {
         icon: <MessageSquarePlus className="h-3.5 w-3.5" />,
         title: '聊出新信息？填回来触发增量重评',
         description:
-          '把跟 HR 或面试官问到的真实薪资、加班与团队情况填到这里，系统会自动重算匹配分、点亮原本「未知」的维度，还能算清有效时薪。',
+          '把跟 HR 或面试官问到的真实薪资、加班与团队情况填到这里（也可点右上角「问参谋」直接粘贴 HR 聊天截图自动提炼、经你确认后入档），就能重算匹配分、点亮原本「未知」的维度，还能算清有效时薪。',
         paddingX: 8,
         paddingY: 6,
         cutoutTitle: '点击进入下一步',

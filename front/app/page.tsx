@@ -22,6 +22,8 @@ import {
 import { createSSEWithBackoff, readAiQueueSummary } from '@/lib/sse'
 import PlatformBrandLogo from '@/app/components/PlatformBrandLogo'
 import { usePrivacy } from '@/app/components/PrivacyProvider'
+import { useAdvisorSession } from '@/app/assistant/AdvisorSessionProvider'
+import { useLocalStorageValue } from '@/lib/useLocalStorageValue'
 import { dismissJobFeedbackPrompt, emitJobFeedbackPrompt } from '@/app/components/FeedbackReasonToast'
 import OnboardingWizardCard, { type WizardStepRequest } from '@/app/components/OnboardingWizardCard'
 import TrackFilterBar from '@/app/components/TrackFilterBar'
@@ -74,6 +76,7 @@ import {
   Square,
   Star,
   TrendingUp,
+  X,
 } from 'lucide-react'
 
 function formatPipelineActionTime(raw?: string | null): string {
@@ -383,6 +386,8 @@ export default function HomeOverviewPage() {
   const [aiStreamArmed, setAiStreamArmed] = useState(false)
   const [aiReportRefreshKey, setAiReportRefreshKey] = useState(0)
   // 总览主页内嵌 5 步上手向导：0 岗新用户默认展开，有岗后自动收起，老用户也可随时点右上角重开
+  const { advisorEnabled, loadingBrief: advisorLoading } = useAdvisorSession()
+  const [advisorNoticeDismissed, setAdvisorNoticeDismissed] = useLocalStorageValue('zeqi:notice:advisor-v130:v1')
   const [wizardOpenOverride, setWizardOpenOverride] = useState<boolean | null>(null)
   const [wizardDismissedInSession, setWizardDismissedInSession] = useState(false)
 
@@ -1569,7 +1574,7 @@ export default function HomeOverviewPage() {
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#00BEBD]/30 bg-[#00BEBD]/[0.06] px-4 py-2 text-xs text-teal-900 dark:text-teal-200">
           <span className="inline-flex items-center gap-1.5">
             <Sparkles className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400 shrink-0" />
-            <span>尚未采到首批在招岗位，随时可继续 5 步快速上手向导（配模型 / 同步在线简历 / 偏好问卷 / 一键开扫）。</span>
+            <span>尚未采到首批在招岗位，随时可继续 5 步上手向导（配模型 / 同步在线简历 / 偏好问卷 / 一键开扫）{advisorEnabled ? '，也可先去「择栖参谋」传简历聊方向' : ''}。</span>
           </span>
           <button
             type="button"
@@ -1578,6 +1583,43 @@ export default function HomeOverviewPage() {
           >
             继续上手向导 →
           </button>
+        </div>
+      )}
+
+      {/* 方案 B：老用户升级单次轻感知横幅（仅在已加载非冷启动且参谋开启时展示，关闭或去体验后永久隐藏） */}
+      {mounted && !loading && !advisorLoading && data != null && !isColdStartEmpty && advisorEnabled && advisorNoticeDismissed !== '1' && (
+        <div
+          role="region"
+          aria-label="择栖参谋新功能提示"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/25 bg-primary/[0.05] px-4 py-2 text-xs text-foreground"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <Sparkles className="h-3.5 w-3.5 text-primary shrink-0" />
+            <span className="leading-5">
+              <strong className="font-semibold text-primary">择栖参谋已就绪：</strong>
+              看岗位、跟进面试或查公司时随时点「问参谋」（或按{' '}
+              <kbd className="rounded border border-border bg-card px-1 py-0.2 text-[10.5px] font-medium text-muted-foreground">Alt+K</kbd>
+              ），支持粘贴 HR 截图确认入档与一岗一策零编造改简历。
+            </span>
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            <Link
+              href="/assistant"
+              prefetch={false}
+              onClick={() => setAdvisorNoticeDismissed('1')}
+              className="font-semibold text-primary hover:underline"
+            >
+              去试试 →
+            </Link>
+            <button
+              type="button"
+              aria-label="关闭择栖参谋新功能提示"
+              onClick={() => setAdvisorNoticeDismissed('1')}
+              className="inline-flex h-5 w-5 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       )}
 
