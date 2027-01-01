@@ -136,6 +136,7 @@ class AgentRuntimeM4Test {
 
     @Test
     void tier1NativeToolsExecutesProposeMemoryAndUiHandoffWithoutSilentWrite() {
+        store.updateAgentEnabled(true);
         AtomicInteger callCount = new AtomicInteger(0);
         runtime.setCallerForTesting((messages, tools, expectJson, timeout, onDelta) -> {
             assertNotNull(tools);
@@ -196,6 +197,7 @@ class AgentRuntimeM4Test {
 
     @Test
     void tier2JsonPlanAndTier3DeterministicFallbackDegradeGracefully() {
+        store.updateAgentEnabled(true);
         // Tier 2: native tools unsupported -> JSON plan -> whitelist filters out unknown tool
         AtomicInteger t2Step = new AtomicInteger(0);
         runtime.setCallerForTesting((messages, tools, expectJson, timeout, onDelta) -> {
@@ -232,6 +234,7 @@ class AgentRuntimeM4Test {
 
     @Test
     void casBudgetPreventsOvershootAndCancelScopeStopsImmediately() throws Exception {
+        store.updateAgentEnabled(true);
         // 并发 CAS 预留：预算 5000，每次估算 2500，10 个线程同时在途最多只有 2 个能拿到额度
         ExecutorService pool = Executors.newFixedThreadPool(10);
         CountDownLatch startGate = new CountDownLatch(1);
@@ -314,5 +317,114 @@ class AgentRuntimeM4Test {
                 }
             }
         }
+    }
+
+    @Test
+    void b1b3b4b5b6b7RegressionsLockedEndToEnd() {
+        // B3: agent_enabled=0 时即便已配置模型，绝不发出一次模型请求
+        assertFalse(store.isAgentEnabled());
+        runtime.setCallerForTesting((m, t, j, to, d) -> fail("agent_enabled=0 绝不可发起模型请求"));
+        TurnResult disabledRes = runtime.runTurn(new ChatRequest(null, "帮我分析一下这些岗位", null, null, null, null, null), null);
+        assertEquals(RuntimeTier.ZERO_KEY, disabledRes.tierUsed());
+        assertTrue(disabledRes.reply().contains("关闭状态"));
+
+        // 启用后才允许对话
+        store.updateAgentEnabled(true);
+        assertTrue(store.isAgentEnabled());
+
+        // B1: 纯分析意图不向模型暴露 tailor_resume_for_job，且服务端直接拒绝未授权写入
+        ChatRequest analyzeOnly = new ChatRequest(null, "帮我对比一下这两个岗位哪个更靠谱", "RECOMMEND_JOBS", "boss", 101L, null, null);
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(analyzeOnly));
+        JSONArray analyzeTools = registry.openAiToolsSchema(false);
+        for (int i = 0; i < analyzeTools.length(); i++) {
+            assertNotEquals(AgentToolRegistry.TOOL_TAILOR_RESUME,
+                    analyzeTools.getJSONObject(i).getJSONObject("function").getString("name"));
+        }
+        assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "请针对这个岗位帮我改一下简历", null, "boss", 101L, null, null)));
+        assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "我带教过两名新人", null, "boss", 101L, null, null, 99L, null, "q1")));
+
+        // B4: 同轮多步循环的步间预算复检——第 1 步记账逼近上限 2500 后，第 2 步不再调用模型
+        store.updateDailyTokenBudget(2500L);
+        AtomicInteger b4Calls = new AtomicInteger(0);
+        runtime.setCallerForTesting((messages, tools, expectJson, timeout, onDelta) -> {
+            int step = b4Calls.incrementAndGet();
+            usageService.record(new com.zeqi.application.ai.AiRoutingModels.UsageRecordEvent(
+                    AiScene.AGENT_CHAT, "mock", "Mock", "gpt-mock", 1200, 700, 0, 1900, true,
+                    null, null, true, "CNY", 100L, true, false, null, null));
+            if (step == 1) {
+                return new AiService.ToolChatResult("", List.of(
+                        new AiService.ToolCall("tc_budget", AgentToolRegistry.TOOL_PROPOSE_MEMORY,
+                                new JSONObject().put("isCareerFact", true).put("title", "测试经历").put("content", "负责门店排班管理").toString())
+                ), "gpt-mock", "/chat/completions", 1200, 700, 1900, 0, 100L, false);
+            }
+            fail("步间预算已逼近上限，不应继续发起第 2 轮模型调用");
+            return null;
+        });
+        TurnResult b4Res = runtime.runTurn(new ChatRequest(null, "帮我记录门店排班经历", null, null, null, null, null), null);
+        assertEquals(1, b4Calls.get());
+        assertNotNull(b4Res.warning());
+        assertTrue(b4Res.warning().contains("预算"));
+        store.updateDailyTokenBudget(200_000L);
+
+        // B5: TRACK_ONLY 缺 trackId 时提案安全收窄为 PERSONAL_ONLY，确认时明确报错绝不扩权为 ALL_RELATED
+        var sProp = store.ensureSession(null, "作用域测试");
+        ProposalDto pTrack = proposals.proposeMemory(sProp.id(), true, "门店带教", "带教过两名新人", "门店主管", "TRACK_ONLY", null, null);
+        assertEquals("PERSONAL_ONLY", pTrack.payload().get("reuseScope"));
+        assertThrows(IllegalArgumentException.class,
+                () -> proposals.confirm(pTrack.id(), Map.of("reuseScope", "TRACK_ONLY")));
+
+        // B6: 确认时编辑文案（两名 -> 三名）同步回写提案供历史回显，且修改经历归属(fact_meta_json)后撤销必须 409 拒绝
+        ProposalDto applied = proposals.confirm(pTrack.id(), Map.of("content", "带教过三名新人", "reuseScope", "ALL_RELATED"));
+        assertEquals("APPLIED", applied.status());
+        assertEquals("带教过三名新人", applied.summary());
+        assertEquals("带教过三名新人", store.findProposal(pTrack.id()).summary());
+        // 模拟用户在「我的资料」仅修改了经历归属 experienceAnchor（未改 title/content）
+        store.db.update("UPDATE agent_memory_item SET fact_meta_json=? WHERE id=?",
+                "{\"experienceAnchor\":\"修改后的公司归属\",\"reuseScope\":\"ALL_RELATED\"}", applied.appliedTargetId());
+        assertThrows(ConflictException.class, () -> proposals.undo(pTrack.id()));
+
+        // B6 (原子回滚): 模拟提案表写入失败时，agent_memory_item 必须随同一 SQLite 事务完整回滚，绝不遗留幽灵记忆
+        var pAtomic = proposals.proposeMemory(sProp.id(), true, "原子测试", "测试事务一致性", "", "ALL_RELATED", null, null);
+        int activeBeforeRollback = store.db.queryForObject("SELECT count(*) FROM agent_memory_item WHERE status='ACTIVE'", Integer.class);
+        store.db.execute("CREATE TRIGGER fail_proposal_update BEFORE UPDATE ON agent_action_proposal BEGIN SELECT RAISE(ABORT, 'sim_io_err'); END");
+        try {
+            assertThrows(RuntimeException.class, () -> proposals.confirm(pAtomic.id(), Map.of()));
+        } finally {
+            store.db.execute("DROP TRIGGER IF EXISTS fail_proposal_update");
+        }
+        assertEquals(activeBeforeRollback, store.db.queryForObject("SELECT count(*) FROM agent_memory_item WHERE status='ACTIVE'", Integer.class));
+        assertEquals("PENDING", store.findProposal(pAtomic.id()).status());
+
+        // B8: 用户回答追问时即使模型只提议了记忆而漏调定制工具，运行时也会兜底调用 tailor_resume_for_job 更新该草稿
+        AtomicInteger b8Step = new AtomicInteger(0);
+        runtime.setCallerForTesting((messages, tools, expectJson, timeout, onDelta) -> {
+            if (b8Step.incrementAndGet() == 1) {
+                return new AiService.ToolChatResult("", List.of(
+                        new AiService.ToolCall("tc_b8", AgentToolRegistry.TOOL_PROPOSE_MEMORY,
+                                new JSONObject().put("isCareerFact", true).put("title", "带教新人").put("content", "带教过两名新人").toString())
+                ), "gpt-mock", "/chat/completions", 20, 20, 40, 0, 10L, false);
+            }
+            return new AiService.ToolChatResult("已帮你整理这段带教经历。", List.of(), "gpt-mock", "/chat/completions", 20, 20, 40, 0, 10L, false);
+        });
+        TurnResult b8Res = runtime.runTurn(new ChatRequest(null, "我带教过两名新人", "TAILOR_RESUME", "boss", 101L, null, 1L, 99L, null, "q1"), null);
+        assertTrue(b8Res.traces().stream().anyMatch(t -> AgentToolRegistry.TOOL_TAILOR_RESUME.equals(t.toolName())));
+
+        // B7: 连续 9 轮对话（18 条消息），第 8、9 轮模型上下文末尾必须包含最新提问，绝不卡死在第 7 轮
+        List<String> lastUserSeen = new ArrayList<>();
+        runtime.setCallerForTesting((messages, tools, expectJson, timeout, onDelta) -> {
+            String last = messages.getLast().optString("content", "");
+            lastUserSeen.add(last);
+            return new AiService.ToolChatResult("收到：" + last, List.of(), "gpt-mock", "/chat/completions", 10, 10, 20, 0, 10L, false);
+        });
+        String sid = null;
+        for (int turn = 1; turn <= 9; turn++) {
+            TurnResult tr = runtime.runTurn(new ChatRequest(sid, "第" + turn + "轮新问题", null, null, null, null, null), null);
+            sid = tr.sessionId();
+        }
+        assertEquals(9, lastUserSeen.size());
+        assertEquals("第8轮新问题", lastUserSeen.get(7));
+        assertEquals("第9轮新问题", lastUserSeen.get(8));
     }
 }

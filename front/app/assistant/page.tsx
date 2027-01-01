@@ -83,6 +83,7 @@ export default function AdvisorPage() {
 
   const [draft, setDraft] = useState('')
   const [context, setContext] = useState<ChatContextAttachment | null>(null)
+  const [enablingAgent, setEnablingAgent] = useState(false)
   const [streaming, setStreaming] = useState(false)
   const [streamText, setStreamText] = useState('')
   const [streamTraces, setStreamTraces] = useState<ToolTrace[]>([])
@@ -171,13 +172,33 @@ export default function AdvisorPage() {
     setStreaming(false)
   }
 
+  async function enableAdvisorChat() {
+    if (enablingAgent) return
+    setEnablingAgent(true)
+    try {
+      const res = await fetch(`${API_BASE}/api/agent/settings`, {
+        method: 'PUT',
+        headers: csrfHeaders,
+        body: JSON.stringify({ agentEnabled: true }),
+      })
+      if (res.ok) {
+        await loadWorkbench()
+      }
+    } finally {
+      setEnablingAgent(false)
+    }
+  }
+
   async function sendMessage(overrideText?: string, overrideCtx?: ChatContextAttachment | null) {
     const text = (overrideText ?? draft).trim()
     if (!text || streaming) return
     const ctx = overrideCtx !== undefined ? overrideCtx : context
 
     setError('')
-    if (overrideText === undefined) setDraft('')
+    if (overrideText === undefined) {
+      setDraft('')
+      if (context) setContext(null)
+    }
     setStreaming(true)
     setStreamText('')
     setStreamTraces([])
@@ -204,6 +225,9 @@ export default function AdvisorPage() {
       jobId: ctx?.jobId || null,
       trackId: ctx?.trackId || null,
       resumeId: ctx?.resumeId || null,
+      workspaceId: ctx?.workspaceId || null,
+      expectedUpdatedAt: ctx?.expectedUpdatedAt || null,
+      questionId: ctx?.questionId || null,
     }
 
     try {
@@ -302,9 +326,9 @@ export default function AdvisorPage() {
   const inConversation = messages.length > 0 || streaming
 
   return (
-    <div className="mx-auto flex min-h-[calc(100vh-3.5rem)] max-w-4xl flex-col pb-6">
+    <div className="mx-auto flex h-[calc(100vh-3.5rem)] max-w-4xl flex-col overflow-hidden pb-2">
       {/* 顶栏：极简一排，历史对话与我的资料收在右上角 */}
-      <header className="flex flex-wrap items-center justify-between gap-3 pb-5">
+      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 pb-4">
         <div className="flex items-center gap-3">
           <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-primary/15 bg-primary/10 text-primary">
             <Sparkles size={19} />
@@ -344,8 +368,8 @@ export default function AdvisorPage() {
         </div>
       </header>
 
-      {/* 主体：未开聊时展示 0-Token 动态求职工作台；开聊后自然过渡为流式对话 + 业务卡片 */}
-      <div className="flex-1 space-y-5">
+      {/* 主体：独立滚动容器，避免底部输入框遮挡末张卡片按钮 */}
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto pr-1 pb-4">
         {!inConversation ? (
           loading && !brief ? (
             <p className="py-20 text-center text-sm text-muted-foreground">正在整理你的求职进展…</p>
@@ -363,11 +387,22 @@ export default function AdvisorPage() {
               {brief && !brief.aiConfigured && (
                 <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs">
                   <span className="text-muted-foreground">
-                    当前为本机 0-Key 模式：所有本地数据、简历与「我的资料」均正常可用；配置 AI 模型后可开启智能对话。
+                    当前为本机 0-Key 模式：所有本地数据、简历与「我的资料」均正常可用；点「帮我挑岗位」可直接按本机规则筛选。
                   </span>
                   <Link href="/env-config" prefetch={false} className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline">
                     前往配置模型 <ArrowUpRight size={13} />
                   </Link>
+                </div>
+              )}
+
+              {brief && brief.aiConfigured && brief.agentEnabled === false && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3 text-xs">
+                  <span className="text-foreground/90">
+                    AI 模型已就绪，参谋对话默认关闭以避免意外消耗额度；开启后即可进行多轮挑岗、挖经历与一岗一策改简历。
+                  </span>
+                  <Button type="button" size="sm" className="h-7 shrink-0 px-3 text-xs" disabled={enablingAgent} onClick={() => void enableAdvisorChat()}>
+                    {enablingAgent ? '启用中…' : '启用参谋对话'}
+                  </Button>
                 </div>
               )}
 
@@ -482,8 +517,9 @@ export default function AdvisorPage() {
                       cards={msg.cards}
                       proposalsById={proposalsById}
                       onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
-                      onReplyPrompt={prefix => {
+                      onReplyPrompt={(prefix, ctx) => {
                         setDraft(prefix)
+                        if (ctx) setContext(ctx)
                         inputRef.current?.focus()
                       }}
                       onProposalUpdated={updated => {
@@ -513,8 +549,9 @@ export default function AdvisorPage() {
                   cards={streamCards}
                   proposalsById={proposalsById}
                   onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
-                  onReplyPrompt={prefix => {
+                  onReplyPrompt={(prefix, ctx) => {
                     setDraft(prefix)
+                    if (ctx) setContext(ctx)
                     inputRef.current?.focus()
                   }}
                   onProposalUpdated={updated => {
@@ -536,9 +573,9 @@ export default function AdvisorPage() {
         </div>
       )}
 
-      {/* 底部清爽输入栏 */}
+      {/* 底部清爽输入栏（独立 Footer，永不覆盖对话区最后一张卡片） */}
       <form
-        className={card + ' sticky bottom-3 mt-4 bg-card/95 p-3 shadow-md backdrop-blur-md'}
+        className={card + ' mt-3 shrink-0 bg-card/95 p-3 shadow-md backdrop-blur-md'}
         onSubmit={e => { e.preventDefault(); void sendMessage() }}
       >
         {context && (
@@ -591,12 +628,14 @@ export default function AdvisorPage() {
         onClose={() => setHistoryOpen(false)}
         sessions={brief?.recentSessions || []}
         activeSessionId={sessionId}
+        agentEnabled={brief?.agentEnabled ?? true}
         dailyBudget={brief?.dailyTokenBudget ?? 200000}
         todayTokens={brief?.todayAgentTokens ?? 0}
         onSelectSession={id => void openSession(id)}
         onNewChat={startNewChat}
         onDeleteSession={deleteSession}
         onBudgetUpdated={next => setBrief(prev => prev ? { ...prev, dailyTokenBudget: next } : prev)}
+        onAgentEnabledUpdated={next => setBrief(prev => prev ? { ...prev, agentEnabled: next } : prev)}
       />
     </div>
   )

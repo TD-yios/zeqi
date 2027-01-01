@@ -11,22 +11,25 @@ import { date, iconAction, input } from './career'
 const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
 
 export function AdvisorHistoryDrawer({
-  open, onClose, sessions, activeSessionId, dailyBudget, todayTokens,
-  onSelectSession, onNewChat, onDeleteSession, onBudgetUpdated,
+  open, onClose, sessions, activeSessionId, agentEnabled, dailyBudget, todayTokens,
+  onSelectSession, onNewChat, onDeleteSession, onBudgetUpdated, onAgentEnabledUpdated,
 }: {
   open: boolean
   onClose: () => void
   sessions: SessionSummary[]
   activeSessionId: string | null
+  agentEnabled: boolean
   dailyBudget: number
   todayTokens: number
   onSelectSession: (id: string) => void
   onNewChat: () => void
   onDeleteSession: (id: string) => Promise<void>
   onBudgetUpdated: (next: number) => void
+  onAgentEnabledUpdated: (next: boolean) => void
 }) {
   const [budgetDraft, setBudgetDraft] = useState(String(dailyBudget))
   const [savingBudget, setSavingBudget] = useState(false)
+  const [togglingAgent, setTogglingAgent] = useState(false)
   const [savedHint, setSavedHint] = useState(false)
 
   useEffect(() => {
@@ -43,6 +46,25 @@ export function AdvisorHistoryDrawer({
   }, [open, onClose])
 
   if (!open) return null
+
+  async function toggleAgentEnabled() {
+    if (togglingAgent) return
+    setTogglingAgent(true)
+    try {
+      const next = !agentEnabled
+      const res = await fetch(`${API_BASE}/api/agent/settings`, {
+        method: 'PUT',
+        headers: csrfHeaders,
+        body: JSON.stringify({ agentEnabled: next }),
+      })
+      if (res.ok) {
+        const d = await res.json()
+        onAgentEnabledUpdated(Boolean(d.agentEnabled ?? next))
+      }
+    } finally {
+      setTogglingAgent(false)
+    }
+  }
 
   async function saveBudget() {
     setSavingBudget(true); setSavedHint(false)
@@ -122,26 +144,44 @@ export function AdvisorHistoryDrawer({
           )}
         </div>
 
-        <footer className="space-y-2 border-t border-border bg-muted/25 px-5 py-4">
-          <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-foreground">参谋每日 Token 上限</span>
-            <span className="tabular-nums text-muted-foreground">今日已用 {todayTokens.toLocaleString()}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              type="number"
-              min={0}
-              step={10000}
-              aria-label="参谋每日 Token 上限"
-              className={input + ' h-8 py-1 text-xs tabular-nums'}
-              value={budgetDraft}
-              onChange={e => setBudgetDraft(e.target.value)}
-            />
-            <Button type="button" size="sm" variant="outline" className="h-8 shrink-0 text-xs" disabled={savingBudget} onClick={() => void saveBudget()}>
-              {savedHint ? '已保存' : '保存'}
+        <footer className="space-y-3 border-t border-border bg-muted/25 px-5 py-4">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <div>
+              <div className="font-medium text-foreground">参谋 AI 对话开关</div>
+              <div className="text-[11px] text-muted-foreground">关闭后绝不外发模型请求，本机资料仍可用</div>
+            </div>
+            <Button
+              type="button"
+              size="sm"
+              variant={agentEnabled ? 'outline' : 'default'}
+              className="h-7 shrink-0 px-2.5 text-xs"
+              disabled={togglingAgent}
+              onClick={() => void toggleAgentEnabled()}
+            >
+              {agentEnabled ? '已启用' : '启用对话'}
             </Button>
           </div>
-          <p className="text-[11px] text-muted-foreground">填 0 表示关闭硬预算限制，默认 200,000。</p>
+          <div className="space-y-2 border-t border-border/70 pt-3">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-medium text-foreground">参谋每日 Token 上限</span>
+              <span className="tabular-nums text-muted-foreground">今日已用 {todayTokens.toLocaleString()}</span>
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                type="number"
+                min={0}
+                step={10000}
+                aria-label="参谋每日 Token 上限"
+                className={input + ' h-8 py-1 text-xs tabular-nums'}
+                value={budgetDraft}
+                onChange={e => setBudgetDraft(e.target.value)}
+              />
+              <Button type="button" size="sm" variant="outline" className="h-8 shrink-0 text-xs" disabled={savingBudget} onClick={() => void saveBudget()}>
+                {savedHint ? '已保存' : '保存'}
+              </Button>
+            </div>
+            <p className="text-[11px] text-muted-foreground">填 0 表示关闭硬预算限制，默认 200,000。</p>
+          </div>
         </footer>
       </aside>
     </div>

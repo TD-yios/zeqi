@@ -58,7 +58,7 @@ public class AgentController {
     public SessionDetail getSession(@PathVariable String id) {
         SessionSummary summary = store.findSession(id);
         if (summary == null) throw new IllegalArgumentException("未找到该历史对话");
-        return new SessionDetail(summary, store.listMessages(id, 100), store.listProposalsForSession(id));
+        return new SessionDetail(summary, store.listRecentMessages(id, 100), store.listProposalsForSession(id));
     }
 
     @DeleteMapping("/sessions/{id}")
@@ -142,7 +142,13 @@ public class AgentController {
         if (body != null && body.get("dailyTokenBudget") instanceof Number n) {
             store.updateDailyTokenBudget(n.longValue());
         }
-        return Map.of("dailyTokenBudget", store.dailyTokenBudget());
+        if (body != null && body.get("agentEnabled") instanceof Boolean enabled) {
+            store.updateAgentEnabled(enabled);
+        }
+        return Map.of(
+                "dailyTokenBudget", store.dailyTokenBudget(),
+                "agentEnabled", store.isAgentEnabled()
+        );
     }
 
     private static void sendEvent(SseEmitter emitter, String name, Object data) {

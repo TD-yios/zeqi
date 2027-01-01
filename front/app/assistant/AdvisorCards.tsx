@@ -1,7 +1,7 @@
 'use client'
 
 import Link from 'next/link'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   AlertTriangle, ArrowUpRight, BookmarkCheck, BriefcaseBusiness, Check,
   FileEdit, PencilLine, RotateCcw, Send, Sparkles, Wand2,
@@ -32,6 +32,14 @@ type FollowUpQ = {
   id?: string
   question?: string
   reason?: string
+  answer?: string
+}
+
+type TailorChangeItem = {
+  sourceId?: string
+  before?: string
+  after?: string
+  rationale?: string
 }
 
 function JobRecommendationsCard({
@@ -100,7 +108,7 @@ function JobRecommendationsCard({
                     variant="ghost"
                     className={secondary + ' h-7 px-2.5 text-xs'}
                     onClick={() => onTailorJob(
-                      `请针对「${job.company || ''} · ${job.title || ''}」（platform=${platform}, jobId=${job.jobId}）帮我生成一份针对性定制简历草稿。`,
+                      `请针对「${job.company || ''} · ${job.title || ''}」帮我生成一份针对性定制简历草稿。`,
                       {
                         label: `${job.company || ''} · ${job.title || ''}`,
                         platform,
@@ -133,13 +141,20 @@ function TailorCandidateCard({
   payload, onReplyPrompt,
 }: {
   payload: Record<string, unknown>
-  onReplyPrompt: (text: string) => void
+  onReplyPrompt: (text: string, ctx?: ChatContextAttachment) => void
 }) {
   const savedId = typeof payload.savedResumeId === 'number' ? payload.savedResumeId : null
+  const savedUpdatedAt = typeof payload.savedResumeUpdatedAt === 'string' && payload.savedResumeUpdatedAt ? payload.savedResumeUpdatedAt : undefined
+  const sourceResumeId = typeof payload.sourceResumeId === 'number' ? payload.sourceResumeId : undefined
+  const platform = typeof payload.targetPlatform === 'string' && payload.targetPlatform ? payload.targetPlatform : undefined
+  const jobId = typeof payload.targetJobId === 'number' ? payload.targetJobId : undefined
+  const trackId = typeof payload.targetTrackId === 'number' ? payload.targetTrackId : undefined
+  const preservedExisting = payload.preservedExisting === true
   const company = String(payload.targetCompanyName || '')
   const title = String(payload.targetJobTitle || '目标岗位')
   const changeSummary = String(payload.changeSummary || '已生成候选定制稿，尚未覆盖你的原简历')
   const preview = String(payload.tailoredMarkdownPreview || '')
+  const changes = Array.isArray(payload.changes) ? (payload.changes as TailorChangeItem[]) : []
   const questions = Array.isArray(payload.followUpQuestions) ? (payload.followUpQuestions as FollowUpQ[]) : []
   const warnings = Array.isArray(payload.warnings) ? (payload.warnings as string[]) : []
   const [expanded, setExpanded] = useState(false)
@@ -148,9 +163,9 @@ function TailorCandidateCard({
     <div className={card + ' overflow-hidden border-primary/25'}>
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border/70 bg-primary/[0.04] px-4 py-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-primary">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-primary">
             <FileEdit size={14} />
-            定制简历草稿已备好（未覆盖原简历）
+            {preservedExisting ? '已保留当前定制草稿（未覆盖原手改）' : '定制简历草稿已备好（未覆盖原简历）'}
           </div>
           <p className="privacy-mask mt-0.5 text-sm font-medium text-foreground">
             {company ? `${company} · ` : ''}{title}
@@ -166,6 +181,19 @@ function TailorCandidateCard({
       </header>
       <div className="space-y-3 px-4 py-3.5 text-xs">
         <p className="privacy-mask text-muted-foreground">{changeSummary}</p>
+        {changes.length > 0 && (
+          <ul className="space-y-1.5 rounded-xl border border-border/70 bg-muted/25 px-3 py-2.5">
+            {changes.slice(0, 4).map((c, idx) => (
+              <li key={idx} className="privacy-mask flex items-start gap-1.5 leading-5 text-foreground/90">
+                <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-primary/70" />
+                <span className="min-w-0 flex-1">
+                  {c.rationale ? <strong className="font-medium text-foreground">{c.rationale}：</strong> : null}
+                  {c.after || c.before || ''}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
         {warnings.length > 0 && (
           <div className="privacy-mask rounded-lg bg-amber-500/10 px-3 py-2 text-amber-800 dark:text-amber-300">
             {warnings[0]}
@@ -173,17 +201,39 @@ function TailorCandidateCard({
         )}
         {questions.length > 0 && (
           <div className="space-y-1.5 rounded-xl bg-muted/45 p-3">
-            <div className="font-medium text-foreground">补充以下细节可进一步提升针对性（点击直接回答）：</div>
+            <div className="font-medium text-foreground">补充以下细节可直接更新当前草稿（点击直接回答）：</div>
             <ul className="space-y-1.5">
               {questions.slice(0, 3).map((q, idx) => (
                 <li key={q.id || idx}>
-                  <button
-                    type="button"
-                    onClick={() => onReplyPrompt(`关于「${q.question}」我的实际情况是：`)}
-                    className="privacy-mask w-full rounded-lg px-2 py-1.5 text-left text-xs leading-5 text-foreground/90 transition-colors hover:bg-card hover:text-primary"
-                  >
-                    {idx + 1}. {q.question}
-                  </button>
+                  {q.answer ? (
+                    <div className="privacy-mask rounded-lg bg-card/80 px-2.5 py-1.5 text-xs leading-5 text-muted-foreground">
+                      <span className="mr-1.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700 dark:text-emerald-300">
+                        已补充
+                      </span>
+                      {q.question} → {q.answer}
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onReplyPrompt(
+                        `关于「${q.question}」我的实际情况是：`,
+                        savedId ? {
+                          label: `补充追问 · ${company ? company + ' · ' : ''}${title}`,
+                          platform,
+                          jobId,
+                          trackId,
+                          resumeId: sourceResumeId,
+                          workspaceId: savedId,
+                          expectedUpdatedAt: savedUpdatedAt,
+                          questionId: q.id,
+                          sceneHint: 'TAILOR_RESUME',
+                        } : undefined
+                      )}
+                      className="privacy-mask w-full rounded-lg px-2 py-1.5 text-left text-xs leading-5 text-foreground/90 transition-colors hover:bg-card hover:text-primary"
+                    >
+                      {idx + 1}. {q.question}
+                    </button>
+                  )}
                 </li>
               ))}
             </ul>
@@ -229,6 +279,16 @@ function MemoryProposalCard({
   const [scope, setScope] = useState(String(inner.reuseScope || 'ALL_RELATED'))
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState('')
+
+  useEffect(() => {
+    if (!liveProposal) return
+    setStatus(liveProposal.status)
+    const lp = liveProposal.payload || {}
+    const nextContent = String(liveProposal.summary || lp.content || '')
+    if (nextContent) setContent(nextContent)
+    if (typeof lp.experienceAnchor === 'string') setAnchor(lp.experienceAnchor)
+    if (typeof lp.reuseScope === 'string' && lp.reuseScope) setScope(lp.reuseScope)
+  }, [liveProposal])
 
   async function act(endpoint: 'confirm' | 'reject' | 'undo') {
     if (!proposalId || busy) return
@@ -370,7 +430,7 @@ export function AdvisorCardList({
   cards: AgentCard[]
   proposalsById: Record<string, ProposalDto>
   onTailorJob: (prompt: string, ctx: ChatContextAttachment) => void
-  onReplyPrompt: (text: string) => void
+  onReplyPrompt: (text: string, ctx?: ChatContextAttachment) => void
   onProposalUpdated: (updated: ProposalDto) => void
 }) {
   if (!cards || cards.length === 0) return null

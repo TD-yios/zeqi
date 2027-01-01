@@ -76,7 +76,7 @@ export default function TailorAdviceModal({
   onNotice: (n: { type: 'success' | 'error' | 'warning' | 'info'; text: string }) => void
 }) {
   const { privacyMode } = usePrivacy()
-  const [sourceMode, setSourceMode] = useState<'collected' | 'custom' | 'GENERAL' | 'TRACK'>(initialJobId ? 'collected' : 'GENERAL')
+  const [sourceMode, setSourceMode] = useState<'collected' | 'custom' | 'GENERAL' | 'TRACK'>('collected')
   const [direction,setDirection] = useState<number | null>(initialTrackId || null)
   const selectedTrack = tracks.find(t=>t.id===direction) ?? tracks[0]
   const [platformFilter, setPlatformFilter] = useState<string>(initialPlatform || 'all')

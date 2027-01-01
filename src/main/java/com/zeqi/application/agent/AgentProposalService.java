@@ -48,7 +48,8 @@ public class AgentProposalService {
             if (!scope.equals("ALL_RELATED") && !scope.equals("TRACK_ONLY") && !scope.equals("PERSONAL_ONLY")) {
                 scope = Scope.ALL_RELATED.name();
             }
-            if (scope.equals("TRACK_ONLY") && trackId == null) scope = Scope.ALL_RELATED.name();
+            // B5: 指定方向缺失时绝不静默扩大为 ALL_RELATED，安全收窄为仅个人记录
+            if (scope.equals("TRACK_ONLY") && trackId == null) scope = Scope.PERSONAL_ONLY.name();
             payload.put("reuseScope", scope);
             if (trackId != null) payload.put("trackId", trackId);
         } else {
@@ -68,93 +69,123 @@ public class AgentProposalService {
 
     public ProposalDto confirm(String proposalId, Map<String, Object> overrides) {
         if (memoryService == null) throw new IllegalStateException("职业资料服务尚未就绪");
-        ProposalDto prop = store.findProposal(proposalId);
-        if (prop == null) throw new IllegalArgumentException("未找到该提案");
-        if (!"PENDING".equals(prop.status())) throw new ConflictException("该提案已处理，请刷新查看");
+        // B6: 记忆写入与提案状态更新置于同一 SQLite 事务内，避免半成功状态；同步更新确认后的文案以便历史回显一致
+        return store.write(() -> {
+            ProposalDto prop = store.findProposal(proposalId);
+            if (prop == null) throw new IllegalArgumentException("未找到该提案");
+            if (!"PENDING".equals(prop.status())) throw new ConflictException("该提案已处理，请刷新查看");
 
-        Map<String, Object> merged = new LinkedHashMap<>(prop.payload());
-        if (overrides != null) merged.putAll(overrides);
+            Map<String, Object> merged = new LinkedHashMap<>(prop.payload());
+            if (overrides != null) merged.putAll(overrides);
 
-        boolean isFact = TYPE_SAVE_CAREER_FACT.equals(prop.proposalType());
-        String title = str(merged.get("title"), prop.title());
-        String content = str(merged.get("content"), prop.summary());
-        long rev = memoryService.workspaceRevision();
+            boolean isFact = TYPE_SAVE_CAREER_FACT.equals(prop.proposalType());
+            String title = AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(merged.get("title"), prop.title())), 40);
+            String content = AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(merged.get("content"), prop.summary())), 400);
+            if (content.isBlank()) throw new IllegalArgumentException("提案内容不能为空");
+            long rev = memoryService.workspaceRevision();
 
-        Entry saved;
-        if (isFact) {
-            Scope scope = parseScope(str(merged.get("reuseScope"), "ALL_RELATED"));
-            Long trackId = parseLong(merged.get("trackId"));
-            if (scope == Scope.TRACK_ONLY && trackId == null) scope = Scope.ALL_RELATED;
-            String anchor = str(merged.get("experienceAnchor"), "");
-            saved = memoryService.saveConfirmedAnswer(rev, new EntryInput(
-                    Category.CAREER_FACT, title, content, "PERMANENT",
-                    scope == Scope.TRACK_ONLY ? trackId : null, scope, null, anchor, ""));
-        } else {
-            Category cat = parseNoteCategory(str(merged.get("category"), "PREFERENCE_EXPLICIT"));
-            String ttl = str(merged.get("ttlTier"), "STAGE");
-            if (!ttl.equals("PERMANENT") && !ttl.equals("STAGE") && !ttl.equals("EPHEMERAL")) ttl = "STAGE";
-            saved = memoryService.save(rev, null, new EntryInput(
-                    cat, title, content, ttl, null, null, null, null, null));
-        }
+            Entry saved;
+            if (isFact) {
+                Scope scope = parseScope(str(merged.get("reuseScope"), "ALL_RELATED"));
+                Long trackId = parseLong(merged.get("trackId"));
+                // B5: 确认时选择 TRACK_ONLY 但未提供有效方向 ID，明确报错绝不静默扩权为 ALL_RELATED
+                if (scope == Scope.TRACK_ONLY && (trackId == null || trackId <= 0)) {
+                    throw new IllegalArgumentException("选择「仅指定求职方向」时请先指定具体求职方向");
+                }
+                String anchor = AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(merged.get("experienceAnchor"), "")), 120);
+                merged.put("title", title);
+                merged.put("content", content);
+                merged.put("reuseScope", scope.name());
+                merged.put("experienceAnchor", anchor);
+                if (scope == Scope.TRACK_ONLY) merged.put("trackId", trackId);
+                else merged.remove("trackId");
+                saved = memoryService.saveConfirmedAnswer(rev, new EntryInput(
+                        Category.CAREER_FACT, title, content, "PERMANENT",
+                        scope == Scope.TRACK_ONLY ? trackId : null, scope, null, anchor, ""));
+            } else {
+                Category cat = parseNoteCategory(str(merged.get("category"), "PREFERENCE_EXPLICIT"));
+                String ttl = str(merged.get("ttlTier"), "STAGE");
+                if (!ttl.equals("PERMANENT") && !ttl.equals("STAGE") && !ttl.equals("EPHEMERAL")) ttl = "STAGE";
+                merged.put("title", title);
+                merged.put("content", content);
+                merged.put("category", cat.name());
+                merged.put("ttlTier", ttl);
+                saved = memoryService.save(rev, null, new EntryInput(
+                        cat, title, content, ttl, null, null, null, null, null));
+            }
 
-        String snap = store.encode(Map.of(
-                "entryId", saved.id(),
-                "title", Objects.toString(saved.title(), ""),
-                "content", Objects.toString(saved.content(), "")
-        ));
-        store.write(() -> {
-            store.markProposalStatus(proposalId, "PENDING", "APPLIED", saved.id(), snap);
-            return null;
+            Map<String, String> snapMap = captureMemorySnapshot(saved.id(), saved.title(), saved.content());
+            String snap = store.encode(snapMap);
+            store.markProposalApplied(proposalId, "PENDING", title, content, merged, saved.id(), snap);
+            return store.findProposal(proposalId);
         });
-        return store.findProposal(proposalId);
     }
 
     public ProposalDto reject(String proposalId) {
-        ProposalDto prop = store.findProposal(proposalId);
-        if (prop == null) throw new IllegalArgumentException("未找到该提案");
-        if (!"PENDING".equals(prop.status())) throw new ConflictException("该提案已处理");
-        store.write(() -> {
+        return store.write(() -> {
+            ProposalDto prop = store.findProposal(proposalId);
+            if (prop == null) throw new IllegalArgumentException("未找到该提案");
+            if (!"PENDING".equals(prop.status())) throw new ConflictException("该提案已处理");
             store.markProposalStatus(proposalId, "PENDING", "REJECTED", null, null);
-            return null;
+            return store.findProposal(proposalId);
         });
-        return store.findProposal(proposalId);
     }
 
-    /** 撤销已采纳的提案：若用户事后手动编辑了内容或锁定了该条记录，拒绝静默覆盖。 */
+    /** 撤销已采纳的提案：全字段快照核对（含归属、复用范围、方向与锁定状态），防止误删用户二次手改内容（B6）。 */
     public ProposalDto undo(String proposalId) {
         if (memoryService == null) throw new IllegalStateException("职业资料服务尚未就绪");
-        ProposalDto prop = store.findProposal(proposalId);
-        if (prop == null) throw new IllegalArgumentException("未找到该提案");
-        if (!"APPLIED".equals(prop.status()) || prop.appliedTargetId() == null) {
-            throw new ConflictException("只有已确认生效的提案才能撤销");
-        }
-        String snapJson = store.readProposalSnapshot(proposalId);
-        var snap = store.decode(snapJson, new com.fasterxml.jackson.core.type.TypeReference<Map<String, String>>() {}, Map.<String, String>of());
-        String expectedTitle = snap.getOrDefault("title", "");
-        String expectedContent = snap.getOrDefault("content", "");
-        String targetId = prop.appliedTargetId();
+        return store.write(() -> {
+            ProposalDto prop = store.findProposal(proposalId);
+            if (prop == null) throw new IllegalArgumentException("未找到该提案");
+            if (!"APPLIED".equals(prop.status()) || prop.appliedTargetId() == null) {
+                throw new ConflictException("只有已确认生效的提案才能撤销");
+            }
+            String snapJson = store.readProposalSnapshot(proposalId);
+            var snap = store.decode(snapJson, new com.fasterxml.jackson.core.type.TypeReference<Map<String, String>>() {}, Map.<String, String>of());
+            String targetId = prop.appliedTargetId();
 
-        // 校验记录未被用户二次编辑或锁定，防止撤销误删用户手改内容
-        var rows = store.db.queryForList("SELECT status,locked,title,content FROM agent_memory_item WHERE id=?", targetId);
+            var rows = store.db.queryForList(
+                    "SELECT status,locked,title,content,category,track_id,fact_meta_json FROM agent_memory_item WHERE id=?",
+                    targetId);
+            if (!rows.isEmpty()) {
+                var row = rows.getFirst();
+                if ("ACTIVE".equals(row.get("status"))) {
+                    if (Integer.valueOf(1).equals(row.get("locked"))) {
+                        throw new ConflictException("该条记录已被你锁定，请先在「我的资料」中解锁后再处理");
+                    }
+                    boolean unchanged = Objects.equals(snap.getOrDefault("title", ""), Objects.toString(row.get("title"), ""))
+                            && Objects.equals(snap.getOrDefault("content", ""), Objects.toString(row.get("content"), ""))
+                            && (!snap.containsKey("category") || Objects.equals(snap.get("category"), Objects.toString(row.get("category"), "")))
+                            && (!snap.containsKey("trackId") || Objects.equals(snap.get("trackId"), Objects.toString(row.get("track_id"), "")))
+                            && (!snap.containsKey("factMetaJson") || Objects.equals(snap.get("factMetaJson"), Objects.toString(row.get("fact_meta_json"), "")));
+                    if (!unchanged) {
+                        throw new ConflictException("你在采纳后已手动修改过这条记录，为防误删请前往「我的资料」单独管理");
+                    }
+                    memoryService.reject(memoryService.workspaceRevision(), targetId);
+                }
+            }
+            store.markProposalStatus(proposalId, "APPLIED", "UNDONE", targetId, snapJson);
+            return store.findProposal(proposalId);
+        });
+    }
+
+    private Map<String, String> captureMemorySnapshot(String entryId, String fallbackTitle, String fallbackContent) {
+        Map<String, String> snap = new LinkedHashMap<>();
+        snap.put("entryId", entryId);
+        var rows = store.db.queryForList(
+                "SELECT title,content,category,track_id,fact_meta_json FROM agent_memory_item WHERE id=?", entryId);
         if (!rows.isEmpty()) {
             var row = rows.getFirst();
-            if ("ACTIVE".equals(row.get("status"))) {
-                if (Integer.valueOf(1).equals(row.get("locked"))) {
-                    throw new ConflictException("该条记录已被你锁定，请先在「我的资料」中解锁后再处理");
-                }
-                String actualTitle = Objects.toString(row.get("title"), "");
-                String actualContent = Objects.toString(row.get("content"), "");
-                if (!expectedTitle.equals(actualTitle) || !expectedContent.equals(actualContent)) {
-                    throw new ConflictException("你在采纳后已手动修改过这条记录，为防误删请前往「我的资料」单独管理");
-                }
-                memoryService.reject(memoryService.workspaceRevision(), targetId);
-            }
+            snap.put("title", Objects.toString(row.get("title"), ""));
+            snap.put("content", Objects.toString(row.get("content"), ""));
+            snap.put("category", Objects.toString(row.get("category"), ""));
+            snap.put("trackId", Objects.toString(row.get("track_id"), ""));
+            snap.put("factMetaJson", Objects.toString(row.get("fact_meta_json"), ""));
+        } else {
+            snap.put("title", Objects.toString(fallbackTitle, ""));
+            snap.put("content", Objects.toString(fallbackContent, ""));
         }
-        store.write(() -> {
-            store.markProposalStatus(proposalId, "APPLIED", "UNDONE", targetId, snapJson);
-            return null;
-        });
-        return store.findProposal(proposalId);
+        return snap;
     }
 
     private static String str(Object o, String fallback) {

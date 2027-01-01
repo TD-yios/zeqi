@@ -1479,6 +1479,15 @@ public class AiService {
             throw new IllegalStateException("缺少必要配置: API_KEY");
         }
         boolean includeTools = tools != null && !tools.isEmpty();
+        // 兼容仅支持 /v1/responses 协议的端点/模型（如 Codex 中转）：带 tools 直接交由 Tier 2/3 降级，纯文本直接复用已支持 Responses API 的链路
+        if (shouldPreferResponsesEndpoint(target.baseUrl(), model)) {
+            if (includeTools) {
+                log.info("模型 {} 优先走 Responses API，跳过 /chat/completions tool_calls 交由参谋自动降级", model);
+                return new ToolChatResult("", List.of(), model, buildResponsesEndpoint(target.baseUrl()), -1, -1, -1, 0,
+                        Math.max(1L, System.currentTimeMillis() - startMs), true);
+            }
+            return delegateToolChatToStandardChat(scene, target, messages, expectJson, timeoutSec, deadlineNanos, fallbackUsed, onContentDelta);
+        }
         boolean useStream = shouldUseStreamingForTarget(target);
         boolean includeStreamOptions = useStream;
         boolean includeTemperature = !isRestrictedParameterModel(model);
@@ -1554,6 +1563,14 @@ public class AiService {
                 if (outcome.kind() == AiChatStreamClient.OutcomeKind.HTTP_ERROR) {
                     int st = outcome.httpStatus();
                     String errBody = outcome.rawBody() != null ? outcome.rawBody() : "";
+                    if (shouldTryFallbackEndpoint(st, errBody)) {
+                        if (includeTools) {
+                            log.info("端点 {} 返回 HTTP {}（仅支持 Responses 或不支持 chat/completions 工具调用），交由参谋自动降级", endpoint, st);
+                            return new ToolChatResult("", List.of(), model, endpoint, -1, -1, -1, 0,
+                                    Math.max(1L, System.currentTimeMillis() - startMs), true);
+                        }
+                        return delegateToolChatToStandardChat(scene, target, messages, expectJson, timeoutSec, deadlineNanos, fallbackUsed, onContentDelta);
+                    }
                     if ((st == 400 || st == 422 || st == 501) && includeTools && isToolCallingUnsupportedError(errBody)) {
                         log.info("模型 {} 端点暂不支持原生 tool_calls，交由参谋运行时自动降级至 JSON 计划模式", model);
                         return new ToolChatResult("", List.of(), model, endpoint, -1, -1, -1, 0,
@@ -1607,6 +1624,52 @@ public class AiService {
             recordUsageFailure(scene, target, Math.max(1L, System.currentTimeMillis() - startMs), fallbackUsed, ex);
             throw ex;
         }
+    }
+
+    private ToolChatResult delegateToolChatToStandardChat(
+            AiScene scene,
+            ResolvedAiTarget target,
+            List<JSONObject> messages,
+            boolean expectJson,
+            int timeoutSec,
+            long deadlineNanos,
+            boolean fallbackUsed,
+            java.util.function.Consumer<String> onContentDelta
+    ) {
+        StringBuilder sys = new StringBuilder();
+        StringBuilder user = new StringBuilder();
+        if (messages != null) {
+            for (JSONObject m : messages) {
+                if (m == null) continue;
+                String role = m.optString("role", "user");
+                String content = m.optString("content", "");
+                if (content.isBlank()) continue;
+                if ("system".equals(role)) {
+                    if (!sys.isEmpty()) sys.append("\n\n");
+                    sys.append(content);
+                } else {
+                    if (!user.isEmpty()) user.append("\n\n");
+                    if ("assistant".equals(role)) user.append("[上一轮回复]\n");
+                    user.append(content);
+                }
+            }
+        }
+        AiChatResult res = invokeAndTrackChat(scene, target, sys.toString(), user.toString(), expectJson, timeoutSec, deadlineNanos, fallbackUsed);
+        if (onContentDelta != null && res.content() != null && !res.content().isBlank()) {
+            try { onContentDelta.accept(res.content()); } catch (Exception ignore) {}
+        }
+        return new ToolChatResult(
+                res.content() != null ? res.content() : "",
+                List.of(),
+                res.modelUsed(),
+                res.endpointUsed(),
+                res.promptTokens(),
+                res.completionTokens(),
+                res.totalTokens(),
+                res.cachedTokens(),
+                res.elapsedMs(),
+                false
+        );
     }
 
     private static boolean isToolCallingUnsupportedError(String errBody) {

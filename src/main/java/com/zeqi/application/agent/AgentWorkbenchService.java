@@ -69,6 +69,10 @@ public class AgentWorkbenchService {
             List<WorkbenchHighlight> highlights = new ArrayList<>();
             List<WorkbenchProgressItem> progress = new ArrayList<>();
 
+            boolean aiConfigured = runtime.isAiConfigured();
+            boolean agentEnabled = store.isAgentEnabled();
+            boolean chatReady = aiConfigured && agentEnabled;
+
             // 1. 冷启动优先级：没简历 -> 先引导上传；有简历没岗位 -> 引导去采集/探索
             if (masterCount == 0) {
                 highlights.add(new WorkbenchHighlight(
@@ -90,8 +94,8 @@ public class AgentWorkbenchService {
                         "RECOMMENDATION",
                         title,
                         detail,
-                        runtime.isAiConfigured() ? "让参谋挑 3 个优先投" : "查看推荐岗位",
-                        runtime.isAiConfigured() ? "CHAT_PROMPT" : "NAVIGATE",
+                        chatReady ? "让参谋挑 3 个优先投" : "查看推荐岗位",
+                        chatReady ? "CHAT_PROMPT" : "NAVIGATE",
                         "/explore",
                         "帮我从本地岗位库里挑出最值得优先投递的 3 个岗位，结合我的简历说明原因和需要注意的风险。"
                 ));
@@ -118,8 +122,8 @@ public class AgentWorkbenchService {
             }
 
             // 2. 近期求职进展卡片（面试提醒 -> 已深度研判但尚未定制简历的优质岗位）
-            collectInterviewProgress(progress);
-            collectAnalyzedPendingTailorProgress(progress, 3 - progress.size());
+            collectInterviewProgress(progress, chatReady);
+            collectAnalyzedPendingTailorProgress(progress, 3 - progress.size(), chatReady);
 
             // 3. 多次投递暂无回复的复盘提醒
             int sentTotal = count("SELECT count(*) FROM job_application_tracker WHERE removed_at IS NULL AND stage IN ('DELIVERED','APPLIED','VIEWED','REPLIED','INTERVIEW_SCHEDULED','INTERVIEWING','OFFER')");
@@ -130,8 +134,8 @@ public class AgentWorkbenchService {
                         "近期投递复盘",
                         "已投递 " + sentTotal + " 个岗位，暂未收到面试回复",
                         "可以对照岗位要求检查简历重点是否前置，或让参谋帮你做一次通用简历体检。",
-                        runtime.isAiConfigured() ? "帮我排查卡点" : "去简历中心体检",
-                        runtime.isAiConfigured() ? "CHAT_PROMPT" : "NAVIGATE",
+                        chatReady ? "帮我排查卡点" : "去简历中心体检",
+                        chatReady ? "CHAT_PROMPT" : "NAVIGATE",
                         "/resumes",
                         "我最近投递了几个岗位回复较少，请结合我的简历和最近的岗位帮我分析可能原因并给出改进建议。"
                 ));
@@ -153,7 +157,8 @@ public class AgentWorkbenchService {
             return new WorkbenchBrief(
                     greeting,
                     headline,
-                    runtime.isAiConfigured(),
+                    aiConfigured,
+                    agentEnabled,
                     budget,
                     todayTokens,
                     masterCount,
@@ -170,7 +175,7 @@ public class AgentWorkbenchService {
         });
     }
 
-    private void collectInterviewProgress(List<WorkbenchProgressItem> progress) {
+    private void collectInterviewProgress(List<WorkbenchProgressItem> progress, boolean chatReady) {
         try {
             var rows = store.db.queryForList("""
                     SELECT platform, source_row_id, company_name, job_name, stage, next_action_at
@@ -189,8 +194,8 @@ public class AgentWorkbenchService {
                         : "正在面试推进中，可结合你的补充经历梳理 STAR 回答要点。";
                 progress.add(new WorkbenchProgressItem(
                         "INTERVIEW", platform, jobId, null, company, title, summary,
-                        runtime.isAiConfigured() ? "帮我准备面试" : "查看面试与 Offer",
-                        runtime.isAiConfigured() ? "CHAT_PROMPT" : "NAVIGATE",
+                        chatReady ? "帮我准备面试" : "查看面试与 Offer",
+                        chatReady ? "CHAT_PROMPT" : "NAVIGATE",
                         "/offers",
                         "请结合我的简历和已确认经历，帮我准备「" + company + " · " + title + "」的面试重点与高频追问。"
                 ));
@@ -198,7 +203,7 @@ public class AgentWorkbenchService {
         } catch (Exception ignored) {}
     }
 
-    private void collectAnalyzedPendingTailorProgress(List<WorkbenchProgressItem> progress, int maxItems) {
+    private void collectAnalyzedPendingTailorProgress(List<WorkbenchProgressItem> progress, int maxItems, boolean chatReady) {
         if (maxItems <= 0) return;
         try {
             var rows = store.db.queryForList("""
@@ -223,10 +228,10 @@ public class AgentWorkbenchService {
                 String summary = "已完成深度研判" + (!grade.isBlank() ? "（" + grade + " 级）" : "") + "，尚未生成针对该岗位的定稿简历。";
                 progress.add(new WorkbenchProgressItem(
                         "TAILOR_PENDING", platform, jobId, trackId, company, title, summary,
-                        runtime.isAiConfigured() ? "继续优化简历" : "前往简历中心",
-                        runtime.isAiConfigured() ? "CHAT_PROMPT" : "NAVIGATE",
+                        chatReady ? "继续优化简历" : "前往简历中心",
+                        chatReady ? "CHAT_PROMPT" : "NAVIGATE",
                         "/resumes?tab=tailored&platform=" + platform + (jobId != null ? "&jobId=" + jobId : ""),
-                        "请帮我针对「" + company + " · " + title + "」（platform=" + platform + ", jobId=" + jobId + "）生成一份针对性定制简历草稿。"
+                        "请帮我针对「" + company + " · " + title + "」生成一份针对性定制简历草稿。"
                 ));
             }
         } catch (Exception ignored) {}

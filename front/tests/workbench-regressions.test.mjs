@@ -214,6 +214,7 @@ describe('Workbench regressions in the embedded frontend', {
       greeting: '上午好',
       headline: '今天有 2 件事值得你关注',
       aiConfigured: false,
+      agentEnabled: false,
       hasMasterResume: true,
       trackCount: 1,
       recentJobCount: 8,
@@ -241,6 +242,7 @@ describe('Workbench regressions in the embedded frontend', {
       recentSessions: [],
     }
     const proposalCalls = []
+    const streamPayloads = []
     let proposalStatus = 'PENDING'
     const sseBody = [
       'event: tool\ndata: ' + JSON.stringify({ toolName: 'list_recommended_jobs', label: '筛选高分岗位', ok: true, elapsedMs: 12 }) + '\n\n',
@@ -251,7 +253,7 @@ describe('Workbench regressions in the embedded frontend', {
       }) + '\n\n',
       'event: card\ndata: ' + JSON.stringify({
         type: 'TAILOR_CANDIDATE',
-        payload: { savedResumeId: 42, targetJobTitle: '电商运营主管', targetCompanyName: '青禾零售', changeSummary: '突出 8 人团队排班与大促复盘', followUpQuestions: [{ id: 'q1', question: '大促期间 GMV 增长了多少？' }] },
+        payload: { savedResumeId: 42, savedResumeUpdatedAt: '2027-01-01T15:00:00', sourceResumeId: 1, targetPlatform: 'boss', targetJobId: 101, targetJobTitle: '电商运营主管', targetCompanyName: '青禾零售', changeSummary: '突出 8 人团队排班与大促复盘', changes: [{ rationale: '工作经历', after: '补充 8 人门店大促排班细节' }], followUpQuestions: [{ id: 'q1', question: '大促期间 GMV 增长了多少？' }] },
       }) + '\n\n',
       'event: card\ndata: ' + JSON.stringify({
         type: 'MEMORY_PROPOSAL',
@@ -269,7 +271,7 @@ describe('Workbench regressions in the embedded frontend', {
         traces: [{ toolName: 'list_recommended_jobs', label: '筛选高分岗位', ok: true, elapsedMs: 12 }],
         cards: [
           { type: 'JOB_RECOMMENDATIONS', payload: { items: [{ jobId: 101, platform: 'boss', platformLabel: 'Boss', title: '电商运营主管', company: '青禾零售', salary: '12-18K', location: '南宁', grade: '推荐', totalScore: 86, riskFlags: [] }] } },
-          { type: 'TAILOR_CANDIDATE', payload: { savedResumeId: 42, targetJobTitle: '电商运营主管', targetCompanyName: '青禾零售', changeSummary: '突出 8 人团队排班与大促复盘', followUpQuestions: [{ id: 'q1', question: '大促期间 GMV 增长了多少？' }] } },
+          { type: 'TAILOR_CANDIDATE', payload: { savedResumeId: 42, savedResumeUpdatedAt: '2027-01-01T15:00:00', sourceResumeId: 1, targetPlatform: 'boss', targetJobId: 101, targetJobTitle: '电商运营主管', targetCompanyName: '青禾零售', changeSummary: '突出 8 人团队排班与大促复盘', changes: [{ rationale: '工作经历', after: '补充 8 人门店大促排班细节' }], followUpQuestions: [{ id: 'q1', question: '大促期间 GMV 增长了多少？' }] } },
           { type: 'MEMORY_PROPOSAL', payload: { proposalId: 'prop-1', proposalType: 'SAVE_CAREER_FACT', status: 'PENDING', content: '统筹 8 人门店大促排班与复盘', payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' } } },
         ],
         proposals: [{ id: 'prop-1', sessionId: 'sess-1', proposalType: 'SAVE_CAREER_FACT', status: 'PENDING', summary: '统筹 8 人门店大促排班与复盘', payload: { experienceAnchor: '青禾零售 · 运营主管', reuseScope: 'ALL_RELATED' } }],
@@ -281,6 +283,7 @@ describe('Workbench regressions in the embedded frontend', {
       if (path === '/api/career') return careerWorkspace()
       if (path === '/api/agent/chat/stream') {
         assert.equal(req.headers()['x-zeqi-request'], '1')
+        streamPayloads.push(req.postDataJSON())
         return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: sseBody } }
       }
       if (path === '/api/agent/proposals/prop-1/confirm') {
@@ -302,19 +305,32 @@ describe('Workbench regressions in the embedded frontend', {
     await main.getByRole('button', { name: /帮我挑出最值得投的 3 个/ }).click()
     await main.getByText('筛选出的本地候选岗位').waitFor()
     await main.getByText(/定制简历草稿已备好/).waitFor()
+    await main.getByText('补充 8 人门店大促排班细节').waitFor()
     await main.getByText('统筹 8 人门店大促排班与复盘').waitFor()
+    // 点击「针对此岗改简历」绝不在可见文本暴露 platform=/jobId=，而是走结构化上下文
+    await main.getByRole('button', { name: '针对此岗改简历' }).first().click()
+    assert.doesNotMatch(streamPayloads[1].message, /platform=|jobId=/)
+    assert.equal(streamPayloads[1].platform, 'boss')
+    assert.equal(streamPayloads[1].jobId, 101)
+    // B8: 点击追问按钮自动绑定 workspaceId / expectedUpdatedAt / questionId 并随回答发送
+    await main.getByRole('button', { name: /大促期间 GMV 增长了多少/ }).first().click()
+    await main.getByLabel('向择栖参谋提问').fill('GMV 同比增长了 35%')
+    await main.getByRole('button', { name: '发送' }).click()
+    assert.equal(streamPayloads[2].workspaceId, 42)
+    assert.equal(streamPayloads[2].expectedUpdatedAt, '2027-01-01T15:00:00')
+    assert.equal(streamPayloads[2].questionId, 'q1')
     // 确认记住并支持一键撤销
-    await main.getByRole('button', { name: '确认记住' }).click()
-    await main.getByText('已记住', { exact: true }).waitFor()
-    await main.getByRole('button', { name: '撤销', exact: true }).click()
-    await main.getByText('已撤销', { exact: true }).waitFor()
+    await main.getByRole('button', { name: '确认记住' }).first().click()
+    await main.getByText('已记住', { exact: true }).first().waitFor()
+    await main.getByRole('button', { name: '撤销', exact: true }).first().click()
+    await main.getByText('已撤销', { exact: true }).first().waitFor()
     assert.deepEqual(proposalCalls, [['confirm', '1'], ['undo', '1']])
-    // 隐私模式遮蔽对话与卡片内容（含定制摘要与经历追问）
+    // 隐私模式遮蔽对话与卡片内容（含定制摘要、改动点与经历追问）
     await page.keyboard.press('Alt+p')
     await page.locator('html.privacy-mode').waitFor()
-    assert.equal(await main.getByText('统筹 8 人门店大促排班与复盘').evaluate(el => el.classList.contains('privacy-mask')), true)
-    assert.equal(await main.getByText('突出 8 人团队排班与大促复盘').evaluate(el => el.classList.contains('privacy-mask')), true)
-    assert.equal(await main.getByText(/大促期间 GMV 增长了多少/).evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await main.getByText('统筹 8 人门店大促排班与复盘').first().evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await main.getByText('突出 8 人团队排班与大促复盘').first().evaluate(el => el.classList.contains('privacy-mask')), true)
+    assert.equal(await main.getByText(/大促期间 GMV 增长了多少/).first().evaluate(el => el.classList.contains('privacy-mask')), true)
   })
 
   test('M3.5 职业档案只读展示求职意向、管理菜单打开历史恢复默认取消与隐私遮蔽', async t => {

@@ -91,8 +91,16 @@ public final class AgentModels {
             String platform,
             Long jobId,
             Long trackId,
-            Long resumeId
-    ) {}
+            Long resumeId,
+            Long workspaceId,
+            String expectedUpdatedAt,
+            String questionId
+    ) {
+        public ChatRequest(String sessionId, String message, String sceneHint,
+                           String platform, Long jobId, Long trackId, Long resumeId) {
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId, null, null, null);
+        }
+    }
 
     public record WorkbenchHighlight(
             String kind,
@@ -122,6 +130,7 @@ public final class AgentModels {
             String greeting,
             String headline,
             boolean aiConfigured,
+            boolean agentEnabled,
             long dailyTokenBudget,
             long todayAgentTokens,
             int masterCount,

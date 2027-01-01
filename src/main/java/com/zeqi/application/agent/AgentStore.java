@@ -63,6 +63,19 @@ public class AgentStore {
         catch (Exception ignored) { return fallback; }
     }
 
+    public boolean isAgentEnabled() {
+        return read(() -> {
+            List<Integer> rows = db.query("SELECT agent_enabled FROM agent_user_state WHERE id=1",
+                    (r, i) -> r.getInt(1));
+            return !rows.isEmpty() && rows.getFirst() == 1;
+        });
+    }
+
+    public void updateAgentEnabled(boolean enabled) {
+        write(() -> db.update("UPDATE agent_user_state SET agent_enabled=?,updated_at=? WHERE id=1",
+                enabled ? 1 : 0, now()));
+    }
+
     public long dailyTokenBudget() {
         return read(() -> {
             List<Long> rows = db.query("SELECT daily_token_budget FROM agent_user_state WHERE id=1",
@@ -139,15 +152,25 @@ public class AgentStore {
     }
 
     public List<ChatMessageDto> listMessages(String sessionId, int limit) {
-        return read(() -> db.query("""
-                SELECT id,session_id,role,content,traces_json,cards_json,tier_used,model_used,created_at
-                FROM agent_chat_message WHERE session_id=? ORDER BY created_at ASC,rowid ASC LIMIT ?
-                """, (r, i) -> new ChatMessageDto(
-                r.getString(1), r.getString(2), r.getString(3), r.getString(4),
-                decode(r.getString(5), new TypeReference<>() {}, List.of()),
-                decode(r.getString(6), new TypeReference<>() {}, List.of()),
-                r.getString(7), r.getString(8), r.getString(9)
-        ), sessionId, Math.max(1, Math.min(200, limit))));
+        return listRecentMessages(sessionId, limit);
+    }
+
+    /** 按最新顺序截取最近 N 条消息后再按时间正序返回，避免长对话截断最新提问（B7）。 */
+    public List<ChatMessageDto> listRecentMessages(String sessionId, int limit) {
+        return read(() -> {
+            List<ChatMessageDto> rows = db.query("""
+                    SELECT id,session_id,role,content,traces_json,cards_json,tier_used,model_used,created_at
+                    FROM agent_chat_message WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT ?
+                    """, (r, i) -> new ChatMessageDto(
+                    r.getString(1), r.getString(2), r.getString(3), r.getString(4),
+                    decode(r.getString(5), new TypeReference<>() {}, List.of()),
+                    decode(r.getString(6), new TypeReference<>() {}, List.of()),
+                    r.getString(7), r.getString(8), r.getString(9)
+            ), sessionId, Math.max(1, Math.min(200, limit)));
+            List<ChatMessageDto> ordered = new ArrayList<>(rows);
+            Collections.reverse(ordered);
+            return ordered;
+        });
     }
 
     public ProposalDto insertProposal(String sessionId, String type, String title, String summary, Map<String, Object> payload) {
@@ -201,6 +224,19 @@ public class AgentStore {
                 UPDATE agent_action_proposal SET status=?,applied_target_id=?,applied_snapshot_json=?,updated_at=?
                 WHERE id=? AND status=?
                 """, newStatus, targetId, snapshotJson, now(), id, expectedStatus);
+        if (updated == 0) {
+            throw new ConflictException("该提案状态已更新，请刷新后再试");
+        }
+    }
+
+    void markProposalApplied(String id, String expectedStatus, String title, String summary,
+                             Map<String, Object> payload, String targetId, String snapshotJson) {
+        int updated = db.update("""
+                UPDATE agent_action_proposal
+                SET title=?,summary=?,payload_json=?,status='APPLIED',applied_target_id=?,applied_snapshot_json=?,updated_at=?
+                WHERE id=? AND status=?
+                """, AgentEgressSanitizer.clip(title, 60), AgentEgressSanitizer.clip(summary, 300),
+                encode(payload != null ? payload : Map.of()), targetId, snapshotJson, now(), id, expectedStatus);
         if (updated == 0) {
             throw new ConflictException("该提案状态已更新，请刷新后再试");
         }

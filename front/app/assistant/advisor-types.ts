@@ -92,6 +92,7 @@ export type WorkbenchBrief = {
   greeting: string
   headline: string
   aiConfigured: boolean
+  agentEnabled?: boolean
   dailyTokenBudget: number
   todayAgentTokens: number
   masterCount: number
@@ -112,5 +113,8 @@ export type ChatContextAttachment = {
   jobId?: number
   trackId?: number
   resumeId?: number
+  workspaceId?: number
+  expectedUpdatedAt?: string
+  questionId?: string
   sceneHint?: string
 }

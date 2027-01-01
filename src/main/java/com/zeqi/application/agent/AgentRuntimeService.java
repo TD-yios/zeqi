@@ -128,12 +128,12 @@ public class AgentRuntimeService {
         String sessionId = session.id();
         store.appendMessage(sessionId, "user", sanitizedUserMsg, List.of(), List.of(), null, null);
 
-        // 0-Key 保护：绝不发起模型请求，给出清晰的本地引导
-        if (!isAiConfigured()) {
-            String guide = "当前尚未配置 AI 模型，择栖参谋的对话分析暂未启用。\n\n你可以直接先使用本机 0-Key 能力：\n- 在「简历中心」上传和编辑你的简历；\n- 在「探索寻岗」与各招聘平台采集并查看 10 维规则评分；\n- 在右上角「我的资料」随时管理个人经历与偏好。\n\n准备好后前往「设置 → AI 模型」填入任意 OpenAI 兼容或本地 Ollama 模型即可开聊。";
-            ChatMessageDto saved = store.appendMessage(sessionId, "assistant", guide, List.of(), List.of(),
-                    RuntimeTier.ZERO_KEY.name(), "");
-            return new TurnResult(sessionId, saved.id(), guide, RuntimeTier.ZERO_KEY, "", List.of(), List.of(), false, null);
+        // B3 & 0-Key 保护：未配置模型或显式关闭智能体开关（agent_enabled=0）时，绝不发起任何模型请求；
+        // 若用户请求挑岗位，直接运行本机 0-Token 规则筛选返回岗位卡片，保留实打实的本地体验。
+        boolean aiReady = isAiConfigured();
+        boolean agentEnabled = store.isAgentEnabled();
+        if (!aiReady || !agentEnabled) {
+            return runLocalZeroKeyTurn(sessionId, req, sanitizedUserMsg, aiReady, cb);
         }
 
         // CAS 每日 Token 预算闸门（daily_token_budget = 0 表示关闭硬预算）
@@ -147,11 +147,13 @@ public class AgentRuntimeService {
 
         List<ToolTrace> traces = new ArrayList<>();
         List<AgentCard> cards = new ArrayList<>();
+        boolean allowTailor = AgentToolRegistry.isTailorIntentAuthorized(req);
         try {
             List<JSONObject> history = buildConversationMessages(sessionId, req);
             // 优先 Tier 1：原生 Tool-Calling
-            NativeLoopOutcome tier1 = tryNativeTools(sessionId, req, history, traces, cards, cb);
+            NativeLoopOutcome tier1 = tryNativeTools(sessionId, req, history, allowTailor, budget, traces, cards, cb);
             if (tier1.completed()) {
+                ensureFollowUpUpdatedIfNeeded(sessionId, req, traces, cards, cb);
                 ChatMessageDto saved = store.appendMessage(sessionId, "assistant", tier1.reply(),
                         traces, cards, RuntimeTier.NATIVE_TOOLS.name(), tier1.modelUsed());
                 return new TurnResult(sessionId, saved.id(), tier1.reply(), RuntimeTier.NATIVE_TOOLS,
@@ -159,8 +161,9 @@ public class AgentRuntimeService {
             }
 
             // Tier 2：结构化 JSON 行动计划降级
-            PlanOutcome tier2 = tryJsonPlan(sessionId, req, sanitizedUserMsg, traces, cards, cb);
+            PlanOutcome tier2 = tryJsonPlan(sessionId, req, sanitizedUserMsg, allowTailor, budget, traces, cards, cb);
             if (tier2.completed()) {
+                ensureFollowUpUpdatedIfNeeded(sessionId, req, traces, cards, cb);
                 ChatMessageDto saved = store.appendMessage(sessionId, "assistant", tier2.reply(),
                         traces, cards, RuntimeTier.JSON_PLAN.name(), tier2.modelUsed());
                 return new TurnResult(sessionId, saved.id(), tier2.reply(), RuntimeTier.JSON_PLAN,
@@ -168,7 +171,7 @@ public class AgentRuntimeService {
             }
 
             // Tier 3：弱模型场景卡确定性编排兜底
-            DeterministicOutcome tier3 = runDeterministicFallback(sessionId, req, sanitizedUserMsg, traces, cards, cb);
+            DeterministicOutcome tier3 = runDeterministicFallback(sessionId, req, sanitizedUserMsg, allowTailor, budget, traces, cards, cb);
             ChatMessageDto saved = store.appendMessage(sessionId, "assistant", tier3.reply(),
                     traces, cards, RuntimeTier.DETERMINISTIC_FALLBACK.name(), tier3.modelUsed());
             return new TurnResult(sessionId, saved.id(), tier3.reply(), RuntimeTier.DETERMINISTIC_FALLBACK,
@@ -185,18 +188,77 @@ public class AgentRuntimeService {
         }
     }
 
+    private TurnResult runLocalZeroKeyTurn(
+            String sessionId, ChatRequest req, String userMsg, boolean aiConfigured, TurnListener cb
+    ) {
+        List<ToolTrace> traces = new ArrayList<>();
+        List<AgentCard> cards = new ArrayList<>();
+        String hint = Objects.toString(req.sceneHint(), "").toUpperCase(Locale.ROOT);
+        boolean wantsJobs = "RECOMMEND_JOBS".equals(hint)
+                || userMsg.contains("挑岗位") || userMsg.contains("推荐岗位") || userMsg.contains("哪些岗位") || userMsg.contains("好岗位");
+        if (wantsJobs) {
+            executeAndRecord(sessionId, AgentToolRegistry.TOOL_LIST_JOBS, new JSONObject().put("limit", 5), req, traces, cards, cb);
+        }
+        String guide;
+        if (aiConfigured) {
+            guide = !cards.isEmpty()
+                    ? "择栖参谋的 AI 对话开关当前处于关闭状态，未发起任何模型请求；已直接按本机规则评分为你挑出排名前列的岗位（见下方卡片）。如需开启智能对话分析，可点击右上角「启用参谋对话」。"
+                    : "择栖参谋的 AI 对话开关当前处于关闭状态，未消耗任何模型额度。\n\n你仍可直接使用本机全部 0-Key 能力与「我的资料」；如需开启对话协作，点击上方「启用参谋对话」即可。";
+        } else {
+            guide = !cards.isEmpty()
+                    ? "当前尚未配置 AI 模型，已直接按本机 10 维规则评分为你筛出排名前列的本地岗位（见下方卡片）。\n\n前往「设置 → AI 模型」填入任意 OpenAI 兼容或本地 Ollama 模型后，即可解锁深度优劣对比与一岗一策简历定制。"
+                    : "当前尚未配置 AI 模型，择栖参谋的对话分析暂未启用。\n\n你可以直接先使用本机 0-Key 能力：\n- 在「简历中心」上传和编辑你的简历；\n- 在「探索寻岗」与各招聘平台采集并查看 10 维规则评分；\n- 在右上角「我的资料」随时管理个人经历与偏好。\n\n准备好后前往「设置 → AI 模型」填入任意 OpenAI 兼容或本地 Ollama 模型即可开聊。";
+        }
+        ChatMessageDto saved = store.appendMessage(sessionId, "assistant", guide, traces, cards,
+                RuntimeTier.ZERO_KEY.name(), "");
+        return new TurnResult(sessionId, saved.id(), guide, RuntimeTier.ZERO_KEY, "", traces, cards, false, null);
+    }
+
+    /** B8: 当用户明确回答某条定制草稿追问时，若模型仅提议了记忆而漏调定制更新工具，程序兜底将回答写回该定制草稿。 */
+    private void ensureFollowUpUpdatedIfNeeded(
+            String sessionId, ChatRequest req, List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
+    ) {
+        if (req == null || req.questionId() == null || req.questionId().isBlank() || req.workspaceId() == null) return;
+        boolean alreadyUpdated = traces.stream()
+                .anyMatch(t -> AgentToolRegistry.TOOL_TAILOR_RESUME.equals(t.toolName()) && t.ok());
+        if (alreadyUpdated) return;
+        JSONObject args = new JSONObject()
+                .put("workspaceId", req.workspaceId())
+                .put("questionId", req.questionId())
+                .put("answer", req.message());
+        if (req.platform() != null) args.put("platform", req.platform());
+        if (req.jobId() != null) args.put("jobId", req.jobId());
+        if (req.trackId() != null) args.put("trackId", req.trackId());
+        if (req.resumeId() != null) args.put("resumeId", req.resumeId());
+        executeAndRecord(sessionId, AgentToolRegistry.TOOL_TAILOR_RESUME, args, req, traces, cards, cb);
+    }
+
+    /** B4: 同轮多步工具循环的步间预算复检，前一步已逼近或触达当日上限时立刻停手，避免连发多步击穿预算。 */
+    private boolean isBudgetExhaustedForFollowUpCall(long budget) {
+        if (budget <= 0L || tokenUsageService == null) return false;
+        long used = tokenUsageService.getTodayTokens(AGENT_BUDGET_SCENES);
+        long minReserve = Math.min(1000L, Math.max(200L, budget / 3));
+        return used >= budget || (used + minReserve > budget);
+    }
+
     private record NativeLoopOutcome(boolean completed, String reply, String modelUsed, String warning) {}
     private record PlanOutcome(boolean completed, String reply, String modelUsed) {}
     private record DeterministicOutcome(String reply, String modelUsed) {}
 
     private NativeLoopOutcome tryNativeTools(
-            String sessionId, ChatRequest req, List<JSONObject> messages,
+            String sessionId, ChatRequest req, List<JSONObject> messages, boolean allowTailor, long budget,
             List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
-        JSONArray tools = registry.openAiToolsSchema();
+        JSONArray tools = registry.openAiToolsSchema(allowTailor);
         String lastModel = "";
         for (int round = 0; round < MAX_TOOL_ROUNDS; round++) {
             checkCancelled();
+            if (round > 0 && isBudgetExhaustedForFollowUpCall(budget)) {
+                String stopMsg = !cards.isEmpty()
+                        ? "已为你整理好本地资料卡片；今日参谋 Token 预算已接近上限，本次不再继续追加模型调用。"
+                        : "今日参谋 Token 预算已接近上限，本次已提前结束后续调用。";
+                return new NativeLoopOutcome(true, stopMsg, lastModel, "今日参谋 Token 预算已接近上限");
+            }
             AiService.ToolChatResult res = callModel(messages, tools, false, 90, cb::onDelta);
             lastModel = Objects.toString(res.modelUsed(), lastModel);
             if (res.toolCallsUnsupported()) {
@@ -232,7 +294,11 @@ public class AgentRuntimeService {
                         .put("content", outcome.sanitizedOutput()));
             }
         }
-        // 达到最大工具轮次后强制做最后一次无工具汇总回复
+        // 达到最大工具轮次后强制做最后一次无工具汇总回复（同样受步间预算护栏约束）
+        if (isBudgetExhaustedForFollowUpCall(budget)) {
+            return new NativeLoopOutcome(true, "已完成本地资料核对，请结合下方卡片继续操作（今日 Token 预算已接近上限）。",
+                    lastModel, "今日参谋 Token 预算已接近上限");
+        }
         AiService.ToolChatResult finalRes = callModel(messages, null, false, 60, cb::onDelta);
         String finalText = Objects.toString(finalRes.content(), "").strip();
         if (finalText.isEmpty()) finalText = "已完成资料核对，请结合下方卡片继续操作。";
@@ -240,11 +306,14 @@ public class AgentRuntimeService {
     }
 
     private PlanOutcome tryJsonPlan(
-            String sessionId, ChatRequest req, String userMsg,
+            String sessionId, ChatRequest req, String userMsg, boolean allowTailor, long budget,
             List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
         checkCancelled();
-        String planPrompt = "可用工具列表：\n" + registry.jsonPlanToolsDescription()
+        if (isBudgetExhaustedForFollowUpCall(budget)) {
+            return new PlanOutcome(false, "", "");
+        }
+        String planPrompt = "可用工具列表：\n" + registry.jsonPlanToolsDescription(allowTailor)
                 + "\n当前上下文：" + buildContextHint(req)
                 + "\n用户问题：" + userMsg;
         List<JSONObject> planMsgs = List.of(
@@ -288,6 +357,10 @@ public class AgentRuntimeService {
         }
 
         checkCancelled();
+        if (isBudgetExhaustedForFollowUpCall(budget)) {
+            return new PlanOutcome(true, "已基于本机资料整理好下方卡片（今日 Token 预算已接近上限，略过后续润色）。",
+                    Objects.toString(planRes.modelUsed(), ""));
+        }
         List<JSONObject> synthMsgs = List.of(
                 new JSONObject().put("role", "system").put("content", SYSTEM_PROMPT),
                 new JSONObject().put("role", "user").put("content", "用户问题：" + userMsg + "\n\n已查询到的本机资料：" + toolDigest + "\n请基于以上真实资料给出清晰、直接的建议。")
@@ -299,18 +372,22 @@ public class AgentRuntimeService {
     }
 
     private DeterministicOutcome runDeterministicFallback(
-            String sessionId, ChatRequest req, String userMsg,
+            String sessionId, ChatRequest req, String userMsg, boolean allowTailor, long budget,
             List<ToolTrace> traces, List<AgentCard> cards, TurnListener cb
     ) {
-        String hint = Objects.toString(req.sceneHint(), "").toUpperCase(Locale.ROOT);
         StringBuilder digest = new StringBuilder();
 
-        if ("TAILOR_RESUME".equals(hint) || (req.jobId() != null && (userMsg.contains("改简历") || userMsg.contains("定制")))) {
+        if (allowTailor && (req.jobId() != null || req.workspaceId() != null)) {
             JSONObject args = new JSONObject();
             if (req.platform() != null) args.put("platform", req.platform());
             if (req.jobId() != null) args.put("jobId", req.jobId());
             if (req.trackId() != null) args.put("trackId", req.trackId());
             if (req.resumeId() != null) args.put("resumeId", req.resumeId());
+            if (req.workspaceId() != null) args.put("workspaceId", req.workspaceId());
+            if (req.questionId() != null) {
+                args.put("questionId", req.questionId());
+                args.put("answer", userMsg);
+            }
             var out = executeAndRecord(sessionId, AgentToolRegistry.TOOL_TAILOR_RESUME, args, req, traces, cards, cb);
             digest.append(out.sanitizedOutput());
         } else {
@@ -319,19 +396,21 @@ public class AgentRuntimeService {
             digest.append(jobs.sanitizedOutput()).append("\n").append(resume.sanitizedOutput());
         }
 
-        try {
-            checkCancelled();
-            List<JSONObject> msgs = List.of(
-                    new JSONObject().put("role", "system").put("content", SYSTEM_PROMPT),
-                    new JSONObject().put("role", "user").put("content", "用户问题：" + userMsg + "\n\n程序已为你查询到的本机资料：\n" + digest + "\n请简洁梳理结论和下一步建议，严禁编造。")
-            );
-            AiService.ToolChatResult res = callModel(msgs, null, false, 60, cb::onDelta);
-            String reply = Objects.toString(res.content(), "").strip();
-            if (!reply.isEmpty()) {
-                return new DeterministicOutcome(reply, Objects.toString(res.modelUsed(), ""));
+        if (!isBudgetExhaustedForFollowUpCall(budget)) {
+            try {
+                checkCancelled();
+                List<JSONObject> msgs = List.of(
+                        new JSONObject().put("role", "system").put("content", SYSTEM_PROMPT),
+                        new JSONObject().put("role", "user").put("content", "用户问题：" + userMsg + "\n\n程序已为你查询到的本机资料：\n" + digest + "\n请简洁梳理结论和下一步建议，严禁编造。")
+                );
+                AiService.ToolChatResult res = callModel(msgs, null, false, 60, cb::onDelta);
+                String reply = Objects.toString(res.content(), "").strip();
+                if (!reply.isEmpty()) {
+                    return new DeterministicOutcome(reply, Objects.toString(res.modelUsed(), ""));
+                }
+            } catch (RuntimeException e) {
+                log.warn("参谋 Tier 3 文本润色失败，返回本地确定性摘要: {}", e.getMessage());
             }
-        } catch (RuntimeException e) {
-            log.warn("参谋 Tier 3 文本润色失败，返回本地确定性摘要: {}", e.getMessage());
         }
         String localReply = "已为你完成本机数据查询，请直接查看下方卡片中的岗位或简历结果。";
         cb.onDelta(localReply);
@@ -367,10 +446,8 @@ public class AgentRuntimeService {
         String ctxHint = buildContextHint(req);
         out.add(new JSONObject().put("role", "system").put("content",
                 SYSTEM_PROMPT + (ctxHint.isBlank() ? "" : "\n\n当前界面附带上下文：" + ctxHint)));
-        List<ChatMessageDto> recent = store.listMessages(sessionId, 14);
-        int start = Math.max(0, recent.size() - 10);
-        for (int i = start; i < recent.size(); i++) {
-            ChatMessageDto m = recent.get(i);
+        List<ChatMessageDto> recent = store.listRecentMessages(sessionId, 12);
+        for (ChatMessageDto m : recent) {
             String safeContent = "user".equals(m.role())
                     ? AgentEgressSanitizer.sanitizeUserMessage(m.content())
                     : AgentEgressSanitizer.clip(m.content(), 1500);
@@ -388,6 +465,10 @@ public class AgentRuntimeService {
         if (req.jobId() != null && req.jobId() > 0) parts.add("岗位ID=" + req.jobId());
         if (req.trackId() != null && req.trackId() > 0) parts.add("方向ID=" + req.trackId());
         if (req.resumeId() != null && req.resumeId() > 0) parts.add("简历ID=" + req.resumeId());
+        if (req.workspaceId() != null && req.workspaceId() > 0) parts.add("定制草稿ID=" + req.workspaceId());
+        if (req.questionId() != null && !req.questionId().isBlank()) {
+            parts.add("正在回答定制草稿追问 questionId=" + req.questionId() + "（请调用 tailor_resume_for_job 将用户补充的真实经历更新到当前草稿，同时视价值调用 propose_career_memory）");
+        }
         return String.join("，", parts);
     }
 
