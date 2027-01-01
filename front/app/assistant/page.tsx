@@ -335,10 +335,11 @@ export default function AdvisorPage() {
   const consoleEl = (
     <form
       className={
-        'rounded-[22px] border border-border bg-background/55 dark:bg-background/60 transition-all ' +
-        'shadow-[0_4px_20px_rgba(15,23,42,0.05)] dark:shadow-[0_6px_24px_rgba(0,0,0,0.3)] ' +
-        'focus-within:border-primary/50 focus-within:bg-card focus-within:ring-4 focus-within:ring-primary/[0.08] ' +
-        (inConversation ? 'p-3' : 'p-3.5 sm:p-4')
+        'rounded-[22px] border transition-all ' +
+        (inConversation
+          ? 'border-border bg-background/65 dark:bg-background/70 p-3 shadow-[0_2px_12px_rgba(15,23,42,0.04)] dark:shadow-[0_4px_18px_rgba(0,0,0,0.28)] '
+          : 'border-border/90 bg-card p-3.5 sm:p-4 shadow-[0_2px_6px_rgba(15,23,42,0.035),0_16px_38px_-14px_rgba(15,23,42,0.12)] dark:shadow-[0_14px_36px_-10px_rgba(0,0,0,0.45)] ring-1 ring-inset ring-white/70 dark:ring-white/[0.04] ') +
+        'focus-within:border-primary/55 focus-within:bg-card focus-within:ring-4 focus-within:ring-primary/[0.09]'
       }
       onSubmit={e => { e.preventDefault(); void sendMessage() }}
     >
@@ -521,11 +522,39 @@ export default function AdvisorPage() {
         }
       />
 
-      {/* ==================== Tab 1：参谋对话（独立不透明大画布框，零背景透底） ==================== */}
+      {/* ==================== Tab 1：参谋对话（玉瓷氛围画布，100% 实底不透背景） ==================== */}
       {activeTab === 'chat' ? (
-        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-[22px] border border-border/85 bg-card shadow-[0_2px_12px_rgba(15,23,42,0.035),0_12px_32px_rgba(15,23,42,0.03)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.28)]">
+          {/* 欢迎态专属氛围层：微沉降色阶 + 顶部主题色柔光雾 + 边缘渐隐微点阵（入聊自动退隐，专注阅读） */}
+          {!inConversation && !advisorDisabled && (
+            <>
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 bg-gradient-to-b from-muted/35 via-muted/20 to-muted/45 dark:from-background/50 dark:via-card dark:to-background/45"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  backgroundImage:
+                    'radial-gradient(66% 48% at 50% 6%, hsl(var(--primary) / 0.115), transparent 72%), ' +
+                    'radial-gradient(42% 36% at 50% 56%, hsl(var(--primary) / 0.055), transparent 76%)',
+                }}
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0"
+                style={{
+                  backgroundImage: 'radial-gradient(hsl(var(--foreground) / 0.065) 1px, transparent 1px)',
+                  backgroundSize: '24px 24px',
+                  maskImage: 'radial-gradient(64% 56% at 50% 42%, black 18%, transparent 78%)',
+                  WebkitMaskImage: 'radial-gradient(64% 56% at 50% 42%, black 18%, transparent 78%)',
+                }}
+              />
+            </>
+          )}
           {advisorDisabled ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+            <div className="relative z-10 flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-muted/50 text-muted-foreground">
                 <Sparkles size={20} />
               </div>
@@ -546,7 +575,7 @@ export default function AdvisorPage() {
             </div>
           ) : !inConversation ? (
             /* 极简 4 层居中主舞台：呼吸问候 → 核心控制台 → 单排轻量技能胶囊 → 不截断短句滚动情报带 */
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 sm:px-8">
+            <div className="relative z-10 min-h-0 flex-1 overflow-y-auto px-5 sm:px-8">
               {loading && !brief ? (
                 <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                   正在整理你的求职进展…
@@ -564,12 +593,12 @@ export default function AdvisorPage() {
                       {!reducedMotion && (
                         <motion.span
                           aria-hidden="true"
-                          animate={{ scale: [1, 1.18, 1], opacity: [0.22, 0.45, 0.22] }}
+                          animate={{ scale: [1, 1.2, 1], opacity: [0.22, 0.45, 0.22] }}
                           transition={{ duration: 3.8, repeat: Infinity, ease: 'easeInOut' }}
-                          className="absolute inset-0 rounded-2xl bg-primary/20 blur-[6px]"
+                          className="absolute inset-0 rounded-2xl bg-primary/20 blur-[8px]"
                         />
                       )}
-                      <span className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/25 bg-primary/[0.08] text-primary shadow-2xs">
+                      <span className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/25 bg-gradient-to-br from-primary/15 via-primary/[0.07] to-card text-primary shadow-[0_4px_14px_-4px_hsl(var(--primary)/0.25)] ring-1 ring-inset ring-white/70 dark:ring-white/10">
                         <Sparkles size={20} />
                       </span>
                     </div>
@@ -608,7 +637,7 @@ export default function AdvisorPage() {
                           key={skill.label}
                           type="button"
                           onClick={() => void sendMessage(skill.prompt, { label: skill.label, sceneHint: skill.sceneHint })}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-border/85 bg-muted/30 px-3.5 py-1.5 text-[13px] font-medium text-foreground/85 transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-primary/[0.06] hover:text-primary hover:shadow-xs cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-full border border-border/80 bg-card/95 px-3.5 py-1.5 text-[13px] font-medium text-foreground/85 shadow-[0_1px_3px_rgba(15,23,42,0.04)] transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-card hover:text-primary hover:shadow-sm cursor-pointer"
                         >
                           <Icon size={13.5} className="shrink-0 text-primary/80" />
                           <span>{skill.label}</span>

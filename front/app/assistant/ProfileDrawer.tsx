@@ -165,73 +165,71 @@ export function ProfileWorkspace({
   return (
     <section
       aria-label="我的资料"
-      className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm"
+      className="min-h-0 flex-1 overflow-y-auto pr-0.5 pb-6"
     >
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border/70 px-6 py-3.5">
-        <p className="text-xs text-muted-foreground">
-          参谋对你的了解、补充经历与个人求职偏好（全部存留本机，外发前自动脱敏）
-        </p>
-        {data && (
-          <ManageMenu
-            data={data}
-            busy={busy}
-            activePanel={panel}
-            onSelectPanel={next => {
-              setPanel(next)
-              if (next === 'health') setSearchOpen(true)
-            }}
-            onOpenTransfer={kind => { setError(''); setTransfer(kind) }}
-          />
-        )}
-      </div>
-
-      <div className="min-h-0 flex-1 overflow-y-auto bg-muted/20 px-6 py-5">
-        <div className="space-y-5 pb-4">
-          {error && (
-            <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-destructive/20 bg-destructive/[0.04] px-4 py-2.5 text-sm text-rose-700 dark:text-rose-400">
-              <span>{error}</span>
-              <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load()}>
-                <RefreshCw size={14} />刷新资料
-              </Button>
-            </div>
-          )}
-
-          {notice && !error && (
-            <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-primary/[0.04] px-4 py-2.5 text-sm text-primary">
-              <CheckCircle2 size={16} />
-              <span className="privacy-mask tabular-nums">{notice}</span>
-            </div>
-          )}
-
-          {actions ? (
-            <>
-              <ManagementDrawer
-                {...actions}
-                panel={panel}
-                close={() => setPanel(null)}
-                activeFilter={activeFilter}
-                onToggleFilter={key => {
-                  setSearchQuery('')
-                  setActiveFilter(prev => prev === key ? null : key)
-                }}
-              />
-              <DossierPanel {...actions} />
-              <MemoryPanel
-                {...actions}
-                filteredEntries={filteredEntries}
-                filterLabel={filterLabel}
-                searchQuery={searchQuery}
-                searchOpen={searchOpen}
-                setSearchQuery={q => { setSearchQuery(q); setActiveFilter(null) }}
-                setSearchOpen={setSearchOpen}
-                clearFilter={() => { setSearchQuery(''); setActiveFilter(null) }}
-                activeFilter={activeFilter}
-              />
-            </>
-          ) : (
-            !error && <p className="py-20 text-center text-sm text-muted-foreground">正在读取本机职业资料…</p>
+      <div className="space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-1">
+          <p className="text-xs text-muted-foreground">
+            参谋对你的了解、补充经历与个人求职偏好（全部存留本机，外发前自动脱敏）
+          </p>
+          {data && (
+            <ManageMenu
+              data={data}
+              busy={busy}
+              activePanel={panel}
+              onSelectPanel={next => {
+                setPanel(next)
+                if (next === 'health') setSearchOpen(true)
+              }}
+              onOpenTransfer={kind => { setError(''); setTransfer(kind) }}
+            />
           )}
         </div>
+
+        {error && (
+          <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-destructive/20 bg-card px-4 py-2.5 text-sm text-rose-700 dark:text-rose-400 shadow-xs">
+            <span>{error}</span>
+            <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load()}>
+              <RefreshCw size={14} />刷新资料
+            </Button>
+          </div>
+        )}
+
+        {notice && !error && (
+          <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-card px-4 py-2.5 text-sm text-primary shadow-xs">
+            <CheckCircle2 size={16} />
+            <span className="privacy-mask tabular-nums">{notice}</span>
+          </div>
+        )}
+
+        {actions ? (
+          <>
+            <ManagementDrawer
+              {...actions}
+              panel={panel}
+              close={() => setPanel(null)}
+              activeFilter={activeFilter}
+              onToggleFilter={key => {
+                setSearchQuery('')
+                setActiveFilter(prev => prev === key ? null : key)
+              }}
+            />
+            <DossierPanel {...actions} />
+            <MemoryPanel
+              {...actions}
+              filteredEntries={filteredEntries}
+              filterLabel={filterLabel}
+              searchQuery={searchQuery}
+              searchOpen={searchOpen}
+              setSearchQuery={q => { setSearchQuery(q); setActiveFilter(null) }}
+              setSearchOpen={setSearchOpen}
+              clearFilter={() => { setSearchQuery(''); setActiveFilter(null) }}
+              activeFilter={activeFilter}
+            />
+          </>
+        ) : (
+          !error && <p className="py-20 text-center text-sm text-muted-foreground">正在读取本机职业资料…</p>
+        )}
       </div>
 
       {actions && transfer && (

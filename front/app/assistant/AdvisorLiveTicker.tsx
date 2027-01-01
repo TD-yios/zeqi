@@ -204,7 +204,7 @@ export function AdvisorLiveTicker({
       onMouseLeave={() => setPaused(false)}
       onFocusCapture={() => setPaused(true)}
       onBlurCapture={() => setPaused(false)}
-      className="mx-auto mt-5 flex h-10 w-full max-w-[560px] items-center gap-2.5 rounded-full border border-border/75 bg-muted/35 px-3.5 text-xs transition-colors hover:border-primary/35 hover:bg-muted/50"
+      className="mx-auto mt-5 flex h-10 w-full max-w-[560px] items-center gap-2.5 rounded-full border border-border/80 bg-card/90 px-3.5 text-xs shadow-[0_1px_4px_rgba(15,23,42,0.035)] transition-colors hover:border-primary/35 hover:bg-card"
     >
       <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
         {!reduced && (
