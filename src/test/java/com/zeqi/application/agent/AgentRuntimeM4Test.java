@@ -340,14 +340,16 @@ class AgentRuntimeM4Test {
 
     @Test
     void b1b3b4b5b6b7RegressionsLockedEndToEnd() {
-        // B3: agent_enabled=0 时即便已配置模型，绝不发出一次模型请求
+        // B3: 新装默认开启（不发消息 0 消耗）；在设置页显式关闭（agent_enabled=0）时即便已配置模型，绝不发出一次模型请求
+        assertTrue(store.isAgentEnabled());
+        store.updateAgentEnabled(false);
         assertFalse(store.isAgentEnabled());
         runtime.setCallerForTesting((m, t, j, to, d) -> fail("agent_enabled=0 绝不可发起模型请求"));
         TurnResult disabledRes = runtime.runTurn(new ChatRequest(null, "帮我分析一下这些岗位", null, null, null, null, null), null);
         assertEquals(RuntimeTier.ZERO_KEY, disabledRes.tierUsed());
         assertTrue(disabledRes.reply().contains("关闭状态"));
 
-        // 启用后才允许对话
+        // 重新启用后恢复对话
         store.updateAgentEnabled(true);
         assertTrue(store.isAgentEnabled());
 

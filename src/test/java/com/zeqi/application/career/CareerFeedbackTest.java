@@ -59,6 +59,8 @@ class CareerFeedbackTest {
         add("Cookie: sample=do_not_expose",Scope.ALL_RELATED,null);
         var note=env.memory.save(store.revision(),null,new EntryInput(Category.PREFERENCE_EXPLICIT,"我的偏好",
                 "倾向白班，电话 13800138000","EPHEMERAL",null,null,null,null,null));
+        // 即使在设置中显式关闭智能体总开关，职业档案与补充经历上下文依然独立可用
+        store.db.update("UPDATE agent_user_state SET agent_enabled=0 WHERE id=1");
         assertEquals(0,store.db.queryForObject("SELECT agent_enabled FROM agent_user_state",Integer.class));
         String match=context.core(track,null,"零售门店排班陈列培训").text();
         assertTrue(match.contains("门店排班") && match.contains("陈列培训") && match.contains("倾向白班"),match);

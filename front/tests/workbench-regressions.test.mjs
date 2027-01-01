@@ -214,7 +214,7 @@ describe('Workbench regressions in the embedded frontend', {
       greeting: '上午好',
       headline: '今天有 2 件事值得你关注',
       aiConfigured: false,
-      agentEnabled: false,
+      agentEnabled: true,
       hasMasterResume: true,
       trackCount: 1,
       recentJobCount: 8,
@@ -343,8 +343,8 @@ describe('Workbench regressions in the embedded frontend', {
       if (path === '/api/career/dossier') return { __raw: true, response: { status: 400, json: { message: '请核对填写内容' } } }
     })
     const main = page.getByRole('main')
-    await main.getByRole('button', { name: '我的资料' }).click()
-    const drawer = page.getByRole('complementary', { name: '我的资料' })
+    await main.getByRole('tab', { name: /我的资料/ }).click()
+    const drawer = main.getByRole('region', { name: '我的资料' })
     await drawer.getByRole('link', { name: /前往求职意向/ }).waitFor()
     await drawer.getByText('8–12K').waitFor()
     await openManageMenuItem(drawer, page, '历史版本')
@@ -394,8 +394,8 @@ describe('Workbench regressions in the embedded frontend', {
       return { ok: true }
     })
     const main = page.getByRole('main')
-    await main.getByRole('button', { name: '我的资料' }).click()
-    const drawer = page.getByRole('complementary', { name: '我的资料' })
+    await main.getByRole('tab', { name: /我的资料/ }).click()
+    const drawer = main.getByRole('region', { name: '我的资料' })
     const button = name => drawer.getByRole('button', { name })
     // 未建档时直接零手填预览母版内容
     await drawer.getByText('专注社区门店与私域运营').waitFor()
@@ -450,7 +450,7 @@ describe('Workbench regressions in the embedded frontend', {
         return {ids:['store']}
       }
     })
-    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    const drawer=page.getByRole('region',{name:'我的资料'})
     const button=name=>drawer.getByRole('button',{name})
     await openManageMenuItem(drawer, page, '记忆体检')
     await drawer.getByText('不同简历版本的求职反馈').waitFor()
@@ -487,7 +487,7 @@ describe('Workbench regressions in the embedded frontend', {
         return {__raw:true,response:{status:409,json:{message:'资料已变化，请核对后重试'}}}
       }
     })
-    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    const drawer=page.getByRole('region',{name:'我的资料'})
     await openManageMenuItem(drawer, page, '导入资料')
     const dialog=page.getByRole('dialog')
     await dialog.locator('input[type=file]').setInputFiles({name:'sample.json',mimeType:'application/json',buffer:Buffer.from('{"formatVersion":1}')})
@@ -525,7 +525,7 @@ describe('Workbench regressions in the embedded frontend', {
         return {}
       }
     })
-    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    const drawer=page.getByRole('region',{name:'我的资料'})
     await openManageMenuItem(drawer, page, '记忆体检')
     await drawer.getByRole('searchbox').fill('排班')
     await drawer.getByText('搜索结果 · 0 条').waitFor()
@@ -551,7 +551,7 @@ describe('Workbench regressions in the embedded frontend', {
         return {__raw:true,response:{status:200,headers:{'content-disposition':'attachment; filename="zeqi-career.json"'},body:content}}
       }
     })
-    const drawer=page.getByRole('complementary',{name:'我的资料'})
+    const drawer=page.getByRole('region',{name:'我的资料'})
     await openManageMenuItem(drawer, page, '导出资料')
     // 在应用所在页面安装替身，通过 DOM 读取调用记录，避免测试驱动的隔离上下文影响结果。
     await page.addScriptTag({content:`
@@ -1271,17 +1271,18 @@ describe('Workbench regressions in the embedded frontend', {
     await corruptedPage.getByText('删除损坏文件').waitFor()
   })
 
-  test('UX 打磨回归：参谋关闭态确认发问、独立设置 Switch 开关与简历原地优化弹窗', async (t) => {
+  test('UX 打磨回归：参谋总开关实时显隐侧栏、原地Tab切换我的资料与简历原地优化弹窗', async (t) => {
     const settingsPayloads = []
-    let streamCalls = 0
     const brief = {
       greeting: '下午好',
       headline: '今天有 1 件事值得你留意',
       aiConfigured: true,
-      agentEnabled: false,
+      agentEnabled: true,
+      activeModelName: 'DeepSeek-V3',
       masterCount: 1,
       tailoredCount: 0,
       trackCount: 1,
+      activeMemoryCount: 1,
       recentJobsCount: 4,
       highScoreJobsCount: 2,
       pendingProposalsCount: 0,
@@ -1291,36 +1292,8 @@ describe('Workbench regressions in the embedded frontend', {
       recentProgress: [],
       recentSessions: [],
     }
-    const page = await openPage(t, '/assistant', (path, req) => {
-      if (path === '/api/agent/workbench') return brief
-      if (path === '/api/agent/settings' && req.method() === 'PUT') {
-        const body = req.postDataJSON()
-        settingsPayloads.push(body)
-        if (typeof body.agentEnabled === 'boolean') brief.agentEnabled = body.agentEnabled
-        return { agentEnabled: brief.agentEnabled, dailyTokenBudget: brief.dailyTokenBudget }
-      }
-      if (path === '/api/agent/chat/stream') {
-        streamCalls++
-        return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: 'event: done\ndata: {"runId":"r1","sessionId":"s1","messageId":"m1","reply":"ok","traces":[],"cards":[]}\n\n' } }
-      }
-    })
-    const main = page.getByRole('main')
-    await main.getByRole('heading', { name: '下午好', exact: true }).waitFor()
-    await main.getByText('本机免费', { exact: true }).waitFor()
 
-    // 关闭态点需模型快捷按钮 -> 弹轻确认；取消后零调用零建空会话
-    await main.getByRole('button', { name: '帮我改简历' }).click()
-    const confirm = page.getByRole('dialog', { name: '开启参谋 AI 对话并发送？' })
-    await confirm.waitFor()
-    await confirm.getByRole('button', { name: '暂不开启', exact: true }).click()
-    await confirm.waitFor({ state: 'hidden' })
-    assert.equal(settingsPayloads.length, 0)
-    assert.equal(streamCalls, 0)
-
-    // 方案 B1：参谋页齿轮直达「设置 → AI 策略」，参谋开关与每日 Token 预算统一在设置页管理
-    const settingsLink = main.getByRole('link', { name: '参谋设置', exact: true })
-    assert.equal(await settingsLink.getAttribute('href'), '/env-config?tab=ai-policy')
-
+    // 1. 「设置 → AI 策略」总开关：关闭即从左侧导航隐藏「择栖参谋」，再开启即时恢复，并支持保存每日 Token 上限
     const settingsPage = await openPage(t, '/env-config?tab=ai-policy', (path, req) => {
       if (path === '/api/agent/workbench') return brief
       if (path === '/api/agent/settings' && req.method() === 'PUT') {
@@ -1337,23 +1310,38 @@ describe('Workbench regressions in the embedded frontend', {
       if (path === '/api/scoring/analysis/policy') return { success: true, configured: true, policy: { autoEnabled: false, dailyLimit: 10, concurrency: 2 } }
     })
     const sw = settingsPage.getByRole('switch', { name: '参谋 AI 对话开关' })
+    const sidebarLink = settingsPage.locator('.zeqi-sidebar a', { hasText: '择栖参谋' })
     await sw.waitFor()
-    assert.equal(await sw.getAttribute('aria-checked'), 'false')
+    await sidebarLink.waitFor({ state: 'visible' })
+    assert.equal(await sw.getAttribute('aria-checked'), 'true')
     await sw.click()
+    await sidebarLink.waitFor({ state: 'detached' })
+    assert.equal(await sidebarLink.count(), 0)
+    await sw.click()
+    await sidebarLink.waitFor({ state: 'visible' })
+    assert.equal(await sidebarLink.count(), 1)
     await settingsPage.getByRole('button', { name: '10 万', exact: true }).click()
-    assert.equal(settingsPayloads.length, 2)
-    assert.equal(settingsPayloads[0].agentEnabled, true)
-    assert.equal(settingsPayloads[1].dailyTokenBudget, 100000)
+    await settingsPage.getByText(/每日 Token 上限已设为 100,000/).waitFor()
+    assert.equal(settingsPayloads.length, 3)
+    assert.equal(settingsPayloads[0].agentEnabled, false)
+    assert.equal(settingsPayloads[1].agentEnabled, true)
+    assert.equal(settingsPayloads[2].dailyTokenBudget, 100000)
 
-    // 控制台「关联」挂载本地岗位后插入上下文胶囊，并在回复时渲染 Markdown 加粗而非裸露 **
+    // 2. 参谋页统一 FloatingTabBar 原地切换「我的资料」、无多余齿轮按钮，控制台「关联」与 Markdown 富文本正常
     const ctxPage = await openPage(t, '/assistant', (path) => {
-      if (path === '/api/agent/workbench') return { ...brief, agentEnabled: true, activeModelName: 'DeepSeek-V3' }
+      if (path === '/api/agent/workbench') return brief
+      if (path === '/api/career') return careerWorkspace()
       if (path === '/api/resumes') return { success: true, resumes: [{ id: 1, title: '电商运营主管', active: true, resumeKind: 'MASTER' }] }
       if (path === '/api/resumes/tailor-jobs') return { success: true, jobs: [{ platform: 'boss', jobId: 88, jobName: '电商主管', companyName: '青禾零售', salary: '14-18K', grade: 'S' }] }
       if (path === '/api/agent/chat/stream') {
         return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: 'event: done\ndata: {"runId":"r2","sessionId":"s2","messageId":"m2","reply":"### 结论\\n**青禾零售**值得优先投递。","modelUsed":"DeepSeek-V3","traces":[{"toolName":"list_recommended_jobs","label":"检索本地岗位库","authLevel":"L1_AUTO_READ","ok":true,"elapsedMs":18}],"cards":[]}\n\n' } }
       }
     })
+    assert.equal(await ctxPage.getByRole('link', { name: '参谋设置' }).count(), 0)
+    await ctxPage.getByRole('tab', { name: /我的资料/ }).click()
+    assert.equal(await ctxPage.getByRole('tab', { name: /我的资料/ }).getAttribute('aria-selected'), 'true')
+    await ctxPage.getByRole('region', { name: '我的资料' }).waitFor()
+    await ctxPage.getByRole('tab', { name: '参谋对话' }).click()
     await ctxPage.getByRole('button', { name: '关联本地岗位或简历' }).click()
     await ctxPage.getByText('电商主管').click()
     await ctxPage.getByText('已关联：青禾零售 · 电商主管').waitFor()
@@ -1363,7 +1351,7 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(await ctxPage.getByText('**青禾零售**').count(), 0)
     await ctxPage.getByText(/已核对 1 项本地资料/).waitFor()
 
-    // 简历中心：0 份定制稿时点「针对岗位优化」原地弹窗，关闭后仍停留在「我的简历」且预览态无重复导出/预览按钮
+    // 3. 简历中心：0 份定制稿时点「针对岗位优化」原地弹窗，关闭后仍停留在「我的简历」且预览态无重复导出/预览按钮
     const resumePage = await openPage(t, '/resumes', resumeApi(true))
     await resumePage.getByText('简历正文预览').waitFor()
     assert.equal(await resumePage.getByRole('button', { name: '导出 / 打印 A4 PDF' }).count(), 0)

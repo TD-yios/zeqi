@@ -5,32 +5,33 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { motion, useReducedMotion } from 'framer-motion'
 import {
   ArrowUp, ArrowUpRight, BookUser, ClipboardCheck, FileText, History,
-  Plus, Settings2, ShieldCheck, Sparkles, Square, Target, TrendingUp, Wand2, X,
+  Plus, Sparkles, Square, Target, TrendingUp, Wand2, X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { InfoTip } from '@/components/ui/tooltip'
+import {
+  FLOATING_SECONDARY_BTN_CLASS,
+  FloatingTabBar,
+  FloatingTopBar,
+  floatingTabButtonClass,
+} from '@/app/components/FloatingTopBar'
 import { API_BASE } from '@/lib/api'
 import { AUTH_CSRF_HEADER, AUTH_CSRF_VALUE } from '@/lib/auth'
+import { notifyAgentEnabledChanged } from '@/lib/agent-events'
 import { isImeSafeEnter } from '@/lib/utils'
 import { AdvisorCardList } from './AdvisorCards'
 import { AdvisorContextPicker } from './AdvisorContextPicker'
 import { AdvisorHistoryDrawer } from './AdvisorHistoryDrawer'
-import { AdvisorLiveTicker, RollingNumber } from './AdvisorLiveTicker'
+import { AdvisorLiveTicker } from './AdvisorLiveTicker'
 import { AdvisorMarkdown } from './AdvisorMarkdown'
 import { AdvisorStepTimeline } from './AdvisorStepTimeline'
-import { ProfileDrawer } from './ProfileDrawer'
+import { ProfileWorkspace } from './ProfileDrawer'
 import {
   type AgentCard, type ChatContextAttachment, type ChatMessageDto,
   type ProposalDto, type SessionDetail, type ToolTrace, type TurnResult, type WorkbenchBrief,
 } from './advisor-types'
 
 const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
-
-type PendingSend = {
-  text: string
-  ctx: ChatContextAttachment | null
-  clearDraft: boolean
-}
 
 const SKILL_PILLS = [
   {
@@ -67,7 +68,7 @@ export default function AdvisorPage() {
   const reducedMotion = useReducedMotion()
   const [brief, setBrief] = useState<WorkbenchBrief | null>(null)
   const [loading, setLoading] = useState(true)
-  const [profileOpen, setProfileOpen] = useState(false)
+  const [activeTab, setActiveTab] = useState<'chat' | 'profile'>('chat')
   const [historyOpen, setHistoryOpen] = useState(false)
 
   const [sessionId, setSessionId] = useState<string | null>(null)
@@ -77,7 +78,6 @@ export default function AdvisorPage() {
   const [draft, setDraft] = useState('')
   const [context, setContext] = useState<ChatContextAttachment | null>(null)
   const [enablingAgent, setEnablingAgent] = useState(false)
-  const [pendingSend, setPendingSend] = useState<PendingSend | null>(null)
 
   const [streaming, setStreaming] = useState(false)
   const [streamText, setStreamText] = useState('')
@@ -115,18 +115,18 @@ export default function AdvisorPage() {
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
     if (params.get('tab') === 'memory' || params.get('view') === 'profile') {
-      setProfileOpen(true)
+      setActiveTab('profile')
     }
     void loadWorkbench()
   }, [loadWorkbench])
 
   useEffect(() => {
-    if (messages.length > 0 || streaming) {
+    if (activeTab === 'chat' && (messages.length > 0 || streaming)) {
       const behavior = scrollBehaviorRef.current
       scrollBehaviorRef.current = 'smooth'
       bottomRef.current?.scrollIntoView({ behavior, block: 'end' })
     }
-  }, [messages.length, streamText, streamCards.length, streaming])
+  }, [activeTab, messages.length, streamText, streamCards.length, streaming])
 
   async function openSession(id: string) {
     setError('')
@@ -140,6 +140,7 @@ export default function AdvisorPage() {
       const map: Record<string, ProposalDto> = {}
       for (const p of det.proposals || []) map[p.id] = p
       setProposalsById(map)
+      setActiveTab('chat')
     } catch {
       setError('未能加载该历史对话，请稍后重试。')
     }
@@ -158,6 +159,7 @@ export default function AdvisorPage() {
     setProposalsById({})
     setContext(null)
     setError('')
+    setActiveTab('chat')
   }
 
   function cancelStreaming() {
@@ -171,35 +173,36 @@ export default function AdvisorPage() {
     setStreaming(false)
   }
 
-  async function updateAgentEnabled(next: boolean): Promise<boolean> {
-    if (enablingAgent) return false
+  async function enableAdvisorNow() {
+    if (enablingAgent) return
     setEnablingAgent(true)
     try {
       const res = await fetch(`${API_BASE}/api/agent/settings`, {
         method: 'PUT',
         headers: csrfHeaders,
-        body: JSON.stringify({ agentEnabled: next }),
+        body: JSON.stringify({ agentEnabled: true }),
       })
       if (res.ok) {
-        const d = await res.json().catch(() => ({}))
-        const resolved = Boolean(d.agentEnabled ?? next)
-        setBrief(prev => prev ? { ...prev, agentEnabled: resolved } : prev)
-        return true
+        setBrief(prev => prev ? { ...prev, agentEnabled: true } : prev)
+        notifyAgentEnabledChanged(true)
       }
-      return false
     } finally {
       setEnablingAgent(false)
     }
   }
 
-  async function executeSendMessage(text: string, ctx: ChatContextAttachment | null, clearDraft: boolean) {
+  async function sendMessage(overrideText?: string, overrideCtx?: ChatContextAttachment | null) {
+    const text = (overrideText ?? draft).trim()
     if (!text || streaming) return
+    const ctx = overrideCtx !== undefined ? overrideCtx : context
+    const clearDraft = overrideText === undefined
 
     setError('')
     if (clearDraft) {
       setDraft('')
       if (context) setContext(null)
     }
+    setActiveTab('chat')
     setStreaming(true)
     setStreamText('')
     setStreamTraces([])
@@ -324,34 +327,9 @@ export default function AdvisorPage() {
     }
   }
 
-  function sendMessage(overrideText?: string, overrideCtx?: ChatContextAttachment | null) {
-    const text = (overrideText ?? draft).trim()
-    if (!text || streaming) return
-    const ctx = overrideCtx !== undefined ? overrideCtx : context
-    const clearDraft = overrideText === undefined
-
-    if (brief?.aiConfigured && brief.agentEnabled === false && ctx?.sceneHint !== 'RECOMMEND_JOBS') {
-      setPendingSend({ text, ctx, clearDraft })
-      return
-    }
-    void executeSendMessage(text, ctx, clearDraft)
-  }
-
-  async function confirmEnableAndSend() {
-    if (!pendingSend) return
-    const pending = pendingSend
-    const ok = await updateAgentEnabled(true)
-    setPendingSend(null)
-    if (ok) {
-      void executeSendMessage(pending.text, pending.ctx, pending.clearDraft)
-    } else {
-      setError('未能开启参谋对话，请稍后重试。')
-    }
-  }
-
   const inConversation = messages.length > 0 || streaming
-  const chatReady = Boolean(brief?.aiConfigured && brief?.agentEnabled)
-  const showLocalFreeTag = Boolean(brief && (!brief.aiConfigured || brief.agentEnabled === false))
+  const advisorDisabled = Boolean(brief && brief.agentEnabled === false)
+  const showZeroKeyPill = Boolean(brief && !brief.aiConfigured)
   const activeSessionTitle = brief?.recentSessions?.find(s => s.id === sessionId)?.title || ''
 
   const consoleEl = (
@@ -362,7 +340,7 @@ export default function AdvisorPage() {
         'focus-within:border-primary/50 focus-within:bg-card focus-within:ring-4 focus-within:ring-primary/[0.08] ' +
         (inConversation ? 'p-3' : 'p-3.5 sm:p-4')
       }
-      onSubmit={e => { e.preventDefault(); sendMessage() }}
+      onSubmit={e => { e.preventDefault(); void sendMessage() }}
     >
       {context && (
         <div className="mb-2 flex items-center gap-1.5 px-1">
@@ -387,7 +365,7 @@ export default function AdvisorPage() {
         onKeyDown={e => {
           if (isImeSafeEnter(e) && !e.shiftKey) {
             e.preventDefault()
-            sendMessage()
+            void sendMessage()
           }
         }}
       />
@@ -402,7 +380,7 @@ export default function AdvisorPage() {
             }}
           />
 
-          {brief && !brief.aiConfigured ? (
+          {showZeroKeyPill ? (
             <div className="inline-flex h-8 items-center gap-2 rounded-full border border-border/80 bg-card px-3 text-[11.5px] text-muted-foreground">
               <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
               <span>当前为本机 0-Key 模式</span>
@@ -410,21 +388,11 @@ export default function AdvisorPage() {
                 配置模型 <ArrowUpRight size={11} />
               </Link>
             </div>
-          ) : brief && brief.aiConfigured && brief.agentEnabled === false ? (
-            <button
-              type="button"
-              disabled={enablingAgent}
-              onClick={() => void updateAgentEnabled(true)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-primary/25 bg-primary/[0.07] px-3 text-[11.5px] font-medium text-primary transition-colors hover:bg-primary/[0.13] disabled:opacity-50 cursor-pointer"
-            >
-              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
-              <span>{enablingAgent ? '开启中…' : 'AI 对话已关闭 · 点击启用'}</span>
-            </button>
           ) : brief?.aiConfigured ? (
             <Link
               href="/env-config?tab=ai-policy"
               prefetch={false}
-              title="前往「设置 → AI 策略」管理参谋开关与每日预算"
+              title="前往「设置 → AI 策略」管理参谋总开关与每日 Token 上限"
               className="inline-flex h-8 max-w-[220px] items-center gap-1.5 rounded-full border border-border/80 bg-card px-3 text-[11.5px] text-muted-foreground transition-colors hover:border-primary/35 hover:text-foreground"
             >
               <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
@@ -461,251 +429,288 @@ export default function AdvisorPage() {
   )
 
   return (
-    /* 独立不透明主画布框：彻底隔绝底层背景立绘透底，聚焦纯粹智能体工作台 */
-    <div className="celadon-corners relative mx-auto flex h-full max-w-[1160px] flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
-      {/* 极简内嵌顶栏：开关与 Token 预算已收口至「设置 → AI 策略」，齿轮直达不堆叠弹窗 */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-border/70 px-5">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-            <Sparkles size={15} />
-          </span>
-          {inConversation ? (
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="privacy-mask truncate text-sm font-semibold text-foreground">
-                {activeSessionTitle || '当前对话'}
-              </span>
+    <div className="flex min-h-0 flex-1 flex-col gap-3.5">
+      {/* 全站统一无框通透顶栏 + 悬浮胶囊 Tab（与智联 / 简历中心 / 设置页同源） */}
+      <FloatingTopBar
+        className="shrink-0"
+        left={
+          <>
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary/12 dark:bg-primary/20 text-primary shadow-xs shrink-0">
+              <Sparkles className="h-[18px] w-[18px]" />
+            </div>
+            <div className="flex items-center gap-1.5 min-w-0">
+              <h1 className="text-[17px] font-bold tracking-tight text-slate-900 dark:text-slate-100 leading-tight whitespace-nowrap">
+                择栖参谋
+              </h1>
+              <InfoTip
+                maxWidth={340}
+                content="基于你的本机简历、补充经历与本地岗位库提供挑岗、改简历与面试准备；所有个人资料仅存本机，外发前自动脱敏。如需隐藏本模块或设置每日 Token 预算，可前往「设置 → AI 策略」。"
+              />
+            </div>
+          </>
+        }
+        center={
+          <FloatingTabBar ariaLabel="择栖参谋视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'chat'}
+              onClick={() => setActiveTab('chat')}
+              className={floatingTabButtonClass(activeTab === 'chat', 'primary')}
+            >
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span>参谋对话</span>
+            </button>
+
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'profile'}
+              onClick={() => setActiveTab('profile')}
+              className={floatingTabButtonClass(activeTab === 'profile', 'primary')}
+            >
+              <BookUser className="h-3.5 w-3.5 shrink-0" />
+              <span>我的资料</span>
+              {(brief?.activeMemoryCount ?? 0) > 0 && (
+                <span
+                  className={`rounded-full px-1.5 py-0.2 text-[10.5px] font-bold tabular-nums ${
+                    activeTab === 'profile'
+                      ? 'bg-primary/15 text-primary'
+                      : 'bg-slate-200/70 dark:bg-white/10 text-muted-foreground'
+                  }`}
+                >
+                  {brief!.activeMemoryCount}
+                </span>
+              )}
+            </button>
+          </FloatingTabBar>
+        }
+        right={
+          activeTab === 'chat' ? (
+            <>
+              {inConversation && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={startNewChat}
+                  className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
+                >
+                  <Plus className="h-3.5 w-3.5 text-primary" />
+                  <span>新对话</span>
+                </Button>
+              )}
               <Button
                 type="button"
                 size="sm"
-                variant="ghost"
-                className="h-7 rounded-full px-2.5 text-xs text-primary hover:bg-primary/10"
-                onClick={startNewChat}
+                variant="outline"
+                aria-label="历史对话"
+                onClick={() => setHistoryOpen(true)}
+                className={`h-9 px-3 text-xs gap-1.5 ${FLOATING_SECONDARY_BTN_CLASS}`}
               >
-                <Plus size={13} />新对话
-              </Button>
-            </div>
-          ) : (
-            <span className="text-sm font-semibold tracking-tight text-foreground">
-              择栖参谋
-            </span>
-          )}
-        </div>
-
-        {/* 居中分段切换胶囊 */}
-        <div className="inline-flex items-center rounded-full border border-border/80 bg-muted/50 p-0.5">
-          <button
-            type="button"
-            onClick={() => setProfileOpen(false)}
-            className={`rounded-full px-4 py-1 text-xs font-medium transition-colors cursor-pointer ${
-              !profileOpen ? 'bg-card text-primary shadow-2xs' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            参谋对话
-          </button>
-          <button
-            type="button"
-            onClick={() => setProfileOpen(true)}
-            className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1 text-xs font-medium transition-colors cursor-pointer ${
-              profileOpen ? 'bg-card text-primary shadow-2xs' : 'text-muted-foreground hover:text-foreground'
-            }`}
-          >
-            我的资料
-            {(brief?.activeMemoryCount ?? 0) > 0 && (
-              <span className="rounded-full bg-primary/10 px-1.5 py-0 text-[10px] tabular-nums text-primary">
-                {brief!.activeMemoryCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            aria-label="历史对话"
-            onClick={() => setHistoryOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-background/70 px-3 text-xs font-medium text-foreground/85 transition-colors hover:border-primary/40 hover:text-primary cursor-pointer"
-          >
-            <History size={13} />
-            <span className="hidden sm:inline">历史对话</span>
-            {(brief?.recentSessions?.length ?? 0) > 0 && (
-              <span className="text-[11px] tabular-nums text-muted-foreground">{brief!.recentSessions.length}</span>
-            )}
-          </button>
-
-          <Link
-            href="/env-config?tab=ai-policy"
-            prefetch={false}
-            aria-label="参谋设置"
-            title="前往「设置 → AI 策略」管理参谋开关与每日 Token 上限"
-            className="relative inline-flex h-8 w-8 items-center justify-center rounded-full border border-border/80 bg-background/70 text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
-          >
-            <Settings2 size={15} />
-            <span
-              aria-hidden="true"
-              className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${
-                chatReady ? 'bg-emerald-500' : 'bg-muted-foreground/45'
-              }`}
-            />
-          </Link>
-        </div>
-      </header>
-
-      {/* 主体舞台：高呼吸感居中聚焦 + 轻量单排胶囊 + 垂直动态滚动情报带 */}
-      {!inConversation ? (
-        <div className="min-h-0 flex-1 overflow-y-auto px-5 sm:px-8">
-          {loading && !brief ? (
-            <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
-              正在整理你的求职进展…
-            </div>
-          ) : (
-            <div className="mx-auto flex min-h-full max-w-[740px] flex-col justify-center py-6 pb-8">
-              {/* 1. 呼吸光晕徽章 + 居中问候 + 滚动数字实况胶囊 */}
-              <motion.div
-                initial={reducedMotion ? false : { opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.28, ease: 'easeOut' }}
-                className="mb-6 text-center"
-              >
-                <div className="relative mx-auto mb-3.5 flex h-12 w-12 items-center justify-center">
-                  {!reducedMotion && (
-                    <motion.span
-                      aria-hidden="true"
-                      animate={{ scale: [1, 1.18, 1], opacity: [0.22, 0.45, 0.22] }}
-                      transition={{ duration: 3.8, repeat: Infinity, ease: 'easeInOut' }}
-                      className="absolute inset-0 rounded-2xl bg-primary/20 blur-[6px]"
-                    />
-                  )}
-                  <span className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/25 bg-primary/[0.08] text-primary shadow-2xs">
-                    <Sparkles size={20} />
-                  </span>
-                </div>
-
-                <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[28px]">
-                  {brief?.greeting || '你好'}
-                </h2>
-                <p className="mt-1.5 text-sm text-muted-foreground">
-                  告诉我你想解决的求职问题，我会结合你的简历与本地岗位库给出建议
-                </p>
-
-                {brief && (
-                  <button
-                    type="button"
-                    onClick={() => setProfileOpen(true)}
-                    className="mt-3.5 inline-flex flex-wrap items-center justify-center gap-x-2.5 gap-y-1 rounded-full border border-border/80 bg-muted/40 px-3.5 py-1 text-[11.5px] text-muted-foreground transition-colors hover:border-primary/35 hover:text-foreground cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-1 font-medium text-foreground/85">
-                      <BookUser size={12} className="text-primary" />
-                      本机资料已连通
-                    </span>
-                    <span className="opacity-35">·</span>
-                    <span className="privacy-mask max-w-[180px] truncate">
-                      {brief.activeMasterTitle || (brief.masterCount > 0 ? `${brief.masterCount} 份简历` : '暂未上传简历')}
-                    </span>
-                    <span className="opacity-35">·</span>
-                    <span className="font-medium text-primary">
-                      <RollingNumber value={brief.highScoreJobsCount} /> 个 S/A 待筛
-                    </span>
-                    <span className="opacity-35">·</span>
-                    <span>
-                      <RollingNumber value={brief.activeMemoryCount ?? 0} /> 条记忆
-                    </span>
-                  </button>
+                <History className="h-3.5 w-3.5 text-muted-foreground" />
+                <span>历史对话</span>
+                {(brief?.recentSessions?.length ?? 0) > 0 && (
+                  <span className="text-[11px] tabular-nums text-muted-foreground">{brief!.recentSessions.length}</span>
                 )}
-              </motion.div>
+              </Button>
+            </>
+          ) : (
+            <span className="hidden xl:block h-9 w-[96px]" aria-hidden="true" />
+          )
+        }
+      />
 
-              {error && (
-                <div role="alert" className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
-                  <span>{error}</span>
-                  <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
-                </div>
-              )}
-
-              {/* 2. 核心智能体控制台 */}
-              <motion.div
-                initial={reducedMotion ? false : { opacity: 0, y: 12 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3, delay: 0.05, ease: 'easeOut' }}
-              >
-                {consoleEl}
-              </motion.div>
-
-              {/* 3. 单排轻量技能胶囊（取代原 4 块大卡片，视觉清爽不抢戏） */}
-              <motion.div
-                initial={reducedMotion ? false : { opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                transition={{ duration: 0.3, delay: 0.1, ease: 'easeOut' }}
-                className="mt-4 flex flex-wrap items-center justify-center gap-2"
-              >
-                {SKILL_PILLS.map(skill => {
-                  const Icon = skill.icon
-                  return (
-                    <button
-                      key={skill.label}
-                      type="button"
-                      onClick={() => sendMessage(skill.prompt, { label: skill.label, sceneHint: skill.sceneHint })}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-border/85 bg-muted/30 px-3.5 py-1.5 text-[13px] font-medium text-foreground/85 transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-primary/[0.06] hover:text-primary hover:shadow-xs cursor-pointer"
-                    >
-                      <Icon size={13.5} className="shrink-0 text-primary/80" />
-                      <span>{skill.label}</span>
-                      {skill.localFree && showLocalFreeTag && (
-                        <span className="rounded-full bg-primary/10 px-1.5 py-0.2 text-[10px] font-medium text-primary">
-                          本机免费
-                        </span>
-                      )}
-                    </button>
-                  )
-                })}
-              </motion.div>
-
-              {/* 4. 单行动态滚动求职情报带（自动平滑轮播 24h 新增 / 红线拦截 / 近期面试与待定稿，悬停暂停） */}
-              {brief && (
-                <motion.div
-                  initial={reducedMotion ? false : { opacity: 0 }}
-                  animate={{ opacity: 1 }}
-                  transition={{ duration: 0.35, delay: 0.15 }}
-                >
-                  <AdvisorLiveTicker
-                    brief={brief}
-                    onSendPrompt={(text, ctx) => sendMessage(text, ctx)}
-                    onOpenProfile={() => setProfileOpen(true)}
-                  />
-                </motion.div>
-              )}
-
-              <div className="mt-7 flex items-center justify-center gap-1.5 text-[11px] text-muted-foreground/70">
-                <ShieldCheck size={12} className="text-emerald-600 dark:text-emerald-400" />
-                <span>外发前本地自动脱敏 · 所有简历与对话记录仅留本机</span>
+      {/* ==================== Tab 1：参谋对话（独立不透明大画布框，零背景透底） ==================== */}
+      {activeTab === 'chat' ? (
+        <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm">
+          {advisorDisabled ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-4 px-6 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border bg-muted/50 text-muted-foreground">
+                <Sparkles size={20} />
+              </div>
+              <div className="max-w-md space-y-1.5">
+                <h2 className="text-base font-semibold text-foreground">择栖参谋已在设置中关闭</h2>
+                <p className="text-xs leading-6 text-muted-foreground">
+                  已从左侧导航栏隐藏且不会外发任何模型请求。你可以随时在此重新开启，或切到上方「我的资料」管理本机职业档案。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <Button size="sm" disabled={enablingAgent} onClick={() => void enableAdvisorNow()}>
+                  {enablingAgent ? '开启中…' : '重新开启择栖参谋'}
+                </Button>
+                <Button size="sm" variant="outline" onClick={() => setActiveTab('profile')}>
+                  查看我的资料
+                </Button>
               </div>
             </div>
-          )}
-        </div>
-      ) : (
-        <>
-          {/* 全高对话流 */}
-          <div className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-8 pt-4 pb-4">
-            <div className="mx-auto max-w-3xl space-y-6 pb-8">
-              {messages.map(msg => (
-                <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3'}>
-                  {msg.role === 'user' ? (
-                    <div className="privacy-mask max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-[14px] leading-6 text-foreground">
-                      {msg.content}
+          ) : !inConversation ? (
+            /* 极简 4 层居中主舞台：呼吸问候 → 核心控制台 → 单排轻量技能胶囊 → 不截断短句滚动情报带 */
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 sm:px-8">
+              {loading && !brief ? (
+                <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                  正在整理你的求职进展…
+                </div>
+              ) : (
+                <div className="mx-auto flex min-h-full max-w-[700px] flex-col justify-center py-8">
+                  {/* 层 1：呼吸光晕徽章 + 极简单句问候 */}
+                  <motion.div
+                    initial={reducedMotion ? false : { opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.28, ease: 'easeOut' }}
+                    className="mb-7 text-center"
+                  >
+                    <div className="relative mx-auto mb-3.5 flex h-12 w-12 items-center justify-center">
+                      {!reducedMotion && (
+                        <motion.span
+                          aria-hidden="true"
+                          animate={{ scale: [1, 1.18, 1], opacity: [0.22, 0.45, 0.22] }}
+                          transition={{ duration: 3.8, repeat: Infinity, ease: 'easeInOut' }}
+                          className="absolute inset-0 rounded-2xl bg-primary/20 blur-[6px]"
+                        />
+                      )}
+                      <span className="relative flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/25 bg-primary/[0.08] text-primary shadow-2xs">
+                        <Sparkles size={20} />
+                      </span>
                     </div>
-                  ) : (
-                    <>
+                    <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[26px]">
+                      {brief?.greeting || '你好'}，今天想先解决哪件事？
+                    </h2>
+                  </motion.div>
+
+                  {error && (
+                    <div role="alert" className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+                      <span>{error}</span>
+                      <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
+                    </div>
+                  )}
+
+                  {/* 层 2：核心智能体控制台 */}
+                  <motion.div
+                    initial={reducedMotion ? false : { opacity: 0, y: 12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.3, delay: 0.05, ease: 'easeOut' }}
+                  >
+                    {consoleEl}
+                  </motion.div>
+
+                  {/* 层 3：单排轻量技能胶囊 */}
+                  <motion.div
+                    initial={reducedMotion ? false : { opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.3, delay: 0.1, ease: 'easeOut' }}
+                    className="mt-4 flex flex-wrap items-center justify-center gap-2"
+                  >
+                    {SKILL_PILLS.map(skill => {
+                      const Icon = skill.icon
+                      return (
+                        <button
+                          key={skill.label}
+                          type="button"
+                          onClick={() => void sendMessage(skill.prompt, { label: skill.label, sceneHint: skill.sceneHint })}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-border/85 bg-muted/30 px-3.5 py-1.5 text-[13px] font-medium text-foreground/85 transition-all duration-200 hover:-translate-y-0.5 hover:border-primary/40 hover:bg-primary/[0.06] hover:text-primary hover:shadow-xs cursor-pointer"
+                        >
+                          <Icon size={13.5} className="shrink-0 text-primary/80" />
+                          <span>{skill.label}</span>
+                          {skill.localFree && showZeroKeyPill && (
+                            <span className="rounded-full bg-primary/10 px-1.5 py-0.2 text-[10px] font-medium text-primary">
+                              本机免费
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </motion.div>
+
+                  {/* 层 4：单行短句垂直滚动情报带（永不截断） */}
+                  {brief && (
+                    <motion.div
+                      initial={reducedMotion ? false : { opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      transition={{ duration: 0.35, delay: 0.15 }}
+                    >
+                      <AdvisorLiveTicker
+                        brief={brief}
+                        onSendPrompt={(text, ctx) => void sendMessage(text, ctx)}
+                        onOpenProfile={() => setActiveTab('profile')}
+                      />
+                    </motion.div>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {activeSessionTitle && (
+                <div className="flex shrink-0 items-center justify-between border-b border-border/60 px-5 py-2.5 text-xs text-muted-foreground">
+                  <span className="privacy-mask truncate font-medium text-foreground">{activeSessionTitle}</span>
+                  <span className="shrink-0 tabular-nums">{messages.length} 条消息</span>
+                </div>
+              )}
+
+              {/* 全高对话流 */}
+              <div className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-8 pt-4 pb-4">
+                <div className="mx-auto max-w-3xl space-y-6 pb-8">
+                  {messages.map(msg => (
+                    <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3'}>
+                      {msg.role === 'user' ? (
+                        <div className="privacy-mask max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-[14px] leading-6 text-foreground">
+                          {msg.content}
+                        </div>
+                      ) : (
+                        <>
+                          <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
+                            <Sparkles size={14} />
+                          </span>
+                          <div className="min-w-0 flex-1 space-y-2.5">
+                            <AdvisorStepTimeline traces={msg.traces} />
+                            {msg.content && (
+                              <div className="rounded-2xl border border-border/80 bg-muted/25 px-5 py-4">
+                                <AdvisorMarkdown content={msg.content} />
+                              </div>
+                            )}
+                            <AdvisorCardList
+                              cards={msg.cards}
+                              proposalsById={proposalsById}
+                              onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
+                              onReplyPrompt={(prefix, ctx) => {
+                                setDraft(prefix)
+                                if (ctx) setContext(ctx)
+                                inputRef.current?.focus()
+                              }}
+                              onProposalUpdated={updated => {
+                                setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
+                                void loadWorkbench()
+                              }}
+                            />
+                            {msg.modelUsed && (
+                              <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-muted-foreground/80">
+                                <FileText size={11} />
+                                <span>{msg.modelUsed} · 仅依据本机真实资料生成</span>
+                              </div>
+                            )}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  ))}
+
+                  {streaming && (
+                    <div className="flex items-start gap-3">
                       <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
                         <Sparkles size={14} />
                       </span>
                       <div className="min-w-0 flex-1 space-y-2.5">
-                        <AdvisorStepTimeline traces={msg.traces} />
-                        {msg.content && (
+                        <AdvisorStepTimeline traces={streamTraces} streaming hasStreamText={Boolean(streamText)} />
+                        {streamText && (
                           <div className="rounded-2xl border border-border/80 bg-muted/25 px-5 py-4">
-                            <AdvisorMarkdown content={msg.content} />
+                            <AdvisorMarkdown content={streamText} />
                           </div>
                         )}
                         <AdvisorCardList
-                          cards={msg.cards}
+                          cards={streamCards}
                           proposalsById={proposalsById}
-                          onTailorJob={(promptText, ctx) => sendMessage(promptText, ctx)}
+                          onTailorJob={(promptText, ctx) => void sendMessage(promptText, ctx)}
                           onReplyPrompt={(prefix, ctx) => {
                             setDraft(prefix)
                             if (ctx) setContext(ctx)
@@ -716,71 +721,32 @@ export default function AdvisorPage() {
                             void loadWorkbench()
                           }}
                         />
-                        {msg.modelUsed && (
-                          <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-muted-foreground/80">
-                            <FileText size={11} />
-                            <span>{msg.modelUsed} · 仅依据本机真实资料生成</span>
-                          </div>
-                        )}
                       </div>
-                    </>
+                    </div>
                   )}
+                  <div ref={bottomRef} />
                 </div>
-              ))}
+              </div>
 
-              {streaming && (
-                <div className="flex items-start gap-3">
-                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
-                    <Sparkles size={14} />
-                  </span>
-                  <div className="min-w-0 flex-1 space-y-2.5">
-                    <AdvisorStepTimeline traces={streamTraces} streaming hasStreamText={Boolean(streamText)} />
-                    {streamText && (
-                      <div className="rounded-2xl border border-border/80 bg-muted/25 px-5 py-4">
-                        <AdvisorMarkdown content={streamText} />
-                      </div>
-                    )}
-                    <AdvisorCardList
-                      cards={streamCards}
-                      proposalsById={proposalsById}
-                      onTailorJob={(promptText, ctx) => sendMessage(promptText, ctx)}
-                      onReplyPrompt={(prefix, ctx) => {
-                        setDraft(prefix)
-                        if (ctx) setContext(ctx)
-                        inputRef.current?.focus()
-                      }}
-                      onProposalUpdated={updated => {
-                        setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
-                        void loadWorkbench()
-                      }}
-                    />
-                  </div>
+              {/* 底部悬浮控制台 */}
+              <div className="shrink-0 border-t border-border/60 bg-card px-4 sm:px-8 py-3">
+                <div className="mx-auto max-w-3xl space-y-2">
+                  {error && (
+                    <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+                      <span>{error}</span>
+                      <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
+                    </div>
+                  )}
+                  {consoleEl}
                 </div>
-              )}
-              <div ref={bottomRef} />
-            </div>
-          </div>
-
-          {/* 底部悬浮控制台 */}
-          <div className="shrink-0 border-t border-border/60 bg-card px-4 sm:px-8 py-3">
-            <div className="mx-auto max-w-3xl space-y-2">
-              {error && (
-                <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-amber-500/[0.06] px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
-                  <span>{error}</span>
-                  <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
-                </div>
-              )}
-              {consoleEl}
-            </div>
-          </div>
-        </>
+              </div>
+            </>
+          )}
+        </div>
+      ) : (
+        /* ==================== Tab 2：我的资料（原地切换，不再弹出抽屉） ==================== */
+        <ProfileWorkspace onDataMutated={() => void loadWorkbench()} />
       )}
-
-      <ProfileDrawer
-        open={profileOpen}
-        onClose={() => setProfileOpen(false)}
-        onDataMutated={() => void loadWorkbench()}
-      />
 
       <AdvisorHistoryDrawer
         open={historyOpen}
@@ -790,18 +756,6 @@ export default function AdvisorPage() {
         onSelectSession={id => void openSession(id)}
         onNewChat={startNewChat}
         onDeleteSession={deleteSession}
-      />
-
-      <ConfirmDialog
-        open={Boolean(pendingSend)}
-        title="开启参谋 AI 对话并发送？"
-        description="当前参谋对话处于关闭状态。开启后会调用已配置的模型处理本机脱敏资料并发送本次请求，之后随时可在「设置 → AI 策略」中关闭或调整每日 Token 上限。"
-        confirmLabel="开启并发送"
-        cancelLabel="暂不开启"
-        loading={enablingAgent}
-        loadingLabel="开启中…"
-        onClose={() => setPendingSend(null)}
-        onConfirm={confirmEnableAndSend}
       />
     </div>
   )

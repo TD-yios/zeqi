@@ -1,9 +1,9 @@
 'use client'
 
 import Link from 'next/link'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { AnimatePresence, motion, useReducedMotion } from 'framer-motion'
-import { ArrowUpRight, BriefcaseBusiness, FileEdit, ShieldAlert, Sparkles } from 'lucide-react'
+import { ArrowUpRight, BookUser, BriefcaseBusiness, ShieldAlert, Sparkles } from 'lucide-react'
 import { type ChatContextAttachment, type WorkbenchBrief } from './advisor-types'
 
 /**
@@ -36,8 +36,8 @@ export function RollingNumber({ value, duration = 560 }: { value: number; durati
 
 type TickerItem = {
   id: string
-  kind: 'highlight' | 'risk' | 'progress' | 'brain'
-  text: string
+  kind: 'highlight' | 'highScore' | 'risk' | 'progress' | 'brain'
+  node: ReactNode
   privacyMask?: boolean
   actionLabel: string
   href?: string | null
@@ -45,8 +45,9 @@ type TickerItem = {
 }
 
 /**
- * 单行轻量动态滚动求职情报带：
- * 收纳 24h 新增、红线拦截、近期面试与待定稿进展，垂直平滑轮播，悬停自动暂停，不喧宾夺主。
+ * 单行极简短句滚动情报带：
+ * 每帧严格控制在 15~22 字以内，彻底消灭省略号截断；
+ * 垂直平滑轮播，悬停自动暂停，点击圆点可随时切换。
  */
 export function AdvisorLiveTicker({
   brief,
@@ -63,29 +64,72 @@ export function AdvisorLiveTicker({
 
   const items = useMemo<TickerItem[]>(() => {
     const list: TickerItem[] = []
+    const firstHighlight = brief.highlights?.[0]
 
-    for (let i = 0; i < (brief.highlights?.length ?? 0); i++) {
-      const h = brief.highlights[i]
+    // 1. 优先展示冷启动引导，或精炼版今日动态（绝不拼超长复句）
+    if (firstHighlight?.kind === 'ONBOARDING') {
       list.push({
-        id: `hl-${i}`,
+        id: 'hl-onboarding',
         kind: 'highlight',
-        text: h.detail ? `${h.title} · ${h.detail}` : h.title,
-        actionLabel: h.actionLabel,
-        href: h.actionType === 'CHAT_PROMPT' ? null : (h.href || '/explore'),
-        onAction: h.actionType === 'CHAT_PROMPT' && h.promptText
-          ? () => onSendPrompt(h.promptText!, { label: h.title, sceneHint: 'RECOMMEND_JOBS' })
-          : undefined,
+        node: <>{firstHighlight.title}</>,
+        actionLabel: firstHighlight.actionLabel,
+        href: firstHighlight.href || '/resumes',
+      })
+    } else if (firstHighlight?.actionType === 'CHAT_PROMPT' && firstHighlight.promptText) {
+      list.push({
+        id: 'hl-prompt',
+        kind: 'highlight',
+        node: <>{firstHighlight.title}</>,
+        actionLabel: firstHighlight.actionLabel,
+        onAction: () => onSendPrompt(firstHighlight.promptText!, { label: firstHighlight.title, sceneHint: 'RECOMMEND_JOBS' }),
+      })
+    } else if ((brief.recentJobsCount ?? 0) > 0) {
+      list.push({
+        id: 'pulse-recent',
+        kind: 'highlight',
+        node: <>近 24 小时新发现 <strong className="font-semibold text-foreground"><RollingNumber value={brief.recentJobsCount} /></strong> 个岗位</>,
+        actionLabel: '查看推荐岗位',
+        href: '/explore',
+      })
+    } else if (firstHighlight) {
+      list.push({
+        id: 'hl-0',
+        kind: 'highlight',
+        node: <>{firstHighlight.title}</>,
+        actionLabel: firstHighlight.actionLabel,
+        href: firstHighlight.href || '/explore',
       })
     }
 
+    // 2. 待筛 S/A 优质岗（短句独立一帧）
+    if ((brief.highScoreJobsCount ?? 0) > 0) {
+      list.push({
+        id: 'pulse-sa',
+        kind: 'highScore',
+        node: <>库内有 <strong className="font-semibold text-primary"><RollingNumber value={brief.highScoreJobsCount} /></strong> 个 S/A 待筛优质岗</>,
+        actionLabel: '帮我挑 3 个',
+        onAction: () => onSendPrompt(
+          '帮我从本地岗位库里挑出最值得优先投递的 3 个岗位，结合我的简历说明原因和需要注意的风险。',
+          { label: '帮我挑 3 个优质岗', sceneHint: 'RECOMMEND_JOBS' }
+        ),
+      })
+    }
+
+    // 3. 近期约面与 S/A 深度研判待定稿进展（精炼短句）
     for (let i = 0; i < (brief.recentProgress?.length ?? 0); i++) {
       const p = brief.recentProgress[i]
       const head = p.title ? `${p.company} · ${p.title}` : p.company
+      const tag = p.kind === 'INTERVIEW' ? '待面试' : '待定稿'
       list.push({
         id: `prog-${i}`,
         kind: 'progress',
-        text: `${head} — ${p.summary}`,
         privacyMask: true,
+        node: (
+          <>
+            <span className="mr-1.5 rounded bg-primary/10 px-1.5 py-0.2 text-[10.5px] font-medium text-primary">{tag}</span>
+            <span>{head}</span>
+          </>
+        ),
         actionLabel: p.actionLabel,
         href: p.actionType === 'CHAT_PROMPT' ? null : (p.href || '/resumes'),
         onAction: p.actionType === 'CHAT_PROMPT' && p.promptText
@@ -100,21 +144,27 @@ export function AdvisorLiveTicker({
       })
     }
 
+    // 4. 红线风险拦截统计（短句独立一帧）
     if ((brief.riskJobsCount ?? 0) > 0) {
       list.push({
-        id: 'risk-pulse',
+        id: 'pulse-risk',
         kind: 'risk',
-        text: `已自动识别并标记 ${brief.riskJobsCount} 个红线风险岗位，帮你提前避坑省时间`,
-        actionLabel: '查看岗位库',
+        node: <>已自动标记 <strong className="font-semibold text-foreground"><RollingNumber value={brief.riskJobsCount} /></strong> 个红线风险岗位</>,
+        actionLabel: '前往查看',
         href: '/explore',
       })
     }
 
-    if (list.length === 1 && (brief.trackCount ?? 0) > 0) {
+    // 5. 本机资料连通状态（收进轮播不再占顶部单独一行）
+    if ((brief.masterCount ?? 0) > 0) {
+      const memCount = brief.activeMemoryCount ?? 0
       list.push({
-        id: 'brain-pulse',
+        id: 'pulse-brain',
         kind: 'brain',
-        text: `已连通 ${brief.trackCount} 个求职方向与本机简历，发问时自动结合你的真实经历`,
+        privacyMask: Boolean(brief.activeMasterTitle),
+        node: brief.activeMasterTitle
+          ? <>已连通「{brief.activeMasterTitle}」与 {memCount} 条记忆</>
+          : <>已连通 {brief.masterCount} 份简历与 {memCount} 条长期记忆</>,
         actionLabel: '我的资料',
         onAction: onOpenProfile,
       })
@@ -133,7 +183,7 @@ export function AdvisorLiveTicker({
     if (paused || reduced || items.length <= 1) return
     const timer = window.setInterval(() => {
       setIndex(prev => (prev + 1) % items.length)
-    }, 4600)
+    }, 4500)
     return () => window.clearInterval(timer)
   }, [paused, reduced, items.length])
 
@@ -144,7 +194,7 @@ export function AdvisorLiveTicker({
   const renderIcon = (kind: TickerItem['kind']) => {
     if (kind === 'risk') return <ShieldAlert size={13} className="shrink-0 text-amber-600 dark:text-amber-400" />
     if (kind === 'progress') return <BriefcaseBusiness size={13} className="shrink-0 text-primary" />
-    if (kind === 'brain') return <FileEdit size={13} className="shrink-0 text-primary" />
+    if (kind === 'brain') return <BookUser size={13} className="shrink-0 text-primary" />
     return <Sparkles size={13} className="shrink-0 text-primary" />
   }
 
@@ -154,9 +204,8 @@ export function AdvisorLiveTicker({
       onMouseLeave={() => setPaused(false)}
       onFocusCapture={() => setPaused(true)}
       onBlurCapture={() => setPaused(false)}
-      className="mx-auto mt-5 flex h-10 w-full max-w-[680px] items-center gap-2.5 rounded-full border border-border/75 bg-muted/35 px-3.5 text-xs transition-colors hover:border-primary/35 hover:bg-muted/50"
+      className="mx-auto mt-5 flex h-10 w-full max-w-[560px] items-center gap-2.5 rounded-full border border-border/75 bg-muted/35 px-3.5 text-xs transition-colors hover:border-primary/35 hover:bg-muted/50"
     >
-      {/* 呼吸感实况指示点 */}
       <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
         {!reduced && (
           <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary/50 opacity-75" />
@@ -164,7 +213,6 @@ export function AdvisorLiveTicker({
         <span className="relative inline-flex h-2 w-2 rounded-full bg-primary" />
       </span>
 
-      {/* 垂直平滑滚动的内容槽 */}
       <div className="relative min-w-0 flex-1 overflow-hidden">
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
@@ -177,11 +225,8 @@ export function AdvisorLiveTicker({
           >
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
               {renderIcon(active.kind)}
-              <span
-                className={`truncate text-[12px] text-foreground/85 ${active.privacyMask ? 'privacy-mask' : ''}`}
-                title={active.privacyMask ? undefined : active.text}
-              >
-                {active.text}
+              <span className={`truncate text-[12.5px] text-foreground/85 ${active.privacyMask ? 'privacy-mask' : ''}`}>
+                {active.node}
               </span>
             </div>
 
@@ -208,7 +253,6 @@ export function AdvisorLiveTicker({
         </AnimatePresence>
       </div>
 
-      {/* 多条动态时的轻量圆点切换器 */}
       {items.length > 1 && (
         <div className="flex shrink-0 items-center gap-1 pl-0.5" role="tablist" aria-label="动态情报切换">
           {items.map((item, i) => (

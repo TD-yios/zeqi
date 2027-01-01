@@ -1,8 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import { BookUser, CheckCircle2, RefreshCw, X } from 'lucide-react'
+import { CheckCircle2, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { API_BASE } from '@/lib/api'
@@ -11,7 +10,7 @@ import { DossierPanel } from './DossierPanel'
 import { MemoryPanel } from './MemoryPanel'
 import { ManageMenu, ManagementDrawer, TransferDialog, healthCheckLabels } from './MemoryTools'
 import {
-  type Actions, type Change, type HealthCheck, type ManagePanel, type PromptTone, type Workspace, iconAction,
+  type Actions, type Change, type HealthCheck, type ManagePanel, type PromptTone, type Workspace,
 } from './career'
 
 const base = API_BASE + '/api/career'
@@ -19,14 +18,12 @@ const csrfHeaders = { [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
 type Prompt = { title: string; message: string; change: Change; tone: PromptTone }
 
 /**
- * 参谋右上角「我的资料」抽屉：完整承载职业画像、补充经历、求职偏好与低频管理工具，
- * 平时隐藏不打扰，点击即开，且保留与 ConfirmDialog / 原生 <dialog> / Popover 零层级冲突的滑出结构。
+ * 择栖参谋「我的资料」原地 Tab 工作区（不再使用右侧弹窗抽屉）：
+ * 完整承载职业画像、补充经历、求职偏好与低频管理工具，装在不透明圆角画布框内零背景透底。
  */
-export function ProfileDrawer({
-  open, onClose, onDataMutated,
+export function ProfileWorkspace({
+  onDataMutated,
 }: {
-  open: boolean
-  onClose: () => void
   onDataMutated?: () => void
 }) {
   const [data, setData] = useState<Workspace | null>(null)
@@ -58,22 +55,10 @@ export function ProfileDrawer({
   }, [])
 
   useEffect(() => {
-    if (!open) return
     const req = new AbortController()
     void load(req.signal)
     return () => req.abort()
-  }, [open, load])
-
-  useEffect(() => {
-    if (!open) return
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !e.defaultPrevented && !prompt && !transfer && !document.querySelector('dialog[open], [popover]:popover-open')) {
-        onClose()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [open, onClose, prompt, transfer])
+  }, [load])
 
   useEffect(() => {
     if (!notice) return
@@ -86,7 +71,7 @@ export function ProfileDrawer({
   const observedAt = data?.observedAt ?? ''
 
   useEffect(() => {
-    if (!open || !term || !data) return
+    if (!term || !data) return
     const abort = new AbortController()
     const timer = setTimeout(async () => {
       try {
@@ -104,9 +89,7 @@ export function ProfileDrawer({
       }
     }, 200)
     return () => { clearTimeout(timer); abort.abort() }
-  }, [open, data, revision, observedAt, term])
-
-  if (!open || typeof document === 'undefined') return null
+  }, [data, revision, observedAt, term])
 
   async function save({ path, method = 'POST', body, success }: Change) {
     if (!data || writing.current) return false
@@ -179,44 +162,33 @@ export function ProfileDrawer({
     ask: (title, message, change, tone = 'info') => setPrompt({ title, message, change, tone }),
   }
 
-  return createPortal(
-    <div className="fixed inset-0 z-[60] flex justify-end bg-foreground/25 backdrop-blur-[1px]" onClick={e => { if (e.target === e.currentTarget) onClose() }}>
-      <aside
-        aria-label="我的资料"
-        className="flex h-full w-[min(96vw,880px)] flex-col border-l border-border bg-background shadow-2xl"
-      >
-        <header className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-border bg-card/95 px-6 py-4 backdrop-blur">
-          <div className="flex items-center gap-2.5">
-            <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10 text-primary">
-              <BookUser size={17} />
-            </span>
-            <div>
-              <h2 className="text-base font-semibold text-foreground">我的资料</h2>
-              <p className="text-xs text-muted-foreground">参谋对你的了解、补充经历与个人求职偏好（全部存留本机）</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            {data && (
-              <ManageMenu
-                data={data}
-                busy={busy}
-                activePanel={panel}
-                onSelectPanel={next => {
-                  setPanel(next)
-                  if (next === 'health') setSearchOpen(true)
-                }}
-                onOpenTransfer={kind => { setError(''); setTransfer(kind) }}
-              />
-            )}
-            <button type="button" className={iconAction} aria-label="关闭我的资料" onClick={onClose}>
-              <X size={18} />
-            </button>
-          </div>
-        </header>
+  return (
+    <section
+      aria-label="我的资料"
+      className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border bg-card shadow-sm"
+    >
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border/70 px-6 py-3.5">
+        <p className="text-xs text-muted-foreground">
+          参谋对你的了解、补充经历与个人求职偏好（全部存留本机，外发前自动脱敏）
+        </p>
+        {data && (
+          <ManageMenu
+            data={data}
+            busy={busy}
+            activePanel={panel}
+            onSelectPanel={next => {
+              setPanel(next)
+              if (next === 'health') setSearchOpen(true)
+            }}
+            onOpenTransfer={kind => { setError(''); setTransfer(kind) }}
+          />
+        )}
+      </div>
 
-        <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+      <div className="min-h-0 flex-1 overflow-y-auto bg-muted/20 px-6 py-5">
+        <div className="space-y-5 pb-4">
           {error && (
-            <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-destructive/20 bg-card px-4 py-2.5 text-sm text-rose-700 dark:text-rose-400">
+            <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-destructive/20 bg-destructive/[0.04] px-4 py-2.5 text-sm text-rose-700 dark:text-rose-400">
               <span>{error}</span>
               <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load()}>
                 <RefreshCw size={14} />刷新资料
@@ -225,7 +197,7 @@ export function ProfileDrawer({
           )}
 
           {notice && !error && (
-            <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-card px-4 py-2.5 text-sm text-primary">
+            <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-primary/[0.04] px-4 py-2.5 text-sm text-primary">
               <CheckCircle2 size={16} />
               <span className="privacy-mask tabular-nums">{notice}</span>
             </div>
@@ -260,7 +232,7 @@ export function ProfileDrawer({
             !error && <p className="py-20 text-center text-sm text-muted-foreground">正在读取本机职业资料…</p>
           )}
         </div>
-      </aside>
+      </div>
 
       {actions && transfer && (
         <TransferDialog
@@ -280,7 +252,6 @@ export function ProfileDrawer({
         onClose={() => setPrompt(null)}
         onConfirm={async () => { if (prompt) await save(prompt.change); setPrompt(null) }}
       />
-    </div>,
-    document.body
+    </section>
   )
 }

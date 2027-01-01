@@ -57,6 +57,7 @@ import { createSSEWithBackoff } from '@/lib/sse'
 import { useQueueCenter } from './SingleDeliverProvider'
 import { OFFERS_BADGE_REFRESH_EVENT, type OffersBadgeSummary } from '@/lib/offers-badge'
 import { STARS_CHANGED_EVENT } from '@/lib/explore-search'
+import { AGENT_ENABLED_CHANGED_EVENT } from '@/lib/agent-events'
 import {
   PLATFORM_VISIBILITY_CHANGED_EVENT,
   normalizePlatformId,
@@ -160,6 +161,35 @@ export default function Sidebar({
   const [offersBadge, setOffersBadge] = useState<OffersBadgeSummary | null>(null)
   // 全站跨平台星标关注数量（通过事件实时同步，0 额外轮询）
   const [starredCount, setStarredCount] = useState<number>(0)
+  // 择栖参谋导航入口显隐（默认开启；在「设置 → AI 策略」关闭总开关后即时隐藏，保持侧栏极简）
+  const [advisorEnabled, setAdvisorEnabled] = useState<boolean>(true)
+  useEffect(() => {
+    let cancelled = false
+    const loadAdvisorState = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/api/agent/workbench`, { cache: 'no-store' })
+        if (!res.ok) return
+        const data = await res.json().catch(() => ({}))
+        if (!cancelled && typeof data.agentEnabled === 'boolean') {
+          setAdvisorEnabled(data.agentEnabled)
+        }
+      } catch {
+        // 启动期静默保留默认开启态
+      }
+    }
+    void loadAdvisorState()
+    const onChanged = (ev: Event) => {
+      const custom = ev as CustomEvent<boolean>
+      if (typeof custom.detail === 'boolean') {
+        setAdvisorEnabled(custom.detail)
+      }
+    }
+    window.addEventListener(AGENT_ENABLED_CHANGED_EVENT, onChanged)
+    return () => {
+      cancelled = true
+      window.removeEventListener(AGENT_ENABLED_CHANGED_EVENT, onChanged)
+    }
+  }, [])
   // 招聘平台侧栏显隐状态（默认 7 平台全显，用户可将不常用平台收纳至「已隐藏平台」折叠分组）
   const [hiddenPlatforms, setHiddenPlatforms] = useState<string[]>([])
   const [hiddenGroupExpanded, setHiddenGroupExpanded] = useState(false)
@@ -853,30 +883,32 @@ export default function Sidebar({
             </Link>
           </Tooltip>
 
-          <Tooltip content={collapsed ? '择栖参谋（挑岗、改简历、挖经历与面试准备）' : undefined} side="right" asBlock>
-            <Link
-              href="/assistant"
-              prefetch={false}
-              aria-label={collapsed ? '择栖参谋' : undefined}
-              className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
-              } ${
-                isAdvisorActive
-                  ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
-                  : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
-              }`}
-            >
-              {isAdvisorActive && !collapsed && (
-                <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
-              )}
-              <Sparkles
-                className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
-                  isAdvisorActive ? 'text-primary' : 'text-primary/80 group-hover:text-primary'
+          {advisorEnabled && (
+            <Tooltip content={collapsed ? '择栖参谋（挑岗、改简历、挖经历与面试准备）' : undefined} side="right" asBlock>
+              <Link
+                href="/assistant"
+                prefetch={false}
+                aria-label={collapsed ? '择栖参谋' : undefined}
+                className={`group relative flex items-center rounded-xl transition-all duration-150 ${
+                  collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
+                } ${
+                  isAdvisorActive
+                    ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
+                    : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100/90 dark:hover:bg-white/[0.06] font-medium'
                 }`}
-              />
-              {!collapsed && <span className="truncate text-[13.5px]">择栖参谋</span>}
-            </Link>
-          </Tooltip>
+              >
+                {isAdvisorActive && !collapsed && (
+                  <span className="celadon-nav-bar absolute left-0 top-1/2 -translate-y-1/2 h-5 w-[3px] rounded-r-full bg-primary" />
+                )}
+                <Sparkles
+                  className={`h-[18px] w-[18px] shrink-0 transition-transform group-hover:scale-105 ${
+                    isAdvisorActive ? 'text-primary' : 'text-primary/80 group-hover:text-primary'
+                  }`}
+                />
+                {!collapsed && <span className="truncate text-[13.5px]">择栖参谋</span>}
+              </Link>
+            </Tooltip>
+          )}
 
           <Tooltip content={collapsed ? '市场行情（跨平台聚合大盘）' : undefined} side="right" asBlock>
             <Link

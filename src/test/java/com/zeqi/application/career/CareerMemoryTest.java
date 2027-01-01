@@ -330,7 +330,7 @@ class CareerMemoryTest {
         for(int i=0;i<21;i++) snapshots.restore(store.revision(),backup);
         assertEquals(21,snapshots.list().size());
         assertTrue(snapshots.list().stream().anyMatch(s -> s.id().equals(backup)));
-        assertEquals(0,store.db.queryForObject("SELECT agent_enabled FROM agent_user_state",Integer.class));
+        assertEquals(1,store.db.queryForObject("SELECT agent_enabled FROM agent_user_state",Integer.class));
     }
 
     @Test void localAccessAndWriteHeaderProtectCareerRoutes() throws Exception {

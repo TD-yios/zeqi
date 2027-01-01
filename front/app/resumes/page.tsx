@@ -2,6 +2,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react'
 import { createPortal } from 'react-dom'
+import Link from 'next/link'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -2839,6 +2840,19 @@ export default function ResumesCenterPage() {
                                         <Sparkles className="h-3.5 w-3.5 text-primary/80" />
                                         回填求职意向
                                       </button>
+                                      <Link
+                                        href="/assistant?view=profile"
+                                        prefetch={false}
+                                        role="menuitem"
+                                        onClick={() => setMasterMoreMenuOpen(false)}
+                                        className="w-full flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-xs text-foreground hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+                                      >
+                                        <span className="flex items-center gap-2">
+                                          <UserRound className="h-3.5 w-3.5 text-muted-foreground" />
+                                          我的职业资料
+                                        </span>
+                                        <ExternalLink className="h-3 w-3 text-muted-foreground" />
+                                      </Link>
                                     </>
                                   )}
 

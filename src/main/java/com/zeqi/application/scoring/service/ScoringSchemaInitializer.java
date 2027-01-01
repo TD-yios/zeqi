@@ -84,7 +84,7 @@ public class ScoringSchemaInitializer {
             ensureGxrcTables(stmt);
             ensureExploreAndStarTables(stmt);
             ensureAiRoutingTables(stmt);
-            ensureCareerTables(stmt);
+            ensureCareerTables(conn, stmt);
         } catch (SQLException e) {
             throw new IllegalStateException("初始化评分与观测数据库表失败", e);
         }
@@ -825,7 +825,7 @@ public class ScoringSchemaInitializer {
         ensureResumeTailorDismissalTable(stmt);
     }
 
-    private void ensureCareerTables(Statement stmt) throws SQLException {
+    private void ensureCareerTables(Connection conn, Statement stmt) throws SQLException {
         stmt.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS user_career_dossier (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, version_no INTEGER NOT NULL UNIQUE,
@@ -875,7 +875,7 @@ public class ScoringSchemaInitializer {
         stmt.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS agent_user_state (
                     id INTEGER PRIMARY KEY CHECK(id=1), revision INTEGER NOT NULL DEFAULT 0,
-                    agent_enabled INTEGER NOT NULL DEFAULT 0, display_name TEXT NOT NULL DEFAULT '择栖参谋',
+                    agent_enabled INTEGER NOT NULL DEFAULT 1, display_name TEXT NOT NULL DEFAULT '择栖参谋',
                     show_edge_trigger INTEGER NOT NULL DEFAULT 1, autonomy_mode TEXT NOT NULL DEFAULT 'CONSERVATIVE',
                     daily_token_budget INTEGER NOT NULL DEFAULT 200000, allow_local_notes_raw INTEGER NOT NULL DEFAULT 0,
                     memory_tier TEXT NOT NULL DEFAULT 'STANDARD', memory_review_mode TEXT NOT NULL DEFAULT 'AUTO_TAGGED',
@@ -884,7 +884,29 @@ public class ScoringSchemaInitializer {
                     quiet_hours_json TEXT, last_brief_at TEXT, last_consolidation_at TEXT, updated_at TEXT NOT NULL
                 )
                 """);
-        stmt.executeUpdate("INSERT OR IGNORE INTO agent_user_state(id,updated_at) VALUES(1,datetime('now','localtime'))");
+        stmt.executeUpdate("INSERT OR IGNORE INTO agent_user_state(id,agent_enabled,updated_at) VALUES(1,1,datetime('now','localtime'))");
+        // v1.3.0 一次性升级迁移：早期内测建库默认写入了 agent_enabled=0，现改为默认开启且用户关闭即隐藏导航，仅执行一次不覆盖后续手动关闭
+        boolean hasConfigTable = false;
+        try (ResultSet rs = stmt.executeQuery("SELECT 1 FROM sqlite_master WHERE type='table' AND name='config'")) {
+            hasConfigTable = rs.next();
+        } catch (SQLException ignore) {}
+        if (hasConfigTable) {
+            String migrated = null;
+            try (ResultSet rs = stmt.executeQuery("SELECT config_value FROM config WHERE config_key='AGENT_DEFAULT_ON_V130_MIGRATED'")) {
+                if (rs.next()) migrated = rs.getString(1);
+            } catch (SQLException ignore) {}
+            if (!"1".equals(migrated)) {
+                stmt.executeUpdate("UPDATE agent_user_state SET agent_enabled=1, updated_at=datetime('now','localtime') WHERE id=1");
+                String nowIso = java.time.LocalDateTime.now().toString();
+                try (java.sql.PreparedStatement ps = conn.prepareStatement(
+                        "INSERT OR REPLACE INTO config (config_key, config_value, config_type, category, description, created_at, updated_at) " +
+                        "VALUES ('AGENT_DEFAULT_ON_V130_MIGRATED', '1', 'string', 'custom', '择栖参谋默认开启一次性迁移标记', ?, ?)")) {
+                    ps.setString(1, nowIso);
+                    ps.setString(2, nowIso);
+                    ps.executeUpdate();
+                } catch (SQLException ignore) {}
+            }
+        }
         stmt.executeUpdate("""
                 CREATE TABLE IF NOT EXISTS agent_chat_session (
                     id TEXT PRIMARY KEY,

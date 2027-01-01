@@ -11,6 +11,7 @@ import { Switch } from '@/components/ui/switch'
 import { InfoTip } from '@/components/ui/tooltip'
 import { API_BASE } from '@/lib/api'
 import { AUTH_CSRF_HEADER, AUTH_CSRF_VALUE } from '@/lib/auth'
+import { notifyAgentEnabledChanged } from '@/lib/agent-events'
 
 const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
 const BUDGET_PRESETS = [
@@ -76,7 +77,8 @@ export default function AgentSettingsCard() {
       const data = await res.json().catch(() => ({}))
       const resolved = Boolean(data.agentEnabled ?? next)
       setAgentEnabled(resolved)
-      setFeedback({ ok: true, text: resolved ? '已开启择栖参谋 AI 对话' : '已关闭择栖参谋 AI 对话（仍可使用本机挑岗与资料库）' })
+      notifyAgentEnabledChanged(resolved)
+      setFeedback({ ok: true, text: resolved ? '已开启择栖参谋，左侧导航栏入口已恢复' : '已关闭择栖参谋，已从左侧导航栏隐藏且绝不外发模型请求' })
     } catch {
       setFeedback({ ok: false, text: '保存参谋对话开关失败，请稍后重试。' })
     } finally {
@@ -119,7 +121,7 @@ export default function AgentSettingsCard() {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <CardTitle className="flex flex-wrap items-center gap-2 text-base">
             <Sparkles className="h-4 w-4 shrink-0 text-primary" />
-            <span>择栖参谋 · 智能体控制与每日预算</span>
+            <span>择栖参谋 · 智能体总开关与每日预算</span>
             {aiConfigured && activeModelName && (
               <span className="rounded-full bg-muted px-2.5 py-0.5 text-xs font-normal text-muted-foreground">
                 当前模型：{activeModelName}
@@ -127,13 +129,13 @@ export default function AgentSettingsCard() {
             )}
             <InfoTip
               maxWidth={340}
-              content="统一控制「择栖参谋」是否允许调用外部大模型及每日 Token 消耗硬上限。关闭开关后绝不外发模型请求，本机 0-Key 挑岗、简历与我的资料均不受影响。"
+              content="控制是否在左侧导航栏展示并启用「择栖参谋」，同时管理每日 Token 消耗硬上限。关闭后自动从侧栏隐藏且绝不外发模型请求，你的简历与职业资料仍保留本机。"
             />
           </CardTitle>
 
           <div className="flex shrink-0 items-center gap-2.5">
             <span className={`text-xs font-medium ${agentEnabled ? 'text-primary' : 'text-muted-foreground'}`}>
-              {agentEnabled ? '参谋 AI 对话已开启' : '参谋 AI 对话已关闭'}
+              {agentEnabled ? '择栖参谋已开启' : '择栖参谋已关闭（侧栏隐藏）'}
             </span>
             <Switch
               checked={agentEnabled}
@@ -148,15 +150,26 @@ export default function AgentSettingsCard() {
       <CardContent className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border/75 bg-muted/35 px-3.5 py-2.5 text-xs leading-5 text-muted-foreground">
           <span>
-            关闭时仅使用本机规则（零外发、零消耗）；开启后在「择栖参谋」发问才会按需消耗模型额度。
+            关闭后将从左侧导航栏隐藏「择栖参谋」且绝不外发模型请求；开启后仅在你主动发问时按需消耗额度。
           </span>
-          <Link
-            href="/assistant"
-            prefetch={false}
-            className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
-          >
-            前往择栖参谋 <ArrowUpRight className="h-3.5 w-3.5" />
-          </Link>
+          <div className="flex shrink-0 items-center gap-3">
+            {agentEnabled && (
+              <Link
+                href="/assistant"
+                prefetch={false}
+                className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline"
+              >
+                前往择栖参谋 <ArrowUpRight className="h-3.5 w-3.5" />
+              </Link>
+            )}
+            <Link
+              href="/assistant?view=profile"
+              prefetch={false}
+              className="inline-flex shrink-0 items-center gap-1 font-medium text-muted-foreground hover:text-primary hover:underline"
+            >
+              管理我的资料 <ArrowUpRight className="h-3.5 w-3.5" />
+            </Link>
+          </div>
         </div>
 
         <div className="space-y-2.5">
