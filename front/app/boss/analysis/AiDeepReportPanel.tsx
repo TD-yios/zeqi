@@ -179,6 +179,9 @@ export type ResumeKeywordAlignment = {
 }
 
 export type ResumeTailorPack = {
+  savedResumeId?: number
+  updatedAt?: string
+  pending?: boolean
   generatedAt?: string
   sourceAnalyzedAt?: string
   sourceScoringRevision?: number | null

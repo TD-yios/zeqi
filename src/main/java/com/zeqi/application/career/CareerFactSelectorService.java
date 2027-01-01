@@ -23,8 +23,16 @@ public class CareerFactSelectorService {
     List<Master> masters() {
         return store.db.query("""
                 SELECT id,title,updated_at FROM user_resume
-                WHERE coalesce(resume_kind,'MASTER')='MASTER' ORDER BY updated_at DESC,id DESC
+                WHERE coalesce(resume_kind,'MASTER')='MASTER' AND coalesce(generated_origin,'')<>'AI_OPTIMIZED'
+                ORDER BY updated_at DESC,id DESC
                 """, (r, i) -> new Master(r.getLong(1), r.getString(2), r.getString(3)));
+    }
+
+    boolean canExtract(long id) {
+        return store.db.queryForObject("""
+                SELECT count(*) FROM user_resume WHERE id=? AND coalesce(resume_kind,'MASTER')='MASTER'
+                AND coalesce(generated_origin,'')<>'AI_OPTIMIZED'
+                """, Integer.class, id) == 1;
     }
 
     Source source(long id) {
@@ -57,6 +65,10 @@ public class CareerFactSelectorService {
     }
 
     // 精确检查所属经历和证据，两者之间出现新标题即结束匹配。
+    public boolean hasSourceEvidence(long id, String anchor, String snippet) {
+        return containsEvidence(source(id), anchor, snippet);
+    }
+
     static boolean containsEvidence(Source source, String anchor, String snippet) {
         if (source == null) return false;
         String text = normalizeLines(source.text());

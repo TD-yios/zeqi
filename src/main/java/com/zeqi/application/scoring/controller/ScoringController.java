@@ -1692,11 +1692,15 @@ public class ScoringController {
             boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
             Long resumeId = body != null && body.get("resumeId") instanceof Number n ? n.longValue() : null;
             Long trackId = body != null && body.get("trackId") instanceof Number n && n.longValue() > 0 ? n.longValue() : null;
-            ResumeTailorPackDto pack = aiDeepAnalysisService.generateResumeTailorForJob(platform, id, force, resumeId, trackId);
+            var expected = UserResumeService.parseExpectedVersion(body==null ? null : body.get("expectedUpdatedAt"));
+            ResumeTailorPackDto pack = aiDeepAnalysisService.generateResumeTailorForJob(platform,id,force,resumeId,trackId,
+                    expected,true);
             resp.put("success", true);
             resp.put("resumeTailor", pack);
-            resp.put("message", "已生成简历微调草稿，投递前请对照原简历复核");
+            resp.put("message", "已生成候选稿，请到简历中心核对采纳");
             return ResponseEntity.ok(resp);
+        } catch (com.zeqi.application.scoring.service.ResumeVersionConflictException e) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "code", "TAILOR_VERSION_CONFLICT", "message", e.getMessage()));
         } catch (IllegalArgumentException | IllegalStateException e) {
             resp.put("success", false);
             resp.put("message", e.getMessage());

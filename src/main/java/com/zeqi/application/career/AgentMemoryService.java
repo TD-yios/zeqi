@@ -50,6 +50,8 @@ public class AgentMemoryService {
     }
 
     /** 仅供已获得用户确认的追问流程调用，外部保存请求不能自行指定来源或确认态。 */
+    public long workspaceRevision() { return store.revision(); }
+
     public Entry saveConfirmedAnswer(long rev, EntryInput input) {
         if (input.category() != Category.CAREER_FACT) throw new IllegalArgumentException("请选择职业经历素材");
         return store.write(rev, () -> selector.requireEntry(persist(null, input, Origin.QA_CONFIRMED, "ACTIVE")));
@@ -166,6 +168,7 @@ public class AgentMemoryService {
 
     public int extract(long rev, long masterId) {
         return store.write(rev, () -> {
+            if (!selector.canExtract(masterId)) throw new IllegalArgumentException("优化稿另存的母版不自动提炼事实，请从原始简历整理或手动确认经历");
             Source source = selector.requireSource(masterId);
             return propose(source, parser.parse(source.text(), false).draft());
         });
@@ -173,6 +176,7 @@ public class AgentMemoryService {
 
     /** 上传已完成后只读取本机解析的原文片段，绝不将 AI 改写内容直接升级为事实。 */
     public void onMasterParsed(long masterId, ParsedResumeDraftDto draft) {
+        if (!selector.canExtract(masterId)) return;
         store.write(null, () -> propose(selector.requireSource(masterId), draft));
     }
 

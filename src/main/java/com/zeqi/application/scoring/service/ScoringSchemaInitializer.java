@@ -792,6 +792,33 @@ public class ScoringSchemaInitializer {
                 CREATE INDEX IF NOT EXISTS idx_user_resume_kind_job_track
                 ON user_resume (resume_kind, target_platform, target_job_id, target_track_id)
                 """);
+        addColumnIfMissing(stmt, cols, "user_resume", "pending_candidate_json", "TEXT");
+        addColumnIfMissing(stmt, cols, "user_resume", "previous_accepted_snapshot_json", "TEXT");
+        addColumnIfMissing(stmt, cols, "user_resume", "has_accepted", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, cols, "user_resume", "is_default_for_job", "INTEGER NOT NULL DEFAULT 1");
+        addColumnIfMissing(stmt, cols, "user_resume", "copy_of_resume_id", "INTEGER");
+        addColumnIfMissing(stmt, cols, "user_resume", "generated_origin", "TEXT");
+        addColumnIfMissing(stmt, cols, "user_resume", "tailor_mode", "TEXT");
+        // 保留旧版同岗多份记录，仅将最近修改的一份设为默认。
+        stmt.executeUpdate("""
+                UPDATE user_resume SET is_default_for_job=0 WHERE id IN (
+                    SELECT id FROM (
+                        SELECT id,row_number() OVER (
+                            PARTITION BY lower(coalesce(target_platform,'boss')),target_job_id,coalesce(target_track_id,0)
+                            ORDER BY updated_at DESC,id DESC) AS rn
+                        FROM user_resume WHERE resume_kind='TAILORED' AND target_job_id>0 AND is_default_for_job=1
+                    ) WHERE rn>1)
+                """);
+        stmt.executeUpdate("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uk_resume_default_for_job
+                ON user_resume(lower(coalesce(target_platform,'boss')),target_job_id,coalesce(target_track_id,0))
+                WHERE resume_kind='TAILORED' AND target_job_id>0 AND is_default_for_job=1
+                """);
+        stmt.executeUpdate("""
+                CREATE UNIQUE INDEX IF NOT EXISTS uk_resume_direction_draft
+                ON user_resume(tailor_mode,parent_resume_id,coalesce(target_track_id,0))
+                WHERE resume_kind='TAILORED' AND tailor_mode IN ('GENERAL','TRACK') AND is_default_for_job=1
+                """);
         ensureResumeTailorDismissalTable(stmt);
     }
 

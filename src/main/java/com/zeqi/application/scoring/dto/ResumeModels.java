@@ -143,6 +143,15 @@ public final class ResumeModels {
         private String targetJobStatusLabel;  // 待投递 | 已投递 | 沟通中 | 已约面 | 面试中 | Offer | 已淘汰 | 岗已停招 | 外部 JD
         private boolean targetJobClosed;
         private boolean hasTailorReport;
+        private boolean hasPendingCandidate;
+        private boolean hasAccepted;
+        private boolean defaultForJob;
+        private boolean canRollback;
+        private Long copyOfResumeId;
+        private String generatedOrigin;
+        private String tailorMode;
+        // 仅详情填充。列表和投递选择器不传草稿正文。
+        private ResumeTailorWorkbenchDto pendingCandidate;
         private boolean tailorStale;
         private int rewriteCount;
         private LocalDateTime createdAt;
@@ -160,6 +169,7 @@ public final class ResumeModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class UpdateResumeContentRequest {
+        private LocalDateTime expectedUpdatedAt;
         private String title;
         private String summaryText;
         private List<String> roleTags;
@@ -191,6 +201,13 @@ public final class ResumeModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class TailorResumeRequest {
+        private String mode;
+        private Long workspaceId;
+        private LocalDateTime expectedUpdatedAt;
+        private boolean fromMaster;
+        private boolean expectNew;
+        private String questionId;
+        private String answer;
         private String platform;
         private Long jobId;
         private Long trackId;
@@ -208,10 +225,27 @@ public final class ResumeModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class ResumeTailorWorkbenchDto {
+        private String mode;
+        private String baseMarkdown;
+        private String customJdText;
+        private String generationMode;
+        private String changeSummary;
+        private int protectedExperiences;
+        private Long careerRevision;
+        private LocalDateTime sourceAnalyzedAt;
+        private Long sourceScoringRevision;
+        private boolean explicitSourceResume;
+        @Builder.Default private List<String> usedFactIds = new ArrayList<>();
+        @Builder.Default private List<String> conflictFactIds = new ArrayList<>();
+        @Builder.Default private List<FollowUpQuestion> followUpQuestions = new ArrayList<>();
+        @Builder.Default private List<ResumeChange> changes = new ArrayList<>();
         private Long savedResumeId;
         private Long sourceResumeId;
         private String sourceResumeTitle;
         private LocalDateTime sourceResumeUpdatedAt;
+        // 选择优化母版时，工作区归属与提供事实的原始母版不同。
+        private Long evidenceResumeId;
+        private LocalDateTime evidenceResumeUpdatedAt;
         /** 调用 AI 生成前记录的同岗已有定制版更新时间，用于落库及重试保存的并发乐观锁防覆盖 */
         @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
         private LocalDateTime expectedTailoredUpdatedAt;
@@ -264,15 +298,12 @@ public final class ResumeModels {
         private boolean autoRenderImage;
         private Long overwriteResumeId;
         private ResumeTailorWorkbenchDto tailorReport;
-        /** 可选乐观锁版本：非空时在写事务内校验已有定制档案 updatedAt，版本变化时拒绝覆盖 */
-        @com.fasterxml.jackson.annotation.JsonIgnore
         private LocalDateTime expectedUpdatedAt;
+        @com.fasterxml.jackson.annotation.JsonIgnore
+        private Runnable beforeCandidateWrite;
         /** 为 true 时若写事务内已存在同岗同方向定制档案则拒绝写入，防新建并发覆盖 */
         @com.fasterxml.jackson.annotation.JsonIgnore
         private boolean rejectIfExisting;
-        /** 为 true 时更新已有定制档案保留未显式传入的自定义 roleTags、draft 画像及手动编辑标记 */
-        @com.fasterxml.jackson.annotation.JsonIgnore
-        private boolean preserveExistingMetadata;
         /** 为 true 时允许保存空白正文（仅用于增量合并时尊重用户手动清空的正文） */
         @com.fasterxml.jackson.annotation.JsonIgnore
         private boolean allowBlankMarkdown;
@@ -309,6 +340,7 @@ public final class ResumeModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class RenderMarkdownImageRequest {
+        private LocalDateTime expectedUpdatedAt;
         private LocalContactHeaderDto contactHeader;
     }
 
@@ -320,6 +352,7 @@ public final class ResumeModels {
     @NoArgsConstructor
     @AllArgsConstructor
     public static class ComposeTailoredMarkdownRequest {
+        private LocalDateTime expectedUpdatedAt;
         /** 可选：仅采纳的改写建议下标列表（为空时默认综合全部改写建议） */
         private List<Integer> adoptedIndexes;
         /** 可选：用户额外交代的成稿侧重说明 */
@@ -498,4 +531,10 @@ public final class ResumeModels {
         @Builder.Default
         private List<AdvantageVersionDto> versions = new ArrayList<>();
     }
+
+    public record FollowUpQuestion(String id, String question, String reason, String sourceId,
+                                   String experienceAnchor, String originalSnippet, String answer, String savedFactId) {}
+    public record ResumeChange(String sourceId, String before, String after, String rationale, List<String> evidenceIds) {}
+    public record VersionAction(LocalDateTime expectedUpdatedAt, String markdown, String greeting, String title,
+                                String questionId, String reuseScope, Long trackId, Long careerRevision) {}
 }

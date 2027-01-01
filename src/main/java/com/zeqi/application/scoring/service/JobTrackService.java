@@ -526,7 +526,7 @@ public class JobTrackService {
             seed.setActiveResumeId(boundResumeId);
             if (req.isApplyResumeDraft() && userResumeService != null) {
                 try {
-                    UserResumeService.ResumeDetailResult detail = userResumeService.getResumeDetail(boundResumeId);
+                    UserResumeService.ResumeDetailResult detail = userResumeService.evidenceForScoring(boundResumeId);
                     ParsedResumeDraftDto draft = detail.draft();
                     if (draft != null) {
                         if (draft.getCoreSkills() != null && !draft.getCoreSkills().isEmpty()) {
@@ -757,6 +757,10 @@ public class JobTrackService {
         try {
             UserResumeService.ResumeDetailResult detail = userResumeService.getResumeDetail(resumeId);
             if (detail == null) return new ResumeDerivedText("", "");
+            if ("AI_OPTIMIZED".equals(detail.resume().getGeneratedOrigin())) {
+                var source = userResumeService.readAiResumeSource(resumeId);
+                return new ResumeDerivedText(source==null ? "" : source.text(),"");
+            }
             String md = detail.draft() != null
                     && detail.draft().getStructuredMarkdown() != null
                     && !detail.draft().getStructuredMarkdown().isBlank()
@@ -2279,8 +2283,8 @@ public class JobTrackService {
         if (resumeId == null || resumeId <= 0) return null;
         if (userResumeMapper == null) return resumeId;
         UserResumeEntity entity = userResumeMapper.selectById(resumeId);
-        if (entity == null) {
-            throw new IllegalArgumentException("所选简历母版不存在，请刷新后重选");
+        if (entity == null || "TAILORED".equals(entity.getResumeKind())) {
+            throw new IllegalArgumentException("请选择有效的简历母版");
         }
         return entity.getId();
     }
@@ -2508,7 +2512,7 @@ public class JobTrackService {
         if (targetResumeId == null) {
             throw new IllegalArgumentException("请先上传本地简历或从平台同步在线简历");
         }
-        UserResumeService.ResumeDetailResult resumeDetail = userResumeService.getResumeDetail(targetResumeId);
+        UserResumeService.ResumeDetailResult resumeDetail = userResumeService.evidenceForScoring(targetResumeId);
         if (resumeDetail == null || resumeDetail.resume() == null
                 || "TAILORED".equalsIgnoreCase(resumeDetail.resume().getResumeKind())) {
             throw new IllegalArgumentException("未找到指定的母版简历");
