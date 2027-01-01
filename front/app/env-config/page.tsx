@@ -28,6 +28,7 @@ import { InfoTip } from '@/components/ui/tooltip'
 import { FloatingTabBar, FloatingTopBar, floatingTabButtonClass } from '@/app/components/FloatingTopBar'
 import { AiAdvisorPromptSettingsCard } from '@/app/boss/analysis/AiAdvisorPromptSettings'
 import AiModelPoolPanel from './components/AiModelPoolPanel'
+import AgentSettingsCard from './components/AgentSettingsCard'
 import AiAdvisorPolicyCard from './components/AiAdvisorPolicyCard'
 import CollectionSafetyPanel from './components/CollectionSafetyPanel'
 import McpServerCard from './components/McpServerCard'
@@ -443,6 +444,9 @@ export default function EnvConfig() {
       {/* ==================== Tab 2：AI 策略与提示词 ==================== */}
       {activeTab === 'ai-policy' && (
         <div className="space-y-5">
+          {/* 0. 择栖参谋开关与每日 Token 预算（统一收口至 AI 策略，不与对话页重复） */}
+          <AgentSettingsCard />
+
           {/* 1. AI 深度分析策略（全平台共享，即改即存） */}
           <AiAdvisorPolicyCard onOpenCollectionTab={() => setActiveTab('collection')} />
 

@@ -298,9 +298,12 @@ describe('Workbench regressions in the embedded frontend', {
       }
     })
     const main = page.getByRole('main')
-    await main.getByText('今日新增 8 个符合求职方向的岗位').waitFor()
+    await main.getByText(/今日新增 8 个符合求职方向的岗位/).waitFor()
     await main.getByText(/当前为本机 0-Key 模式/).waitFor()
-    await main.getByText('青禾零售 · 电商运营主管').waitFor()
+    // 动态滚动情报带支持切换查看近期求职进展，并切回焦点条触发流式对话
+    await main.getByRole('tab', { name: '切换到第 2 条动态' }).click()
+    await main.getByText(/青禾零售 · 电商运营主管/).waitFor()
+    await main.getByRole('tab', { name: '切换到第 1 条动态' }).click()
     // 点击快捷焦点按钮触发流式对话并渲染三类内联卡片
     await main.getByRole('button', { name: /帮我挑出最值得投的 3 个/ }).click()
     await main.getByText('筛选出的本地候选岗位').waitFor()
@@ -1314,13 +1317,33 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(settingsPayloads.length, 0)
     assert.equal(streamCalls, 0)
 
-    // 独立参谋设置弹层使用标准 Switch 组件
-    await main.getByRole('button', { name: '参谋设置', exact: true }).click()
-    const sw = main.getByRole('switch', { name: '参谋 AI 对话开关' })
+    // 方案 B1：参谋页齿轮直达「设置 → AI 策略」，参谋开关与每日 Token 预算统一在设置页管理
+    const settingsLink = main.getByRole('link', { name: '参谋设置', exact: true })
+    assert.equal(await settingsLink.getAttribute('href'), '/env-config?tab=ai-policy')
+
+    const settingsPage = await openPage(t, '/env-config?tab=ai-policy', (path, req) => {
+      if (path === '/api/agent/workbench') return brief
+      if (path === '/api/agent/settings' && req.method() === 'PUT') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        const body = req.postDataJSON()
+        settingsPayloads.push(body)
+        if (typeof body.agentEnabled === 'boolean') brief.agentEnabled = body.agentEnabled
+        if (typeof body.dailyTokenBudget === 'number') brief.dailyTokenBudget = body.dailyTokenBudget
+        return { agentEnabled: brief.agentEnabled, dailyTokenBudget: brief.dailyTokenBudget }
+      }
+      if (path === '/api/ai/config') return { success: true, data: { introduce: '', prompt: '' } }
+      if (path === '/api/boss/config') return { success: true, config: { enableAi: 0 } }
+      if (path === '/api/ai/routing/overview') return { success: true, anyConfigured: true }
+      if (path === '/api/scoring/analysis/policy') return { success: true, configured: true, policy: { autoEnabled: false, dailyLimit: 10, concurrency: 2 } }
+    })
+    const sw = settingsPage.getByRole('switch', { name: '参谋 AI 对话开关' })
+    await sw.waitFor()
     assert.equal(await sw.getAttribute('aria-checked'), 'false')
     await sw.click()
-    assert.equal(settingsPayloads.length, 1)
+    await settingsPage.getByRole('button', { name: '10 万', exact: true }).click()
+    assert.equal(settingsPayloads.length, 2)
     assert.equal(settingsPayloads[0].agentEnabled, true)
+    assert.equal(settingsPayloads[1].dailyTokenBudget, 100000)
 
     // 控制台「关联」挂载本地岗位后插入上下文胶囊，并在回复时渲染 Markdown 加粗而非裸露 **
     const ctxPage = await openPage(t, '/assistant', (path) => {
