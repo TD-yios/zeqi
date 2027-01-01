@@ -624,7 +624,7 @@ export default function Sidebar({
       {/* 1. 极简品牌头 + GitHub 源码入口 + 在线状态胶囊 + 一键折叠 */}
       <div
         className={`shrink-0 border-b border-slate-200/75 dark:border-white/10 ${
-          collapsed ? 'flex flex-col items-center gap-2 px-2 py-3.5' : 'px-3.5 py-3.5'
+          collapsed ? 'flex flex-col items-center gap-2 px-2 py-2.5' : 'px-3.5 py-2.5'
         }`}
       >
         {collapsed ? (
@@ -794,15 +794,15 @@ export default function Sidebar({
           </div>
         )}
 
-        <nav className="relative z-10 h-full overflow-y-auto">
-          <div className={`relative ${collapsed ? 'px-2 py-2.5' : 'px-3 pt-2.5 pb-6'}`}>
+        <nav className="sidebar-scroll relative z-10 h-full overflow-y-auto">
+          <div className={`relative ${collapsed ? 'px-2 py-2' : 'px-3 py-2'}`}>
             {!collapsed && (
               <>
                 <div aria-hidden="true" className="celadon-only sidebar-nav-backdrop" />
                 <div aria-hidden="true" className="whale-only sidebar-whale-backdrop" />
               </>
             )}
-            <div className="relative z-10 space-y-2.5">
+            <div className="relative z-10 space-y-2">
         {/* 总览主页、市场行情（查）与面试 Offer 决策（研） */}
         <div className="space-y-0.5">
           <Tooltip content={collapsed ? '总览主页' : undefined} side="right" asBlock>
@@ -811,7 +811,7 @@ export default function Sidebar({
               prefetch={false}
               aria-label={collapsed ? '总览主页' : undefined}
               className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
               } ${
                 isHomeActive
                   ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
@@ -836,7 +836,7 @@ export default function Sidebar({
               prefetch={false}
               aria-label={collapsed ? '择栖参谋' : undefined}
               className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
               } ${
                 isAdvisorActive
                   ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
@@ -861,7 +861,7 @@ export default function Sidebar({
               prefetch={false}
               aria-label={collapsed ? '市场行情' : undefined}
               className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
               } ${
                 isMarketActive
                   ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
@@ -894,7 +894,7 @@ export default function Sidebar({
               prefetch={false}
               aria-label={collapsed ? '探索寻岗' : undefined}
               className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
               } ${
                 isExploreActive
                   ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
@@ -937,7 +937,7 @@ export default function Sidebar({
                   prefetch={false}
                   aria-label={collapsed ? badgeTip : undefined}
                   className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                    collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                    collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
                   } ${
                     isOffersActive
                       ? 'bg-primary/10 text-primary font-semibold shadow-[inset_0_0_0_1px_hsl(var(--primary)/0.16)]'
@@ -985,7 +985,7 @@ export default function Sidebar({
         {/* 招聘平台分组 */}
         <div className="space-y-0.5">
           {!collapsed ? (
-            <div className="px-3 pb-1 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
+            <div className="px-3 pb-0.5 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
               招聘平台
             </div>
           ) : (
@@ -1036,7 +1036,7 @@ export default function Sidebar({
                     prefetch={false}
                     aria-label={collapsed ? statusTip : undefined}
                     className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                      collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-[7px]'
+                      collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[5.5px]'
                     } ${
                       isActive
                         ? `${item.activeStyle} font-semibold`
@@ -1192,7 +1192,7 @@ export default function Sidebar({
         {/* 个人与设置分组 */}
         <div className="space-y-0.5">
           {!collapsed ? (
-            <div className="px-3 pb-1 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
+            <div className="px-3 pb-0.5 text-[11px] font-semibold tracking-wider text-slate-400 dark:text-slate-500">
               个人与设置
             </div>
           ) : (
@@ -1212,7 +1212,7 @@ export default function Sidebar({
                   prefetch={false}
                   aria-label={collapsed ? item.label : undefined}
                   className={`group relative flex items-center rounded-xl transition-all duration-150 ${
-                    collapsed ? 'justify-center h-10 w-full' : 'gap-2.5 px-3 py-2'
+                    collapsed ? 'justify-center h-9 w-full' : 'gap-2.5 px-3 py-[6px]'
                   } ${
                     isActive
                       ? `${item.activeStyle} font-semibold`

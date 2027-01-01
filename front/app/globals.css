@@ -1139,6 +1139,28 @@ dialog::backdrop {
   overscroll-behavior: contain;
 }
 
+/* 左侧主导航超小窗口下采用极细悬浮滚动条，避免常规桌面视口出现厚重原生灰滑轨 */
+.sidebar-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+.sidebar-scroll:hover {
+  scrollbar-color: rgba(100, 116, 139, 0.28) transparent;
+}
+.sidebar-scroll::-webkit-scrollbar {
+  width: 4px;
+}
+.sidebar-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.sidebar-scroll::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border-radius: 9999px;
+}
+.sidebar-scroll:hover::-webkit-scrollbar-thumb {
+  background-color: rgba(100, 116, 139, 0.3);
+}
+
 /* 原生 Popover 下拉菜单：优先使用 CSS Anchor Positioning，低版本浏览器走脚本回退定位 */
 @supports (position-area: block-end) {
   [popover].zeqi-menu-popover {
