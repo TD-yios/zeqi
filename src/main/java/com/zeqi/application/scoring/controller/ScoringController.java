@@ -1662,7 +1662,10 @@ public class ScoringController {
             boolean force = body != null && Boolean.TRUE.equals(body.get("force"));
             Long trackId = body != null && body.get("trackId") instanceof Number n && n.longValue() > 0 ? n.longValue() : null;
             String roundType = body != null && body.get("roundType") instanceof String s ? s : null;
-            String customFocusNote = body != null && body.get("customFocusNote") instanceof String s ? s : null;
+            boolean hasCustomFocus = body != null && body.containsKey("customFocusNote");
+            String customFocusNote = hasCustomFocus
+                    ? (body.get("customFocusNote") instanceof String s ? s : "")
+                    : null;
             InterviewPrepPackDto pack = aiDeepAnalysisService.generateInterviewPrepForJob(platform, id, force, trackId, roundType, customFocusNote);
             String resolvedRound = com.zeqi.application.scoring.dto.Phase3Models.normalizeInterviewRoundType(pack != null ? pack.getRoundType() : roundType);
             resp.put("success", true);

@@ -90,6 +90,18 @@ test('pickDefaultInterviewRound prioritizes explicit focus, then tracker round, 
     'ROUND_2'
   )
   assert.equal(
+    mod.pickDefaultInterviewRound({ focusRound: null, trackerRound: 'R2', pack: multiPack }),
+    'ROUND_2'
+  )
+  assert.equal(
+    mod.pickDefaultInterviewRound({ focusRound: null, trackerRound: 'ROUND_2', pack: multiPack }),
+    'ROUND_2'
+  )
+  assert.equal(
+    mod.pickDefaultInterviewRound({ focusRound: null, trackerRound: 'final', pack: multiPack }),
+    'ROUND_3_BOSS'
+  )
+  assert.equal(
     mod.pickDefaultInterviewRound({ focusRound: null, trackerRound: '', pack: multiPack }),
     'ROUND_1'
   )

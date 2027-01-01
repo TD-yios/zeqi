@@ -577,6 +577,30 @@ class M3DecisionSystemTest {
         report.setAiIntelInputHash(changed.inputHash());
         assertTrue(intel.deleteIntelLog(newest.getId()));
         assertTrue(intel.hasUnappliedIntel("boss", key, report));
+
+        // 历史兼容性：旧版将 SOURCE_INTERVIEW_HR 展示名记为「HR 终面」，升级为「HR 面」后不得误报有新情报待重评
+        var hrJob = sampleJob(302L, "历史企业", "产品经理", "20K", "上海");
+        var intel2 = new JobIntelService(sql.getMapper(JobIntelLogMapper.class), null, null, null);
+        intel2.setAdapterRegistry(new PlatformJobAdapterRegistry(List.of(mockBossAdapter(hrJob))));
+        String hrKey = BossService.buildBossJobKey(hrJob);
+        intel2.addIntelLog("boss", hrJob.getId(), IntelUpsertRequest.builder()
+                .sourceType(M3DecisionModels.SOURCE_INTERVIEW_HR)
+                .title("HR 沟通薪资")
+                .content("确认 14 薪与双休，腾讯会议密码：4321，测评 token=secret_eval_token_88")
+                .build());
+        var hrLogs = intel2.listIntelLogs("boss", hrKey);
+        assertEquals("HR 面", hrLogs.getFirst().getSourceTypeLabel());
+        var hrCtx = intel2.buildSanitizedIntelContext("boss", hrKey);
+        assertTrue(hrCtx.promptBlock().contains("确认 14 薪与双休"));
+        assertFalse(hrCtx.promptBlock().contains("4321"), "一手情报拼入模型 Prompt 前必须清洗 4 位会议密码");
+        assertFalse(hrCtx.promptBlock().contains("secret_eval_token_88"), "一手情报拼入模型 Prompt 前必须清洗测评 token");
+        String legacyHash = hrCtx.legacyInputHash();
+        assertNotNull(legacyHash);
+        assertNotEquals(hrCtx.inputHash(), legacyHash);
+        var legacyReport = new JobEvaluationEntity();
+        legacyReport.setAiIntelInputHash(legacyHash);
+        assertFalse(intel2.hasUnappliedIntel("boss", hrKey, legacyReport),
+                "HR 来源展示名称从「HR 终面」改为「HR 面」不得触发老用户历史报告误报待重评");
     }
 
     @Test

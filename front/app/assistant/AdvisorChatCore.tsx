@@ -71,6 +71,7 @@ const DEFAULT_EMBEDDED_PROMPTS: QuickPromptOption[] = [
 type AdvisorChatCoreProps = {
   mode: 'full' | 'embedded'
   onOpenProfile?: () => void
+  onNavigateLink?: () => void
   allowClearContext?: boolean
   scrollAutoTrigger?: string | null
 }
@@ -84,6 +85,7 @@ type AdvisorChatCoreProps = {
 export function AdvisorChatCore({
   mode,
   onOpenProfile,
+  onNavigateLink,
   allowClearContext = true,
   scrollAutoTrigger,
 }: AdvisorChatCoreProps) {
@@ -119,6 +121,7 @@ export function AdvisorChatCore({
     cancelStreaming,
     updateProposal,
     setActiveModelName,
+    closeDrawer,
   } = useAdvisorSession()
 
   const [dragActive, setDragActive] = useState(false)
@@ -205,6 +208,7 @@ export function AdvisorChatCore({
   const showZeroKeyPill = Boolean(brief && !brief.aiConfigured)
   const activeSessionTitle = brief?.recentSessions?.find(s => s.id === sessionId)?.title || ''
   const isEmbedded = mode === 'embedded'
+  const effectiveNavigateLink = onNavigateLink ?? (isEmbedded ? closeDrawer : undefined)
   const showContextChipInConsole = Boolean(context && (!isEmbedded || context.questionId))
 
   const consoleEl = (
@@ -478,6 +482,7 @@ export function AdvisorChatCore({
                       inputRef.current?.focus()
                     }}
                     onProposalUpdated={updateProposal}
+                    onNavigateLink={effectiveNavigateLink}
                   />
                   {msg.modelUsed && (
                     <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-muted-foreground/80">
@@ -516,6 +521,7 @@ export function AdvisorChatCore({
                 inputRef.current?.focus()
               }}
               onProposalUpdated={updateProposal}
+              onNavigateLink={effectiveNavigateLink}
             />
           </div>
         </div>

@@ -286,7 +286,7 @@ export function pickDefaultInterviewRound<T extends PrepPackLike>(opts: {
 }): InterviewRoundType {
   const explicit = parseExplicitInterviewRoundParam(opts.focusRound)
   if (explicit) return explicit
-  const inferred = inferInterviewRoundType(opts.trackerRound)
+  const inferred = parseExplicitInterviewRoundParam(opts.trackerRound)
   if (inferred) return inferred
   if (opts.pack) {
     if (hasUsableOpening(opts.pack)) {

@@ -1152,7 +1152,7 @@ class AgentRuntimeM4Test {
     void m4c2LoosensOverDefensiveGuardsPreservesValidJsonAndEmitsActionCards() throws Exception {
         var json = new ObjectMapper();
 
-        // 1. 分句授权判定：局部否定约束 + 正向重写诉求必须放行；纯拒绝改简历仍拦截
+        // 1. 分句授权判定：局部否定约束 + 正向重写诉求必须放行；整份简历禁改/纯咨询/面试口语润色仍拦截
         assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
                 new ChatRequest(null, "不要改教育背景，把项目经历重写一版", null, "boss", 101L, null, null)));
         assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
@@ -1163,8 +1163,21 @@ class AgentRuntimeM4Test {
                 new ChatRequest(null, "先不要改简历，先帮我看看这个岗位值不值得投", null, "boss", 101L, null, null)));
         assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
                 new ChatRequest(null, "不要帮我改简历，也不要优化草稿", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "先不要改简历，只看看这份简历草稿", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "先不要帮我改简历，只讲讲怎么优化简历", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "请把这段项目经历润色成面试口语版，不要改简历", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "只讲讲怎么优化简历", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "我的简历应该怎么改？", null, "boss", 101L, null, null)));
+        // 即便前端残留 TAILOR_RESUME 场景提示，只要用户明确要求「先别改简历」，必须最高优先拦截
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "先别改简历，只分析岗位", "TAILOR_RESUME", "boss", 101L, null, null)));
 
-        // 2. CareerPrivacy & AgentEgressSanitizer：正常技术/职场词不整行误杀，真凭据/个人路径精准就地替换
+        // 2. CareerPrivacy & AgentEgressSanitizer：正常技术/职场词不整行误杀，真凭据/多段 Cookie/含空格路径精准就地替换
         String normalTechAndOps = "优化 Token: 刷新机制，改造 Cookie: 跨域登录，权限采用 Authorization: RBAC 模型，排查 /var/log/nginx 与 /etc/nginx 及 /opt/deploy，大促口令：红包裂变，密码：弱口令巡检";
         String cleanedNormal = AgentEgressSanitizer.sanitizeUserMessage(normalTechAndOps);
         assertTrue(cleanedNormal.contains("Token: 刷新机制"));
@@ -1174,12 +1187,33 @@ class AgentRuntimeM4Test {
         assertTrue(cleanedNormal.contains("/etc/nginx"));
         assertTrue(cleanedNormal.contains("大促口令：红包裂变"));
 
-        String mixedSecret = "我在项目排查时遇到 token: sk-leak99999 和路径 C:\\Users\\alice\\secret.txt，请帮我提炼成果";
+        String mixedSecret = "我在项目排查时遇到 token: sk-leak99999 和路径 C:\\Users\\Alice Smith\\My Resume.pdf，请帮我提炼成果";
         String cleanedMixed = AgentEgressSanitizer.sanitizeUserMessage(mixedSecret);
         assertTrue(cleanedMixed.contains("我在项目排查时遇到"), "真凭据同行正常文本不应被整行抹杀");
         assertTrue(cleanedMixed.contains("请帮我提炼成果"));
         assertFalse(cleanedMixed.contains("sk-leak99999"));
-        assertFalse(cleanedMixed.contains("C:\\Users\\alice"));
+        assertFalse(cleanedMixed.contains("Alice Smith"));
+        assertFalse(cleanedMixed.contains("My Resume.pdf"));
+
+        for (String leakCase : List.of(
+                "密码：1234",
+                "密码：123456",
+                "password=\"Abc!123:xyz\"",
+                "Cookie: lang=zh; sessionid=private12345",
+                "C:\\Users\\Jane Doe\\Desktop\\张三简历.docx",
+                "/Users/Alice Smith/Documents/My Resume.pdf",
+                "/Users/张三/Desktop/个人简历.docx"
+        )) {
+            String out = AgentEgressSanitizer.sanitizeUserMessage("备忘 " + leakCase + " 完毕");
+            assertTrue(out.contains("备忘"), leakCase);
+            assertTrue(out.contains("完毕"), leakCase);
+            assertFalse(out.contains("1234"), leakCase);
+            assertFalse(out.contains("Abc!123:xyz"), leakCase);
+            assertFalse(out.contains("private12345"), leakCase);
+            assertFalse(out.contains("张三简历.docx"), leakCase);
+            assertFalse(out.contains("My Resume.pdf"), leakCase);
+            assertFalse(out.contains("个人简历.docx"), leakCase);
+        }
 
         // 3. 已有未采纳候选草稿时，允许按用户新指令直接重生成覆盖草稿（沿用 workspaceId 与 expectedUpdatedAt，透传新指令）
         var userResumeSvc = org.mockito.Mockito.mock(com.zeqi.application.scoring.service.UserResumeService.class);
@@ -1253,9 +1287,52 @@ class AgentRuntimeM4Test {
         assertEquals("COMPANY_BRIEF", coOut.cards().getFirst().type());
         assertEquals("消费", coOut.cards().getFirst().payload().get("industry"));
         assertEquals("上海", coOut.cards().getFirst().payload().get("city"));
+        assertEquals(1L, coOut.cards().getFirst().payload().get("trackId"), "COMPANY_BRIEF 必须透传 trackId 防止后续追问丢方向");
         assertEquals(true, coOut.cards().getFirst().payload().get("searchConfigured"));
         assertEquals(false, coOut.cards().getFirst().payload().get("hasCachedResearch"));
 
+        // 智联绑定岗位时必须传 4 参 PlatformCardHint，使 zhilianCardSupported 真实生效
+        org.mockito.Mockito.when(facade.getJobDetail(org.mockito.Mockito.isNull(), org.mockito.Mockito.eq("zhilian"),
+                org.mockito.Mockito.eq(202L), org.mockito.Mockito.isNull(), org.mockito.Mockito.any(), org.mockito.Mockito.any()))
+                .thenReturn(Map.of(
+                        "jobId", 202L, "jobKey", "zhilian:CC123J456", "platform", "zhilian", "trackId", 2L,
+                        "job", Map.of("title", "运营", "company", "智联测试司", "industry", "零售", "location", "北京",
+                                "jobUrl", "https://www.zhaopin.com/jobdetail/CC123J456.htm")
+                ));
+        org.mockito.Mockito.when(companySvc.getCachedCompanyResearch(
+                org.mockito.Mockito.eq("智联测试司"), org.mockito.Mockito.eq("零售"), org.mockito.Mockito.eq("北京"),
+                org.mockito.Mockito.argThat(h -> h != null && "zhilian".equals(h.platform()) && "zhilian:CC123J456".equals(h.jobKey()))))
+                .thenReturn(new com.zeqi.application.scoring.service.CompanyResearchService.CachedCompanyResearch(
+                        "智联测试司", "k_zl", "k_zl", false, false, 0, null, null,
+                        null, List.of(), List.of(), null, null, false, "none", true));
+        var zlOut = cardReg.execute("s-card", AgentToolRegistry.TOOL_COMPANY_RESEARCH,
+                new JSONObject(), new ChatRequest(null, "查智联测试司", null, "zhilian", 202L, 2L, null));
+        assertTrue(zlOut.ok());
+        assertEquals(true, zlOut.cards().getFirst().payload().get("zhilianCardSupported"));
+        assertEquals(2L, zlOut.cards().getFirst().payload().get("trackId"));
+
+        // 面试动作卡：已有二面攻略但新增一手情报后，必须标出 intelUpdatedAfterPrep=true 展示更新按钮
+        var intelSvcMock = org.mockito.Mockito.mock(com.zeqi.application.scoring.service.JobIntelService.class);
+        var freshLog = com.zeqi.application.scoring.dto.M3DecisionModels.JobIntelLogDto.builder()
+                .id(11L).sourceType(com.zeqi.application.scoring.dto.M3DecisionModels.SOURCE_INTERVIEW_ROUND_1)
+                .title("一面实录").content("一面重点问了增长转化").build();
+        org.mockito.Mockito.when(intelSvcMock.listIntelLogs("boss", "jk_101")).thenReturn(List.of(freshLog));
+        cardReg.setJobIntelService(intelSvcMock);
+        store.db.update("DELETE FROM job_evaluation WHERE platform='boss' AND job_key='jk_101' AND track_id=1");
+        String staleByIntelPrep = new JSONObject()
+                .put("roundType", "ROUND_2")
+                .put("roundLabel", "二面 · 主管 / 总监面")
+                .put("sourceAnalyzedAt", "2027-01-01T10:00:00")
+                .put("sourceScoringRevision", 1)
+                .put("sourceIntelInputHash", "old-intel-hash")
+                .put("openingPitch", "旧二面开场白")
+                .put("predictedQuestions", new org.json.JSONArray().put(
+                        new JSONObject().put("category", "业务").put("question", "旧问题").put("answerStrategy", "旧答法")))
+                .toString();
+        store.db.update("""
+                INSERT INTO job_evaluation(platform,source_row_id,job_key,track_id,eval_stage,stale_flag,analyzed_at,scoring_revision,interview_prep_json,updated_at)
+                VALUES ('boss',101,'jk_101',1,'AI_DEEP',0,'2027-01-01T10:00:00',1,?,'2027-01-01T10:00:00')
+                """, staleByIntelPrep);
         var prepOut = cardReg.execute("s-card", AgentToolRegistry.TOOL_INTERVIEW_BRIEF,
                 new JSONObject().put("roundType", "ROUND_2"),
                 new ChatRequest(null, "帮我准备二面主管面", "INTERVIEW_PREP", "boss", 101L, 1L, null));
@@ -1263,7 +1340,19 @@ class AgentRuntimeM4Test {
         assertEquals(1, prepOut.cards().size());
         assertEquals("INTERVIEW_PREP_ACTION", prepOut.cards().getFirst().type());
         assertEquals("ROUND_2", prepOut.cards().getFirst().payload().get("roundType"));
-        assertEquals(false, prepOut.cards().getFirst().payload().get("hasExactRoundPrep"));
-        assertTrue(String.valueOf(prepOut.cards().getFirst().payload().get("stage2Href")).contains("round=ROUND_2"));
+        assertEquals(true, prepOut.cards().getFirst().payload().get("hasExactRoundPrep"));
+        assertEquals(true, prepOut.cards().getFirst().payload().get("intelUpdatedAfterPrep"),
+                "一手情报变更后，参谋面试动作卡必须识别 intelUpdatedAfterPrep=true");
+        // 参谋首页「即将面试」入口必须透传真实 trackId（追踪表直接读取或按评估记录兜底），避免跨方向读错简历
+        store.db.update("DELETE FROM job_application_tracker WHERE job_key='jk_wb_interview'");
+        store.db.update("""
+                INSERT INTO job_application_tracker(platform,source_row_id,job_key,track_id,company_name,job_name,stage,next_action_at,updated_at)
+                VALUES ('boss',808,'jk_wb_interview',3,'启航科技','增长经理','INTERVIEW_SCHEDULED','2027-01-05T14:00:00','2027-01-02T04:00:00')
+                """);
+        var wbBrief = workbench.buildBrief();
+        var interviewCard = wbBrief.recentProgress().stream()
+                .filter(p -> "INTERVIEW".equals(p.kind()) && Long.valueOf(808L).equals(p.jobId()))
+                .findFirst().orElseThrow();
+        assertEquals(3L, interviewCard.trackId(), "参谋首页即将面试进度卡必须透传 trackId");
     }
 }

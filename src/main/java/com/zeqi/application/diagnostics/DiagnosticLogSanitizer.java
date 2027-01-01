@@ -60,7 +60,7 @@ public class DiagnosticLogSanitizer {
             + "(?!\\d+(?:\\.\\d+)?(?:ms|s)\\b)[^\\s;,\"'&}\\]]{4,}"
     );
     private static final Pattern CAREER_COOKIE_HEADER = Pattern.compile(
-            "(?i)\\b(?:Set-)?Cookie\\s*[:=]\\s*[A-Za-z0-9_.-]+\\s*=\\s*[^\\s;,\"']+"
+            "(?i)\\b(?:Set-)?Cookie\\s*[:=]\\s*[A-Za-z0-9_.-]+\\s*=\\s*[^\\s;,\"'\\r\\n]+(?:\\s*;\\s*[A-Za-z0-9_.-]+\\s*=\\s*[^\\s;,\"'\\r\\n]*)*"
     );
     private static final Pattern CAREER_AUTH_HEADER = Pattern.compile(
             "(?i)\\b(?:Proxy-)?Authorization\\s*[:=]\\s*(?:(?:Bearer|Basic|Digest|Token)\\s+[A-Za-z0-9._~+/=-]{6,}|[A-Za-z0-9._~+/=-]{16,})"
@@ -69,13 +69,13 @@ public class DiagnosticLogSanitizer {
             "(?i)\\bX-ZeQi-Shutdown-Token\\s*[:=]\\s*[^\\s]+"
     );
     private static final Pattern CAREER_SECRET_KV = Pattern.compile(
-            "(?i)\\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|secret[_-]?key|shutdown[_-]?token|setup[_-]?token|zeqi[_-]?access[_-]?password|access[_-]?password|password|passwd|smtp[_-]?pass(?:word)?|amap[_-]?key|bark[_-]?key|pushplus[_-]?token|webhook[_-]?url)\\s*[:=]\\s*(?:\"[A-Za-z0-9._~+/=@#$%^&*!-]{4,}\"|'[A-Za-z0-9._~+/=@#$%^&*!-]{4,}'|[A-Za-z0-9._~+/=@#$%^&*!-]{6,})"
+            "(?i)\\b(?:api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|secret[_-]?key|shutdown[_-]?token|setup[_-]?token|zeqi[_-]?access[_-]?password|access[_-]?password|password|passwd|smtp[_-]?pass(?:word)?|amap[_-]?key|bark[_-]?key|pushplus[_-]?token|webhook[_-]?url)\\s*[:=]\\s*(?:\"(?:[^\"\\r\\n\\\\]|\\\\.){4,}\"|'(?:[^'\\r\\n\\\\]|\\\\.){4,}'|[A-Za-z0-9._~+/:=@#$%^&*!-]{6,})"
     );
     private static final Pattern CAREER_WINDOWS_PATH = Pattern.compile(
-            "(?i)(?<![A-Za-z])[A-Z]:[\\\\/][^\\s\"'<>，。；;,)\\]]*"
+            "(?i)(?<![A-Za-z])[A-Z]:[\\\\/](?:[^\\s\"'<>，。；;：:,()（）【】\\[\\]]| (?=[^\\s\"'<>，。；;：:,()（）【】\\[\\]]*[\\\\/.]))*"
     );
     private static final Pattern CAREER_UNIX_USER_PATH = Pattern.compile(
-            "(?:/Users/|/home/)[^/\\s\"'<>:,;)，。；]+(?:/[^\\s\"'<>:,;)，。；\\]]*)*"
+            "(?:/Users/|/home/)(?:[^\\s\"'<>，。；;：:,()（）【】\\[\\]]| (?=[^\\s\"'<>，。；;：:,()（）【】\\[\\]]*[/.]))+"
     );
     private static final Pattern GENERIC_SECRET_KV = Pattern.compile(
             "(?i)\\b(api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|secret[_-]?key|shutdown[_-]?token|setup[_-]?token|zeqi[_-]?access[_-]?password|access[_-]?password|password|passwd|smtp[_-]?pass(?:word)?|amap[_-]?key|bark[_-]?key|pushplus[_-]?token|webhook[_-]?url)(\\s*[:=]\\s*)(?:\"(?:[^\"\\r\\n\\\\]|\\\\.)*\"?|'(?:[^'\\r\\n\\\\]|\\\\.)*'?|[^\\s,\"'}\\]]+)"

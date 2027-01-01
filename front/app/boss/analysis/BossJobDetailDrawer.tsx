@@ -2595,7 +2595,7 @@ export default function BossJobDetailDrawer({
                 </Tooltip>
               </div>
             </div>
-            <AdvisorChatCore mode="embedded" allowClearContext={false} />
+            <AdvisorChatCore mode="embedded" allowClearContext={false} onNavigateLink={onClose} />
           </div>
         )}
         {aiConfirmDialog}

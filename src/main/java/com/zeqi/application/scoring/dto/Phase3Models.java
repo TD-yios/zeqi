@@ -254,6 +254,12 @@ public final class Phase3Models {
             java.util.regex.Pattern.compile("(?i)(?<![a-z0-9])leader\\s*面(?![a-z0-9])");
     private static final java.util.regex.Pattern ASCII_LEADER_TITLE =
             java.util.regex.Pattern.compile("(?i)(?<![a-z0-9])leader(?![a-z0-9])");
+    private static final java.util.regex.Pattern ASCII_ROUND_3_ALIAS =
+            java.util.regex.Pattern.compile("(?i)(?<![a-z0-9])(?:round[_ -]?3|r3|final(?:\\s*round)?)(?![a-z0-9])");
+    private static final java.util.regex.Pattern ASCII_ROUND_2_ALIAS =
+            java.util.regex.Pattern.compile("(?i)(?<![a-z0-9])(?:round[_ -]?2|r2)(?![a-z0-9])");
+    private static final java.util.regex.Pattern ASCII_ROUND_1_ALIAS =
+            java.util.regex.Pattern.compile("(?i)(?<![a-z0-9])(?:round[_ -]?1|r1)(?![a-z0-9])");
 
     /**
      * 根据用户自由填写的轮次文本或对话提问，推断最匹配的面试场次；无法判断时返回 null。
@@ -270,16 +276,19 @@ public final class Phase3Models {
         }
         if (text.contains("三面") || text.contains("3面") || text.contains("终面")
                 || text.contains("老板面") || text.contains("高管面")
-                || ASCII_BOSS_ROUND.matcher(text).find()) {
+                || ASCII_BOSS_ROUND.matcher(text).find()
+                || ASCII_ROUND_3_ALIAS.matcher(text).find()) {
             return INTERVIEW_ROUND_3_BOSS;
         }
         if (text.contains("二面") || text.contains("2面") || text.contains("复试")
                 || text.contains("总监面") || text.contains("主管面") || text.contains("经理面")
-                || text.contains("部门面") || ASCII_LEADER_ROUND.matcher(text).find()) {
+                || text.contains("部门面") || ASCII_LEADER_ROUND.matcher(text).find()
+                || ASCII_ROUND_2_ALIAS.matcher(text).find()) {
             return INTERVIEW_ROUND_2;
         }
         if (text.contains("一面") || text.contains("1面") || text.contains("初试") || text.contains("初面")
-                || text.contains("技术面") || text.contains("业务面") || text.contains("专业面")) {
+                || text.contains("技术面") || text.contains("业务面") || text.contains("专业面")
+                || ASCII_ROUND_1_ALIAS.matcher(text).find()) {
             return INTERVIEW_ROUND_1;
         }
         // Tier 2：仅在无明确场次词时兜底角色简写（如追踪轮次直接填“老板”“总监”“HRBP”）

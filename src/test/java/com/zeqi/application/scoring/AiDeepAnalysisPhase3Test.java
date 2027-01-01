@@ -2641,6 +2641,10 @@ class AiDeepAnalysisPhase3Test {
         assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("二面部门总监"));
         assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("二面部门面"));
         assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("主管"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_1, Phase3Models.inferInterviewRoundType("R1"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("R2"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_2, Phase3Models.inferInterviewRoundType("ROUND_2"));
+        assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("final"));
         assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("三面老板面"));
         assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("老板"));
         assertEquals(Phase3Models.INTERVIEW_ROUND_3_BOSS, Phase3Models.inferInterviewRoundType("终面CEO"));
@@ -2832,11 +2836,66 @@ class AiDeepAnalysisPhase3Test {
         assertEquals(8, stage2Calls.get(), "两个不同短中文重点不得被同质脱敏后误命中旧缓存");
         assertEquals("英文开场", shortFocus2.getCustomFocusNote());
 
+        // force=true 且未传 customFocusNote（null，如参谋卡片一键更新）时必须保留该轮原有补充考题；显式传空串才清空
+        InterviewPrepPackDto preservedFocus = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, true, null, Phase3Models.INTERVIEW_ROUND_1, null);
+        assertEquals(9, stage2Calls.get());
+        assertEquals("英文开场", preservedFocus.getCustomFocusNote(), "未传 customFocusNote 时强制更新攻略不得清空原考题");
+
+        InterviewPrepPackDto clearedFocus = h.aiDeepService.generateInterviewPrepForJob(
+                "boss", 601L, true, null, Phase3Models.INTERVIEW_ROUND_1, "");
+        assertEquals(10, stage2Calls.get());
+        assertNull(clearedFocus.getCustomFocusNote(), "显式传入空串时应允许清空补充考题");
+
+        // 模型显式返回空 reverseQuestions=[] 时不得被强行倒灌回 Stage 1 的全部老反问
+        JSONObject emptyRevJson = new JSONObject()
+                .put("openingPitch", "已问清全部问题后的简洁开场")
+                .put("predictedQuestions", new org.json.JSONArray().put(
+                        new JSONObject().put("category", "业务").put("question", "如何落地").put("answerStrategy", "按数据拆解")))
+                .put("reverseQuestions", new org.json.JSONArray());
+        List<Phase3Models.InterviewQuestionDto> s1Fallback = List.of(
+                Phase3Models.InterviewQuestionDto.builder().category("作息").question("是否双休").purpose("核实作息").build());
+        InterviewPrepPackDto parsedEmptyRev = ReflectionTestUtils.invokeMethod(
+                AiDeepAnalysisService.class,
+                "parseInterviewPrepResponse",
+                emptyRevJson, job, "mock-model", LocalDateTime.now(), s1Fallback, Phase3Models.INTERVIEW_ROUND_2);
+        assertNotNull(parsedEmptyRev);
+        assertTrue(parsedEmptyRev.getReverseQuestions().isEmpty(), "模型明确返回空反问列表时不得重新填回 Stage 1 旧问题");
+
         // 删除全部一手情报后，曾结合过情报的攻略仍须标记 intelUpdatedAfterPrep=true
         intelLogs.clear();
         AiDeepReportDto afterIntelCleared = h.aiDeepService.getAiReportForBossJob(601L, null);
         assertTrue(afterIntelCleared.getInterviewPrep().getRoundPacks().get(Phase3Models.INTERVIEW_ROUND_2).isIntelUpdatedAfterPrep(),
                 "删除全部情报后，结合过旧情报的轮次攻略必须提示情报已变更");
+
+        // 多方向岗位：仅 B 方向（trackId=2）生成攻略时，首页 PipelineSummary 的 hasInterviewPrep 角标与跳转 trackId 必须同轨一致
+        BossJobDataEntity multiTrackJob = sampleJob(602L, "enc_mt_602", "hr_602", "双轨企业", "综合运营", "18-25K");
+        multiTrackJob.setTrackIdsJson("[1,2]");
+        when(h.bossService.getBossJobById(602L)).thenReturn(multiTrackJob);
+        when(h.bossService.listAllBossJobs()).thenReturn(List.of(job, multiTrackJob));
+        h.trackerService.upsertBossJobTracker(602L, "INTERVIEWING", "二面主管面", "周六 14:00", null, "");
+        JobEvaluationEntity evalTrack2 = new JobEvaluationEntity();
+        evalTrack2.setPlatform("boss");
+        evalTrack2.setSourceRowId(602L);
+        evalTrack2.setJobKey(BossService.buildBossJobKey(multiTrackJob));
+        evalTrack2.setTrackId(2L);
+        evalTrack2.setEvalStage(ScoringModels.STAGE_AI_DEEP);
+        evalTrack2.setTotalScore(85.0);
+        evalTrack2.setGrade("A");
+        evalTrack2.setInterviewPrepJson(new JSONObject()
+                .put("roundType", "ROUND_2")
+                .put("openingPitch", "B方向二面开场")
+                .put("predictedQuestions", new org.json.JSONArray().put(
+                        new JSONObject().put("category", "业务").put("question", "Q").put("answerStrategy", "A")))
+                .toString());
+        evalTrack2.setUpdatedAt(LocalDateTime.now());
+        h.evaluationMapper.insert(evalTrack2);
+        Map<String, Object> summary = h.trackerService.getPipelineSummary("boss");
+        @SuppressWarnings("unchecked")
+        List<Phase3Models.ApplicationTrackerDto> items = (List<Phase3Models.ApplicationTrackerDto>) summary.get("items");
+        Phase3Models.ApplicationTrackerDto mtItem = items.stream().filter(it -> Long.valueOf(602L).equals(it.getSourceRowId())).findFirst().orElseThrow();
+        assertEquals(2L, mtItem.getTrackId(), "双方向岗位仅 B 方向有攻略时，首页跳转方向应指向 B 方向");
+        assertTrue(mtItem.isHasInterviewPrep());
     }
 
     private static AiService.AiChatResult stageOneResponse(String greeting) {

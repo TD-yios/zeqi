@@ -457,7 +457,8 @@ public class AiDeepAnalysisService {
         boolean reportContextStale = companyCacheStale || nativeCitationsChanged || resumeInputsChanged;
         if (resumeInputsChanged) summary.setStale(true);
         String currentIntelHash = intelCount > 0 ? JobIntelService.intelInputHash(intelLogs) : "";
-        markInterviewPrepStaleness(interviewPrep, eval, reportContextStale, currentIntelHash, intelCount);
+        String legacyIntelHash = intelCount > 0 ? JobIntelService.legacyHrLabelIntelInputHash(intelLogs) : null;
+        markInterviewPrepStaleness(interviewPrep, eval, reportContextStale, currentIntelHash, legacyIntelHash, intelCount);
         if (resumeTailor != null) {
             markResumeTailorStaleness(resumeTailor, eval, profile, resumeTailorJobInputHash(job), reportContextStale);
         }
@@ -543,7 +544,8 @@ public class AiDeepAnalysisService {
             throw new IllegalArgumentException("请提供有效的岗位 ID");
         }
         String roundType = Phase3Models.normalizeInterviewRoundType(requestedRoundType);
-        String sanitizedCustomFocus = sanitizeCustomFocusNote(customFocusNote);
+        boolean customFocusProvided = customFocusNote != null;
+        String sanitizedCustomFocus = customFocusProvided ? sanitizeCustomFocusNote(customFocusNote) : "";
         BossJobDataEntity job = loadPlatformJobById(normPlatform, jobId);
         if (job == null) {
             throw new IllegalArgumentException("未找到对应" + ScoringModels.platformLabel(normPlatform) + "岗位（ID=" + jobId + "）");
@@ -570,12 +572,17 @@ public class AiDeepAnalysisService {
                 : JobIntelService.SanitizedIntelContext.empty();
         InterviewPrepPackDto existingAll = parseInterviewPrep(eval.getInterviewPrepJson());
         InterviewPrepPackDto existingRound = findRoundPack(existingAll, roundType);
-        boolean customFocusRequestedChange = !sanitizedCustomFocus.isEmpty()
+        // 调用方未显式传 customFocusNote（如参谋一键更新攻略）时保留该轮已保存的补充考题；显式传空串才清空
+        if (!customFocusProvided && existingRound != null && isNonBlank(existingRound.getCustomFocusNote())) {
+            sanitizedCustomFocus = sanitizeCustomFocusNote(existingRound.getCustomFocusNote());
+        }
+        boolean customFocusRequestedChange = customFocusProvided
+                && !sanitizedCustomFocus.isEmpty()
                 && existingRound != null
                 && !Objects.equals(safe(existingRound.getCustomFocusNote()).trim(), sanitizedCustomFocus);
         if (!forceRegenerate && existingRound != null && !customFocusRequestedChange) {
             InterviewPrepPackDto focused = focusRoundPack(existingAll, roundType);
-            markInterviewPrepStaleness(focused, eval, reportContextStale, intelCtx.inputHash(), intelCtx.logCount());
+            markInterviewPrepStaleness(focused, eval, reportContextStale, intelCtx.inputHash(), intelCtx.legacyInputHash(), intelCtx.logCount());
             return focused;
         }
         if (llmCaller == null) {
@@ -639,7 +646,7 @@ public class AiDeepAnalysisService {
                     }
             );
         }
-        markInterviewPrepStaleness(mergedResult, eval, false, intelCtx.inputHash(), intelCtx.logCount());
+        markInterviewPrepStaleness(mergedResult, eval, false, intelCtx.inputHash(), intelCtx.legacyInputHash(), intelCtx.logCount());
         if (careerFeedback!=null) careerFeedback.activity(Event.INTERVIEW_PREP,normPlatform,job.getId(),effectiveTrackId);
         log.info("Stage 2 面试攻略与 STAR 腹稿生成完成: platform={}, trackId={}, jobId={}, round={}, intelCount={}, company={}, job={}, questions={}, stars={}",
                 normPlatform, effectiveTrackId, job.getId(), roundType, intelCtx.logCount(), job.getCompanyName(), job.getJobName(),
@@ -996,13 +1003,14 @@ public class AiDeepAnalysisService {
             JobEvaluationEntity evaluation,
             boolean reportContextStale,
             String currentIntelHash,
+            String legacyIntelHash,
             int currentIntelCount
     ) {
         if (prep == null) return;
-        markSingleInterviewPrepStaleness(prep, evaluation, reportContextStale, currentIntelHash, currentIntelCount);
+        markSingleInterviewPrepStaleness(prep, evaluation, reportContextStale, currentIntelHash, legacyIntelHash, currentIntelCount);
         if (prep.getRoundPacks() != null) {
             for (InterviewPrepPackDto child : prep.getRoundPacks().values()) {
-                markSingleInterviewPrepStaleness(child, evaluation, reportContextStale, currentIntelHash, currentIntelCount);
+                markSingleInterviewPrepStaleness(child, evaluation, reportContextStale, currentIntelHash, legacyIntelHash, currentIntelCount);
             }
         }
     }
@@ -1012,6 +1020,7 @@ public class AiDeepAnalysisService {
             JobEvaluationEntity evaluation,
             boolean reportContextStale,
             String currentIntelHash,
+            String legacyIntelHash,
             int currentIntelCount
     ) {
         if (prep == null) return;
@@ -1025,7 +1034,7 @@ public class AiDeepAnalysisService {
         String usedHash = prep.getSourceIntelInputHash();
         boolean intelChanged = usedHash == null
                 ? currentIntelCount > 0
-                : !expectedHash.equals(usedHash);
+                : (!expectedHash.equals(usedHash) && (legacyIntelHash == null || !legacyIntelHash.equals(usedHash)));
         prep.setIntelUpdatedAfterPrep(intelChanged);
     }
 
@@ -1954,7 +1963,7 @@ public class AiDeepAnalysisService {
         if (isNonBlank(research.userNotes())) {
             sb.append("\n### 六、用户人工核实背调备注（高可信度一手信息，已脱敏）\n");
             sb.append("以下为用户在社区/内推/沟通中亲自核实并经本地脱敏的一手补充信息，请高度重视并融入对应维度评分（未联网时可据此解锁具备明确事实依据的客观维度并在 reason 中注明「依据：人工核实备注」）、优缺点、风险提示与反问建议；若备注仅为猜测/传闻则严禁硬打分：\n");
-            sb.append(truncate(ResumeSanitizer.sanitizeField(research.userNotes().trim()), 1500)).append("\n");
+            sb.append(truncate(sanitizeExternalNoteField(research.userNotes()), 1500)).append("\n");
         }
         if (intelCtx != null && intelCtx.logCount() > 0 && isNonBlank(intelCtx.promptBlock())) {
             sb.append("\n### 七、求职者一线沟通与面试一手情报（最高可信度证据 · 增量重评）\n");
@@ -2428,9 +2437,14 @@ public class AiDeepAnalysisService {
                 """;
     }
 
-    private static String sanitizeCustomFocusNote(String raw) {
+    private static String sanitizeExternalNoteField(String raw) {
         if (raw == null || raw.isBlank()) return "";
-        String cleaned = ResumeSanitizer.sanitizeField(raw.trim()).replace("\r\n", "\n").trim();
+        String redacted = com.zeqi.application.career.CareerPrivacy.redactInline(raw.trim());
+        return ResumeSanitizer.sanitizeField(redacted).replace("\r\n", "\n").trim();
+    }
+
+    private static String sanitizeCustomFocusNote(String raw) {
+        String cleaned = sanitizeExternalNoteField(raw);
         return cleaned.length() <= 500 ? cleaned : cleaned.substring(0, 500);
     }
 
@@ -2515,7 +2529,7 @@ public class AiDeepAnalysisService {
         }
         if (isNonBlank(companyUserNotes)) {
             sb.append("- 用户人工背调备注（一手核实信息，已脱敏）：")
-                    .append(truncate(ResumeSanitizer.sanitizeForExternalAi(companyUserNotes.trim()), 1200)).append("\n");
+                    .append(truncate(sanitizeExternalNoteField(companyUserNotes), 1200)).append("\n");
         }
         if (redFlags != null && !redFlags.isEmpty()) {
             sb.append("- 已识别风险红旗：\n");
@@ -2536,12 +2550,12 @@ public class AiDeepAnalysisService {
         if (tracker != null) {
             if (isNonBlank(tracker.getInterviewRound())) {
                 sb.append("- 求职者标注的当前推进轮次：")
-                        .append(truncate(ResumeSanitizer.sanitizeField(tracker.getInterviewRound().trim()), 80))
+                        .append(truncate(sanitizeExternalNoteField(tracker.getInterviewRound()), 80))
                         .append("\n");
             }
             if (isNonBlank(tracker.getUserNotes())) {
                 sb.append("- 求职者投后与面试复盘备注（已脱敏，仅作参考资料）：")
-                        .append(truncate(ResumeSanitizer.sanitizeField(tracker.getUserNotes().trim()), 500))
+                        .append(truncate(sanitizeExternalNoteField(tracker.getUserNotes()), 500))
                         .append("\n");
             }
         }
@@ -2629,8 +2643,9 @@ public class AiDeepAnalysisService {
             }
         }
 
-        List<InterviewQuestionDto> reverse = parseInterviewQuestionsJson(root.optJSONArray("reverseQuestions"));
-        if (reverse.isEmpty() && fallbackReverseQuestions != null) {
+        JSONArray reverseArr = root.optJSONArray("reverseQuestions");
+        List<InterviewQuestionDto> reverse = parseInterviewQuestionsJson(reverseArr);
+        if (reverseArr == null && fallbackReverseQuestions != null) {
             reverse = new ArrayList<>(fallbackReverseQuestions);
         }
 

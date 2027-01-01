@@ -169,7 +169,7 @@ class ExternalAiNotesSanitizationTest {
                 .coreSkills(List.of("产线管理", "成本优化"))
                 .build();
 
-        String factualNotes = "预算充足\n内推确认：刚完成 B 轮 2 亿元融资，核心产线预算到位；工业自动化赛道需求旺盛、年增速 25%。";
+        String factualNotes = "预算充足\n内推确认：刚完成 B 轮 2 亿元融资，核心产线预算到位；工业自动化行业同比增长 15%。";
         var research = new CompanyResearchService.CompanyResearchContext(
                 "云溪智造", false, "none", false, 1,
                 LocalDateTime.now(), LocalDateTime.now().plusDays(7),
@@ -205,19 +205,31 @@ class ExternalAiNotesSanitizationTest {
         assertEquals(ScoringModels.STATUS_SCORED, guarded.get(ScoringModels.DIM_PROJECT_FUNDING).getStatus());
         assertEquals(ScoringModels.STATUS_SCORED, guarded.get(ScoringModels.DIM_INDUSTRY_OUTLOOK).getStatus());
 
-        // 含传闻/疑问词或无关维度的人工备注绝不可解锁客观维度
+        // 含传闻/疑问词或无关维度的人工备注绝不可解锁客观维度（包括“每月15号发薪”“要求3年汽车行业经验”“行业可能在下滑”）
         var rumorResearch = new CompanyResearchService.CompanyResearchContext(
                 "云溪智造", false, "none", false, 1,
                 LocalDateTime.now(), LocalDateTime.now().plusDays(7),
                 Phase3Models.CompanySnapshotDto.builder().companyName("云溪智造").build(),
                 List.of(), List.of(), List.of(), 0,
-                "双休不打卡，听说融资可能快到位了，行业前景还不确定待核实", "company:云溪智造", "company:云溪智造"
+                "每月15号发薪，要求3年汽车行业经验，行业可能在下滑，听说融资或许快到位了", "company:云溪智造", "company:云溪智造"
         );
         var rumorSupported = AiDeepAnalysisService.resolveSupportedExternalDims(rumorResearch, JobIntelService.SanitizedIntelContext.empty());
-        assertTrue(rumorSupported.isEmpty(), "传闻或无关备注绝不可解锁 project_funding / industry_outlook");
+        assertTrue(rumorSupported.isEmpty(), "每月发薪/行业经验/可能下滑等表述绝不可错误解锁客观维度");
         var guardedRumor = AiDeepAnalysisService.parseAndGuardDimensions(dimsJson, false, rumorSupported);
         assertEquals(ScoringModels.STATUS_UNKNOWN, guardedRumor.get(ScoringModels.DIM_PROJECT_FUNDING).getStatus());
         assertEquals(ScoringModels.STATUS_UNKNOWN, guardedRumor.get(ScoringModels.DIM_INDUSTRY_OUTLOOK).getStatus());
+
+        // 面试考题补充与复盘笔记中的会议密码/测评 token 链接必须被行内清洗，且不破坏正常考题文本
+        String sanitizedFocus = ReflectionTestUtils.invokeMethod(
+                AiDeepAnalysisService.class,
+                "sanitizeCustomFocusNote",
+                "压力面演练，腾讯会议密码：654321，测评链接 token=abcd1234efgh，备考重点是渠道定价"
+        );
+        assertNotNull(sanitizedFocus);
+        assertTrue(sanitizedFocus.contains("压力面演练"));
+        assertTrue(sanitizedFocus.contains("渠道定价"));
+        assertFalse(sanitizedFocus.contains("654321"));
+        assertFalse(sanitizedFocus.contains("abcd1234efgh"));
     }
 
     private static void assertSanitized(String prompt, String label) {

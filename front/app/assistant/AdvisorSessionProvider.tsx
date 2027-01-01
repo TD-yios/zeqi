@@ -581,10 +581,10 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
     if (clearDraft) {
       setDraft('')
       setAttachments([])
-      // 保留由业务页锚定的 scope 上下文（如岗位详情/抽屉），仅清掉单次临时的追问绑定
+      // 保留由业务页锚定的 scope 上下文（如岗位详情/抽屉），同时消费掉一次性的追问与改稿 sceneHint 授权
       if (context && !activeScopeKey) setContext(null)
-      else if (context?.questionId) {
-        setContext({ ...context, questionId: undefined, expectedUpdatedAt: undefined })
+      else if (context?.questionId || context?.sceneHint) {
+        setContext({ ...context, questionId: undefined, expectedUpdatedAt: undefined, sceneHint: undefined })
       }
     }
     setStreaming(true)

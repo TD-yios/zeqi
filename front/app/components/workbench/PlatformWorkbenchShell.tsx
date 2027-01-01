@@ -46,6 +46,7 @@ import PlatformExpectationsCard from '@/app/components/PlatformExpectationsCard'
 import { usePlatformTracks } from '@/app/components/usePlatformTracks'
 import PreScanCheckModal, { shouldPromptPreScanCheck } from '@/app/components/PreScanCheckModal'
 import CommercialPlatformTour from '@/app/components/workbench/CommercialPlatformTour'
+import { UrlSearchWatcher } from '@/app/components/UrlSearchWatcher'
 import {
   FloatingTabBar,
   FloatingTopBar,
@@ -294,10 +295,12 @@ export default function PlatformWorkbenchShell({
     triggerMonitorRefresh()
   }, [configSavedSeq, triggerMonitorRefresh])
 
-  // 解析 URL 深度直达参数（与 Boss 页签对齐）
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const params = new URLSearchParams(window.location.search)
+  const urlInitializedRef = useRef(false)
+  // 解析 URL 深度直达参数（支持跨页与同平台参谋抽屉链接即时同步）
+  const applyUrlSearch = useCallback((search: string) => {
+    const isInitial = !urlInitializedRef.current
+    urlInitializedRef.current = true
+    const params = new URLSearchParams(search)
     const tab = params.get('tab')
     if (tab === 'charts' || tab === 'jobs' || tab === 'advisor' || tab === 'config') {
       setActiveViewState(tab)
@@ -308,7 +311,7 @@ export default function PlatformWorkbenchShell({
       if (Number.isFinite(parsedTid) && parsedTid > 0) {
         setSelectedTrackId(parsedTid)
       }
-    } else {
+    } else if (isInitial) {
       try {
         const saved = window.localStorage.getItem(trackStorageKey)
         if (saved && /^\d+$/.test(saved)) {
@@ -859,6 +862,7 @@ export default function PlatformWorkbenchShell({
 
   return (
     <div className="space-y-3.5">
+      <UrlSearchWatcher onSearchChange={applyUrlSearch} />
       {/* 无框通透顶栏：左 平台身份态 | 中 居中悬浮白底胶囊 4-Tab | 右 核心扫描操作 + 记录 */}
       <FloatingTopBar
         left={

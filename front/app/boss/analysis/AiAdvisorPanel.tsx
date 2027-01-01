@@ -19,11 +19,11 @@ import { getPlatformDescriptor, type PlatformId } from "@/lib/platforms"
 import {
   appendCustomFocusSnippet,
   getInterviewRoundMeta,
-  inferInterviewRoundType,
   INTERVIEW_CUSTOM_FOCUS_CHIPS,
   INTERVIEW_CUSTOM_FOCUS_MAX_LEN,
   INTERVIEW_ROUND_OPTIONS,
   listSavedInterviewRounds,
+  parseExplicitInterviewRoundParam,
   pickDefaultInterviewRound,
   resolveInterviewPrepForRound,
   type InterviewRoundType,
@@ -393,6 +393,7 @@ export default function AiAdvisorPanel({
     platform: PlatformId
     jobId: number
     stage: "stage1" | "stage2" | "stage3"
+    notified?: boolean
   } | null>(null)
   const [selectedJobId, setSelectedJobId] = useState<number | null>(focusJobId ?? null)
   const [activeStageTab, setActiveStageTab] = useState<"stage1" | "stage2" | "stage3">("stage1")
@@ -457,7 +458,7 @@ export default function AiAdvisorPanel({
     pendingFocusRoundRef.current = null
   }
   const effectiveTrackerRound = report?.tracker?.interviewRound ?? selectedPoolItem?.tracker?.interviewRound ?? null
-  const inferredTrackerRound = inferInterviewRoundType(effectiveTrackerRound)
+  const inferredTrackerRound = parseExplicitInterviewRoundParam(effectiveTrackerRound)
   const pendingFocusRound =
     pendingFocusRoundRef.current?.jobId === selectedJobId ? pendingFocusRoundRef.current.round : null
   const selectedPrepRound: InterviewRoundType =
@@ -630,6 +631,18 @@ export default function AiAdvisorPanel({
         if (selectedTrackId == null) {
           pendingFocusJobRef.current = null
           pendingFocusRoundRef.current = null
+          setNotice({
+            success: false,
+            tone: "warn",
+            text: "目标岗位暂未进入深度研判池，可先前往「岗位列表」发起深度研判后再查看面试攻略。",
+          })
+        } else if (!pendingFocus.notified) {
+          pendingFocus.notified = true
+          setNotice({
+            success: false,
+            tone: "warn",
+            text: "目标岗位不在当前方向的深度研判池中，可切换上方「全部方向」或核对岗位所属方向。",
+          })
         }
       }
 
@@ -744,8 +757,19 @@ export default function AiAdvisorPanel({
   }, [platform])
 
   const handleTrackerChanged = (jobId: number, tracker: ApplicationTracker | null) => {
-    if (pendingFocusRoundRef.current?.jobId === jobId) {
+    const prevTrackerRound =
+      (report?.jobId === jobId ? report?.tracker?.interviewRound : undefined) ??
+      items.find((item) => item.jobId === jobId)?.tracker?.interviewRound ??
+      inactiveItems.find((item) => item.jobId === jobId)?.tracker?.interviewRound ??
+      ""
+    const nextTrackerRound = tracker?.interviewRound ?? ""
+    const roundChanged = prevTrackerRound.trim() !== nextTrackerRound.trim()
+    if (roundChanged && pendingFocusRoundRef.current?.jobId === jobId) {
       pendingFocusRoundRef.current = null
+    }
+    if (roundChanged && selectedJobIdRef.current === jobId) {
+      const currentScopeKey = reportScopeRef.current.key
+      setRoundChoice((prev) => (prev?.key === currentScopeKey ? null : prev))
     }
     setItems((prev) => prev.map((item) => item.jobId === jobId ? { ...item, tracker } : item))
     setReport((prev) => prev?.jobId === jobId ? { ...prev, tracker } : prev)
@@ -761,6 +785,22 @@ export default function AiAdvisorPanel({
     if (selected != null) void loadSelectedReport(selected, true)
     void loadPool(true)
   }
+
+  // 监听参谋抽屉/内嵌抽屉一键生成攻略后的实时刷新广播，确保底层报告立即呈现最新分轮攻略
+  useEffect(() => {
+    const onPrepUpdated = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ platform?: string; jobId?: number }>).detail
+      if (!detail?.jobId) return
+      if (detail.platform && getPlatformDescriptor(detail.platform).platform !== platform) return
+      void loadPool(true)
+      if (selectedJobIdRef.current === detail.jobId) {
+        void loadSelectedReport(detail.jobId, true)
+        setReportRefreshSeq((n) => n + 1)
+      }
+    }
+    window.addEventListener("zeqi:interview-prep-updated", onPrepUpdated)
+    return () => window.removeEventListener("zeqi:interview-prep-updated", onPrepUpdated)
+  }, [loadPool, loadSelectedReport, platform])
 
   // 订阅队列 SSE 实时进度（复用 visibility-aware 多路复用器，不占浏览器连接）
   useEffect(() => {
@@ -1098,7 +1138,7 @@ export default function AiAdvisorPanel({
           force,
           trackId: scope.trackId,
           roundType,
-          customFocusNote: trimmedFocus || undefined,
+          customFocusNote: trimmedFocus,
         }),
       })
       const data = await res.json().catch(() => ({}))

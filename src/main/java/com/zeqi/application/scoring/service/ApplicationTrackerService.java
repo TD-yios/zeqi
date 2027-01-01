@@ -663,7 +663,8 @@ public class ApplicationTrackerService implements ApplicationRunner {
         tracker.setJobKey(jobKey);
         tracker.setSourceRowId(job.getId());
         List<Long> jobTracks = JobTrackService.parseTrackIds(job.getTrackIdsJson());
-        if (!jobTracks.isEmpty()) {
+        // 仅当岗位唯一归属单个方向时默认绑定，避免多方向岗位盲绑首项导致与后续实际研判/攻略方向错位
+        if (jobTracks.size() == 1) {
             tracker.setTrackId(jobTracks.get(0));
         }
         tracker.setCompanyName(job.getCompanyName());
@@ -1485,25 +1486,25 @@ public class ApplicationTrackerService implements ApplicationRunner {
             }
         }
 
-        Set<String> prepKeys = new HashSet<>();
-        Map<String, Long> evalTrackByKey = new HashMap<>();
+        Map<String, LinkedHashSet<Long>> prepTracksByKey = new HashMap<>();
+        Map<String, LinkedHashSet<Long>> aiTracksByKey = new HashMap<>();
         if (evaluationMapper != null) {
             QueryWrapper<JobEvaluationEntity> aiQw = new QueryWrapper<JobEvaluationEntity>()
-                    .eq("eval_stage", ScoringModels.STAGE_AI_DEEP);
+                    .eq("eval_stage", ScoringModels.STAGE_AI_DEEP)
+                    .orderByDesc("updated_at");
             if (filterPlatform != null) {
                 aiQw.eq("platform", filterPlatform);
             }
             for (JobEvaluationEntity e : evaluationMapper.selectList(aiQw)) {
                 if (e.getJobKey() == null) continue;
                 String key = ScoringModels.normalizePlatform(e.getPlatform()) + ":" + e.getJobKey();
+                Long tid = e.getTrackId() != null && e.getTrackId() > 0 ? e.getTrackId() : null;
+                if (tid != null) {
+                    aiTracksByKey.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(tid);
+                }
                 boolean hasPrep = AiDeepAnalysisService.parseInterviewPrep(e.getInterviewPrepJson()) != null;
-                if (hasPrep) {
-                    prepKeys.add(key);
-                    if (e.getTrackId() != null && e.getTrackId() > 0) {
-                        evalTrackByKey.put(key, e.getTrackId());
-                    }
-                } else if (e.getTrackId() != null && e.getTrackId() > 0) {
-                    evalTrackByKey.putIfAbsent(key, e.getTrackId());
+                if (hasPrep && tid != null) {
+                    prepTracksByKey.computeIfAbsent(key, k -> new LinkedHashSet<>()).add(tid);
                 }
             }
         }
@@ -1517,19 +1518,28 @@ public class ApplicationTrackerService implements ApplicationRunner {
             if (!STAGE_REJECTED.equals(st) && !STAGE_WITHDRAWN.equals(st)) {
                 String compositeKey = ScoringModels.normalizePlatform(row.getPlatform()) + ":" + row.getJobKey();
                 BossJobDataEntity job = jobByPlatformKey.get(compositeKey);
-                ApplicationTrackerDto dto = toDto(row, job != null ? job.getSalary() : null, prepKeys.contains(compositeKey));
+                LinkedHashSet<Long> prepTracks = prepTracksByKey.getOrDefault(compositeKey, new LinkedHashSet<>());
+                LinkedHashSet<Long> aiTracks = aiTracksByKey.getOrDefault(compositeKey, new LinkedHashSet<>());
+
+                Long effectiveTrackId = row.getTrackId() != null && row.getTrackId() > 0 ? row.getTrackId() : null;
+                if (effectiveTrackId == null) {
+                    if (!prepTracks.isEmpty()) {
+                        effectiveTrackId = prepTracks.iterator().next();
+                    } else if (!aiTracks.isEmpty()) {
+                        effectiveTrackId = aiTracks.iterator().next();
+                    } else if (job != null) {
+                        List<Long> jobTracks = JobTrackService.parseTrackIds(job.getTrackIdsJson());
+                        if (!jobTracks.isEmpty()) effectiveTrackId = jobTracks.get(0);
+                    }
+                }
+                boolean hasPrepForEffectiveTrack = effectiveTrackId != null && prepTracks.contains(effectiveTrackId);
+
+                ApplicationTrackerDto dto = toDto(row, job != null ? job.getSalary() : null, hasPrepForEffectiveTrack);
                 if (job != null && job.getId() != null) {
                     dto.setSourceRowId(job.getId());
                 }
-                if (dto.getTrackId() == null || dto.getTrackId() <= 0) {
-                    Long fallbackTrack = evalTrackByKey.get(compositeKey);
-                    if (fallbackTrack == null && job != null) {
-                        List<Long> jobTracks = JobTrackService.parseTrackIds(job.getTrackIdsJson());
-                        if (!jobTracks.isEmpty()) fallbackTrack = jobTracks.get(0);
-                    }
-                    if (fallbackTrack != null && fallbackTrack > 0) {
-                        dto.setTrackId(fallbackTrack);
-                    }
+                if (effectiveTrackId != null && effectiveTrackId > 0) {
+                    dto.setTrackId(effectiveTrackId);
                 }
                 activeDtos.add(dto);
             }

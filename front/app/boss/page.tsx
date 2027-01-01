@@ -31,6 +31,7 @@ import CollectionBudgetPresetsBar from '@/app/components/CollectionBudgetPresets
 import PendingQueueWaterlineControl from '@/app/components/PendingQueueWaterlineControl'
 import ManualBatchDeliverLimitCard from '@/app/components/ManualBatchDeliverLimitCard'
 import UnrestrictedPlatformLimitsCard, { usePlatformLimitsMode } from '@/app/components/UnrestrictedPlatformLimitsCard'
+import { UrlSearchWatcher } from '@/app/components/UrlSearchWatcher'
 import { API_BASE } from '@/lib/api'
 import { useAuthLock } from '@/app/components/AuthLockProvider'
 import {
@@ -314,10 +315,12 @@ export default function BossPage() {
     }
   }, [])
 
-  // 支持从首页指挥台直达具体视图、预设筛选或平台配置（纯客户端读取 URL 参数，兼容 Next.js 静态导出）
-  useEffect(() => {
-    if (typeof window === 'undefined') return
-    const params = new URLSearchParams(window.location.search)
+  const urlInitializedRef = useRef(false)
+  // 支持从首页指挥台或同平台右侧参谋抽屉直达具体视图、轮次、预设筛选或平台配置（响应 URL 查询参数变化，兼容静态导出）
+  const applyUrlSearch = useCallback((search: string) => {
+    const isInitial = !urlInitializedRef.current
+    urlInitializedRef.current = true
+    const params = new URLSearchParams(search)
     const tab = params.get('tab')
     if (tab === 'charts' || tab === 'jobs' || tab === 'advisor' || tab === 'config') {
       setActiveViewState(tab)
@@ -332,7 +335,7 @@ export default function BossPage() {
       if (Number.isFinite(parsedTid) && parsedTid > 0) {
         setSelectedTrackId(parsedTid)
       }
-    } else {
+    } else if (isInitial) {
       try {
         const saved = window.localStorage.getItem('zeqi:selected-track:boss')
         if (saved && /^\d+$/.test(saved)) {
@@ -1420,6 +1423,7 @@ export default function BossPage() {
 
   return (
     <div className="space-y-3.5">
+      <UrlSearchWatcher onSearchChange={applyUrlSearch} />
       {/* 无框通透顶栏：左 平台身份态 | 中 独立居中悬浮胶囊 Tab | 右 核心扫描操作 + 记录 */}
       <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-x-2 xl:gap-x-3 gap-y-2 2xl:grid 2xl:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] 2xl:items-center px-0.5 py-0.5">
         {/* 左：品牌 + 账号态（点击已登录展开退出入口） + 轻量运行摘要 */}

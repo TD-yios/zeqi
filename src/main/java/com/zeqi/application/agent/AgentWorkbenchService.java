@@ -204,14 +204,19 @@ public class AgentWorkbenchService {
     private void collectInterviewProgress(List<WorkbenchProgressItem> progress, boolean chatReady) {
         try {
             var rows = store.db.queryForList("""
-                    SELECT platform, source_row_id, company_name, job_name, stage, next_action_at
+                    SELECT platform, job_key, source_row_id, track_id, company_name, job_name, stage, next_action_at
                     FROM job_application_tracker
                     WHERE removed_at IS NULL AND stage IN ('INTERVIEW_SCHEDULED','INTERVIEWING')
                     ORDER BY coalesce(next_action_at, updated_at) ASC LIMIT 2
                     """);
             for (var r : rows) {
                 String platform = Objects.toString(r.get("platform"), "boss");
+                String jobKey = Objects.toString(r.get("job_key"), "").trim();
                 Long jobId = r.get("source_row_id") instanceof Number n ? n.longValue() : null;
+                Long trackId = r.get("track_id") instanceof Number n && n.longValue() > 0 ? n.longValue() : null;
+                if (trackId == null && !jobKey.isBlank()) {
+                    trackId = resolveTrackIdFromEvaluation(platform, jobKey);
+                }
                 String company = Objects.toString(r.get("company_name"), "目标公司");
                 String title = Objects.toString(r.get("job_name"), "目标岗位");
                 String nextAt = Objects.toString(r.get("next_action_at"), "");
@@ -219,7 +224,7 @@ public class AgentWorkbenchService {
                         ? "已安排面试（" + nextAt.replace('T', ' ').substring(0, Math.min(16, nextAt.length())) + "），建议提前过一遍针对你真实经历的面试追问。"
                         : "正在面试推进中，可结合你的补充经历梳理 STAR 回答要点。";
                 progress.add(new WorkbenchProgressItem(
-                        "INTERVIEW", platform, jobId, null, company, title, summary,
+                        "INTERVIEW", platform, jobId, trackId, company, title, summary,
                         chatReady ? "帮我准备面试" : "查看面试与 Offer",
                         chatReady ? "CHAT_PROMPT" : "NAVIGATE",
                         "/offers",
@@ -227,6 +232,22 @@ public class AgentWorkbenchService {
                 ));
             }
         } catch (Exception ignored) {}
+    }
+
+    private Long resolveTrackIdFromEvaluation(String platform, String jobKey) {
+        try {
+            var evals = store.db.queryForList("""
+                    SELECT track_id FROM job_evaluation
+                    WHERE platform=? AND job_key=? AND eval_stage='AI_DEEP' AND track_id IS NOT NULL AND track_id > 0
+                    ORDER BY CASE WHEN interview_prep_json IS NOT NULL AND trim(interview_prep_json)<>'' THEN 0 ELSE 1 END,
+                             updated_at DESC
+                    LIMIT 1
+                    """, platform, jobKey);
+            if (!evals.isEmpty() && evals.getFirst().get("track_id") instanceof Number n && n.longValue() > 0) {
+                return n.longValue();
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private void collectPendingDraftProgress(List<WorkbenchProgressItem> progress, int maxItems) {

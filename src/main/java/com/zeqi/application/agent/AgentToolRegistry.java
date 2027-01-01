@@ -55,8 +55,17 @@ public class AgentToolRegistry {
     public record ToolOutcome(boolean ok, String sanitizedOutput, List<AgentCard> cards, String error) {}
 
     private static final Pattern CLAUSE_SPLIT = Pattern.compile("[，,。；;！？!\\r\\n]+");
+    /** 明确禁止改动整份简历/草稿的指令（全局最高优先级，排除“别改简历里的教育背景”这类局部约束）。 */
+    private static final Pattern WHOLE_RESUME_FORBID_CLAUSE = Pattern.compile(
+            "((先)?(不|别|勿|不要|不用|无需|不必|暂不|先不|先别|别帮我|不要帮我|不需要).{0,6}(改|优化|定制|重写|润色|生成|更新|动|写进|融入).{0,4}(我的|这份|当前|原)?(简历|草稿)(?!里的|中的|的(?:教育|基本|学历|联系|个人))"
+            + "|(我的|这份|当前)?(简历|草稿)(?!里的|中的).{0,4}(先)?(不|别|勿|不要|不用|无需|不必|暂不|先不|先别).{0,4}(改|优化|定制|重写|润色|生成|更新|动))"
+    );
+    private static final Pattern ADVISORY_OR_ORAL_ONLY_CLAUSE = Pattern.compile(
+            "((怎么|如何|怎样|应该怎么|该怎么|能不能|要不要|是否需要|讲讲|说说|聊聊|分析一下|看看|看一下).{0,6}(改|优化|定制|重写|润色)"
+            + "|(润色|改写|优化)成.{0,6}(口语|面试|自我介绍|回答|话术))"
+    );
     private static final Pattern POSITIVE_TAILOR_CLAUSE = Pattern.compile(
-            "(改.{0,6}简历|简历.{0,6}(改|优化|定制|润色|重写|调整|草稿|更新)"
+            "(改.{0,6}简历|简历.{0,6}(改|优化|定制|润色|重写|调整|更新)"
             + "|定制.{0,6}简历|优化.{0,6}简历|重写.{0,6}简历|润色.{0,6}简历"
             + "|生成.{0,6}(定制|简历|草稿)|融入.{0,6}(简历|草稿)|写进.{0,6}(简历|草稿)|更新.{0,6}草稿"
             + "|(把|将).{0,18}(项目|经历|亮点|简介|描述).{0,10}(重写|改写|润色|优化|改一版|重写一版))"
@@ -67,23 +76,33 @@ public class AgentToolRegistry {
     );
 
     /**
-     * 服务端轻量写入授权判定（按分句判定而非整句一票否决）：
-     * 既拦截“先不要改简历，帮我看看这个岗位值不值得投”等纯分析场景，
-     * 也放行“不要改教育背景，把项目经历重写一版”等带局部约束的正向改简历指令。
+     * 服务端轻量写入授权判定（整份禁改最高优先 + 分句正向判定）：
+     * 1）任一分句明确要求“不要改简历/先别动草稿”时，即便携带快捷 sceneHint 也一律拦截；
+     * 2）局部约束（如“不要改教育背景，把项目经历重写一版”）正常放行；纯咨询（如“我的简历应该怎么改”）不直接触发写草稿。
      */
     public static boolean isTailorIntentAuthorized(ChatRequest req) {
         if (req == null) return false;
+        String msg = Objects.toString(req.message(), "").trim();
+        if (!msg.isEmpty()) {
+            for (String clause : CLAUSE_SPLIT.split(msg)) {
+                String c = clause.trim();
+                if (!c.isEmpty() && WHOLE_RESUME_FORBID_CLAUSE.matcher(c).find()) {
+                    return false;
+                }
+            }
+        }
         if ("TAILOR_RESUME".equalsIgnoreCase(Objects.toString(req.sceneHint(), "").trim())) return true;
         if (req.questionId() != null && !req.questionId().isBlank()) return true;
-        String msg = Objects.toString(req.message(), "").trim();
         if (msg.isEmpty()) return false;
+        boolean hasPositive = false;
         for (String clause : CLAUSE_SPLIT.split(msg)) {
             String c = clause.trim();
             if (c.isEmpty()) continue;
             if (NEGATIVE_TAILOR_CLAUSE.matcher(c).find()) continue;
-            if (POSITIVE_TAILOR_CLAUSE.matcher(c).find()) return true;
+            if (ADVISORY_OR_ORAL_ONLY_CLAUSE.matcher(c).find()) continue;
+            if (POSITIVE_TAILOR_CLAUSE.matcher(c).find()) hasPositive = true;
         }
-        return false;
+        return hasPositive;
     }
 
     private static final ToolExecutionContext INTERNAL_READ_CTX =
@@ -432,18 +451,20 @@ public class AgentToolRegistry {
                 ? preferUserStr(ctxReq.platform(), args, "platform")
                 : optStr(args, "platform", ctxReq != null ? ctxReq.platform() : null);
         Long jobId = preferUserLong(pinnedJobId, args, "jobId");
+        Long trackId = preferUserLong(ctxReq != null ? ctxReq.trackId() : null, args, "trackId");
         String companyName = preferUserStr(ctxReq != null ? ctxReq.companyName() : null, args, "companyName");
         String industry = preferUserStr(ctxReq != null ? ctxReq.industry() : null, args, "industry");
         String city = preferUserStr(ctxReq != null ? ctxReq.city() : null, args, "city");
         if (industry == null) industry = "";
         if (city == null) city = "";
         String jobKey = null;
+        String jobUrl = null;
 
         // 优先从当前绑定岗位提取准确的公司名、行业、城市和 jobKey，避免按模糊名称串查子公司
         if (toolFacade != null && jobId != null && jobId > 0) {
             try {
                 Map<String, Object> det = toolFacade.getJobDetail(null, platform, jobId, null,
-                        ctxReq != null ? ctxReq.trackId() : null, INTERNAL_READ_CTX);
+                        trackId, INTERNAL_READ_CTX);
                 if (det.get("job") instanceof Map<?, ?> j) {
                     if (companyName == null || companyName.isBlank()) {
                         companyName = Objects.toString(j.get("company"), "").trim();
@@ -454,10 +475,14 @@ public class AgentToolRegistry {
                     if (city == null || city.isBlank()) {
                         city = Objects.toString(j.get("location"), "").trim();
                     }
+                    String rawUrl = Objects.toString(j.get("jobUrl"), "").trim();
+                    if (!rawUrl.isEmpty()) jobUrl = rawUrl;
                 }
-                if (det.get("jobRef") instanceof String ref && ref.contains(":")) {
-                    // jobRef 形如 boss:id:101 或 boss:key:...
-                    jobKey = Objects.toString(det.get("jobKey"), null);
+                if (det.get("jobKey") instanceof String jk && !jk.isBlank()) {
+                    jobKey = jk;
+                }
+                if ((trackId == null || trackId <= 0) && det.get("trackId") instanceof Number tn && tn.longValue() > 0) {
+                    trackId = tn.longValue();
                 }
             } catch (Exception ignored) {}
         }
@@ -480,8 +505,13 @@ public class AgentToolRegistry {
 
         if (companyResearchService != null) {
             try {
+                String normPlatform = platform != null && !platform.isBlank() ? ScoringModels.normalizePlatform(platform) : null;
                 CompanyResearchService.CachedCompanyResearch cached =
-                        companyResearchService.getCachedCompanyResearch(companyName, industry, city);
+                        (ScoringModels.PLATFORM_ZHILIAN.equals(normPlatform) && (jobKey != null || jobUrl != null))
+                                ? companyResearchService.getCachedCompanyResearch(
+                                        companyName, industry, city,
+                                        new CompanyResearchService.PlatformCardHint(normPlatform, null, jobKey, jobUrl))
+                                : companyResearchService.getCachedCompanyResearch(companyName, industry, city);
                 hasCachedResearch = cached.hasCachedResearch();
                 cacheExpired = cached.cacheExpired();
                 searchConfigured = cached.searchConfigured();
@@ -593,6 +623,7 @@ public class AgentToolRegistry {
         if (!city.isBlank()) cardPayload.put("city", city);
         if (platform != null && !platform.isBlank()) cardPayload.put("platform", ScoringModels.normalizePlatform(platform));
         if (jobId != null && jobId > 0) cardPayload.put("jobId", jobId);
+        if (trackId != null && trackId > 0) cardPayload.put("trackId", trackId);
         cardPayload.put("hasCachedResearch", hasCachedResearch);
         cardPayload.put("cacheExpired", cacheExpired);
         cardPayload.put("searchConfigured", searchConfigured);
@@ -738,11 +769,20 @@ public class AgentToolRegistry {
             out.put("jobDetail", compactJobDetail);
         }
 
+        List<M3DecisionModels.JobIntelLogDto> currentIntelLogs = List.of();
+        if (jobIntelService != null && platform != null && jobKey != null && !jobKey.isBlank()) {
+            try {
+                List<M3DecisionModels.JobIntelLogDto> fetched = jobIntelService.listIntelLogs(platform, jobKey);
+                if (fetched != null) currentIntelLogs = fetched;
+            } catch (Exception ignored) {}
+        }
+
         // 优先把高价值的 Stage 2 面试攻略、已确认经历与一手情报放在 JSON 前段，防止超长 JD 挤掉攻略触发 8000 字截断；
         // 严格按 track_id 隔离，避免同一岗位在不同求职方向间串用面试攻略。
         boolean hasStage1Eval = false;
         boolean hasExactRoundPrep = false;
         boolean prepStale = false;
+        boolean intelUpdatedAfterPrep = false;
         List<String> savedRoundKeys = new ArrayList<>();
         if (agentStore != null && platform != null && ((jobId != null && jobId > 0) || (jobKey != null && !jobKey.isBlank()))) {
             try {
@@ -816,12 +856,22 @@ public class AgentToolRegistry {
                                             && !Objects.equals(chosen.getSourceAnalyzedAt(), evalAnalyzedAt))
                                             || (evalScoringRev != null && chosen.getSourceScoringRevision() != null
                                             && !Objects.equals(chosen.getSourceScoringRevision(), evalScoringRev));
-                                    if (exactRoundHit) prepStale = roundStale;
+                                    String usedIntelHash = chosen.getSourceIntelInputHash();
+                                    boolean intelChanged = jobIntelService != null && (usedIntelHash == null
+                                            ? !currentIntelLogs.isEmpty()
+                                            : !JobIntelService.matchesStoredIntelHash(usedIntelHash, currentIntelLogs));
+                                    if (exactRoundHit) {
+                                        prepStale = roundStale;
+                                        intelUpdatedAfterPrep = intelChanged;
+                                    }
                                     existingPrep.put("matchedRoundType", Phase3Models.normalizeInterviewRoundType(chosen.getRoundType()));
                                     existingPrep.put("matchedRoundLabel", Phase3Models.interviewRoundLabel(chosen.getRoundType()));
                                     existingPrep.put("stale", roundStale);
-                                    if (roundStale) {
-                                        existingPrep.put("staleNotice", "该轮攻略生成于旧版研判，请仅作历史参考，并优先以最新岗位要求、简历与一手情报为准。");
+                                    existingPrep.put("intelUpdatedAfterPrep", intelChanged);
+                                    if (roundStale || intelChanged) {
+                                        existingPrep.put("staleNotice", intelChanged && !roundStale
+                                                ? "你在生成该轮攻略后补充或修改了一手情报，请优先以最新 confirmedJobIntel 为准，并提示用户可点击下方卡片更新本轮攻略。"
+                                                : "该轮攻略生成于旧版研判，请仅作历史参考，并优先以最新岗位要求、简历与一手情报为准。");
                                     }
                                     if (chosen.getMarkdownBrief() != null && !chosen.getMarkdownBrief().isBlank()) {
                                         existingPrep.put("stage2Prep", AgentEgressSanitizer.clip(chosen.getMarkdownBrief(), 2000));
@@ -876,13 +926,8 @@ public class AgentToolRegistry {
                 out.put("confirmedExperiences", AgentEgressSanitizer.clip(interviewCtx.text(), 600));
             }
         }
-        if (jobIntelService != null && platform != null && jobKey != null && !jobKey.isBlank()) {
-            try {
-                var logs = jobIntelService.listIntelLogs(platform, jobKey);
-                if (!logs.isEmpty()) {
-                    out.put("confirmedJobIntel", selectRecentIntelForAgent(logs, 5, 350, 1200));
-                }
-            } catch (Exception ignored) {}
+        if (!currentIntelLogs.isEmpty()) {
+            out.put("confirmedJobIntel", selectRecentIntelForAgent(currentIntelLogs, 5, 350, 1200));
         }
         Map<String, Object> reviewedDraft = buildReviewedTailoredDraft(ctxReq);
         if (reviewedDraft != null) {
@@ -904,6 +949,7 @@ public class AgentToolRegistry {
             prepCard.put("hasStage1Eval", hasStage1Eval);
             prepCard.put("hasExactRoundPrep", hasExactRoundPrep);
             prepCard.put("prepStale", prepStale);
+            prepCard.put("intelUpdatedAfterPrep", intelUpdatedAfterPrep);
             prepCard.put("savedRounds", savedRoundKeys);
             String routeSeg = ScoringModels.PLATFORM_JOB51.equals(normPlatform) ? "51job" : normPlatform;
             StringBuilder href = new StringBuilder("/")

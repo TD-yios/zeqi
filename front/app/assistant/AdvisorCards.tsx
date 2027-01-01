@@ -50,11 +50,12 @@ type TrackOption = {
 }
 
 function JobRecommendationsCard({
-  payload, onTailorJob, zeroKeyMode = false,
+  payload, onTailorJob, zeroKeyMode = false, onNavigateLink,
 }: {
   payload: Record<string, unknown>
   onTailorJob: (prompt: string, ctx: ChatContextAttachment) => void
   zeroKeyMode?: boolean
+  onNavigateLink?: () => void
 }) {
   const items = Array.isArray(payload.items) ? (payload.items as JobRecItem[]) : []
   if (!items.length) return null
@@ -133,6 +134,7 @@ function JobRecommendationsCard({
                 <Link
                   href={href}
                   prefetch={false}
+                  onClick={() => onNavigateLink?.()}
                   className={
                     zeroKeyMode
                       ? secondary + ' inline-flex h-7 items-center gap-0.5 rounded-md px-2.5 text-xs font-medium'
@@ -774,11 +776,12 @@ function JobIntelProposalCard({
 }
 
 function CompanyBriefCard({
-  payload, zeroKeyMode = false, onFollowUpPrompt,
+  payload, zeroKeyMode = false, onFollowUpPrompt, onNavigateLink,
 }: {
   payload: Record<string, unknown>
   zeroKeyMode?: boolean
   onFollowUpPrompt?: (prompt: string, ctx: ChatContextAttachment) => void
+  onNavigateLink?: () => void
 }) {
   const companyName = String(payload.companyName || '')
   if (!companyName) return null
@@ -786,6 +789,7 @@ function CompanyBriefCard({
   const city = typeof payload.city === 'string' ? payload.city : ''
   const platform = typeof payload.platform === 'string' && payload.platform ? payload.platform : undefined
   const jobId = typeof payload.jobId === 'number' && payload.jobId > 0 ? payload.jobId : undefined
+  const trackId = typeof payload.trackId === 'number' && payload.trackId > 0 ? payload.trackId : undefined
   const searchConfigured = payload.searchConfigured === true
   const zhilianCardSupported = payload.zhilianCardSupported === true
 
@@ -807,7 +811,7 @@ function CompanyBriefCard({
   const [summaryPreview, setSummaryPreview] = useState('')
   const [err, setErr] = useState('')
 
-  const canRunOneClick = (!hasCache || cacheExpired) && (searchConfigured || zhilianCardSupported || !zeroKeyMode)
+  const canRunOneClick = (!hasCache || cacheExpired) && (searchConfigured || zhilianCardSupported)
   const zhilianOnly = !searchConfigured && zhilianCardSupported
 
   async function runCompanyResearchNow() {
@@ -867,7 +871,7 @@ function CompanyBriefCard({
               : '暂无联网背调缓存'}
           </span>
         </div>
-        <Link href={exploreHref} prefetch={false} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
+        <Link href={exploreHref} prefetch={false} onClick={() => onNavigateLink?.()} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
           {hasCache ? '查看完整背调' : '去背调页'} <ArrowUpRight size={12} />
         </Link>
       </div>
@@ -941,6 +945,7 @@ function CompanyBriefCard({
                 city: city || undefined,
                 platform,
                 jobId,
+                trackId,
               }
             )}
           >
@@ -953,11 +958,12 @@ function CompanyBriefCard({
 }
 
 function InterviewPrepActionCard({
-  payload, zeroKeyMode = false, onFollowUpPrompt,
+  payload, zeroKeyMode = false, onFollowUpPrompt, onNavigateLink,
 }: {
   payload: Record<string, unknown>
   zeroKeyMode?: boolean
   onFollowUpPrompt?: (prompt: string, ctx: ChatContextAttachment) => void
+  onNavigateLink?: () => void
 }) {
   const platform = typeof payload.platform === 'string' && payload.platform ? payload.platform : ''
   const jobId = typeof payload.jobId === 'number' && payload.jobId > 0 ? payload.jobId : null
@@ -970,14 +976,17 @@ function InterviewPrepActionCard({
   const roundLabel = String(payload.roundLabel || getInterviewRoundMeta(roundType).label)
   const hasStage1Eval = payload.hasStage1Eval === true
   const initialHasExact = payload.hasExactRoundPrep === true
-  const initialStale = payload.prepStale === true
+  const initialIntelUpdated = payload.intelUpdatedAfterPrep === true
+  const initialStale = payload.prepStale === true || initialIntelUpdated
   const savedRounds = Array.isArray(payload.savedRounds) ? (payload.savedRounds as string[]) : []
   const routeBase = getPlatformDescriptor(platform).routePath
   const stage2Href = `${routeBase}?tab=advisor&jobId=${jobId}&stage=stage2&round=${encodeURIComponent(roundType)}${trackId ? `&trackId=${trackId}` : ''}`
-  const stage1Href = `${routeBase}?tab=advisor&jobId=${jobId}${trackId ? `&trackId=${trackId}` : ''}`
+  // 尚未完成 Stage 1 研判的岗位不在深度研判池中，直达该岗详情页发起研判，避免落到研判池里的其他岗位
+  const stage1Href = `${routeBase}?tab=jobs&jobId=${jobId}${trackId ? `&trackId=${trackId}` : ''}`
 
   const [hasExactPrep, setHasExactPrep] = useState(initialHasExact)
   const [prepStale, setPrepStale] = useState(initialStale)
+  const [intelUpdated, setIntelUpdated] = useState(initialIntelUpdated)
   const [busy, setBusy] = useState(false)
   const [queuedStage1, setQueuedStage1] = useState(false)
   const [doneMsg, setDoneMsg] = useState('')
@@ -1012,9 +1021,15 @@ function InterviewPrepActionCard({
       const qs = Array.isArray(prep.predictedQuestions) ? prep.predictedQuestions.length : 0
       setHasExactPrep(true)
       setPrepStale(false)
+      setIntelUpdated(false)
       setOpeningPreview(pitch.length > 140 ? `${pitch.slice(0, 140)}…` : pitch)
       setQuestionCount(qs > 0 ? qs : null)
       setDoneMsg(String(data.message || `已生成「${roundLabel}」完整面试攻略并保存到该岗位档案`))
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('zeqi:interview-prep-updated', {
+          detail: { platform, jobId, trackId, roundType },
+        }))
+      }
     } catch {
       setErr('未能连接本机服务，请稍后重试')
     } finally {
@@ -1060,11 +1075,13 @@ function InterviewPrepActionCard({
             {roundLabel}
           </span>
           <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground">
-            {hasExactPrep ? (prepStale ? '本轮攻略待更新' : '已有本轮攻略') : '尚未生成本轮攻略'}
+            {hasExactPrep
+              ? (intelUpdated ? '已有新情报待更新' : (prepStale ? '本轮攻略待更新' : '已有本轮攻略'))
+              : '尚未生成本轮攻略'}
           </span>
         </div>
-        <Link href={hasStage1Eval ? stage2Href : stage1Href} prefetch={false} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
-          {hasExactPrep ? '打开完整攻略' : '前往面试攻略页'} <ArrowUpRight size={12} />
+        <Link href={hasStage1Eval ? stage2Href : stage1Href} prefetch={false} onClick={() => onNavigateLink?.()} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
+          {hasStage1Eval ? (hasExactPrep ? '打开完整攻略' : '前往面试攻略页') : '查看岗位详情'} <ArrowUpRight size={12} />
         </Link>
       </div>
 
@@ -1195,7 +1212,7 @@ function FunnelBriefCard({ payload }: { payload: Record<string, unknown> }) {
   )
 }
 
-function UiHandoffCard({ payload }: { payload: Record<string, unknown> }) {
+function UiHandoffCard({ payload, onNavigateLink }: { payload: Record<string, unknown>; onNavigateLink?: () => void }) {
   const company = String(payload.company || '')
   const title = String(payload.jobTitle || '目标岗位')
   const href = String(payload.href || '/boss')
@@ -1210,14 +1227,14 @@ function UiHandoffCard({ payload }: { payload: Record<string, unknown> }) {
         </p>
       </div>
       <Button size="sm" asChild className="h-8 text-xs">
-        <Link href={href} prefetch={false}>前往确认投递 <ArrowUpRight size={13} /></Link>
+        <Link href={href} prefetch={false} onClick={() => onNavigateLink?.()}>前往确认投递 <ArrowUpRight size={13} /></Link>
       </Button>
     </div>
   )
 }
 
 export function AdvisorCardList({
-  cards, proposalsById, tracks = [], zeroKeyMode = false, onTailorJob, onReplyPrompt, onProposalUpdated,
+  cards, proposalsById, tracks = [], zeroKeyMode = false, onTailorJob, onReplyPrompt, onProposalUpdated, onNavigateLink,
 }: {
   cards: AgentCard[]
   proposalsById: Record<string, ProposalDto>
@@ -1226,13 +1243,14 @@ export function AdvisorCardList({
   onTailorJob: (prompt: string, ctx: ChatContextAttachment) => void
   onReplyPrompt: (text: string, ctx?: ChatContextAttachment) => void
   onProposalUpdated: (updated: ProposalDto) => void
+  onNavigateLink?: () => void
 }) {
   if (!cards || cards.length === 0) return null
   return (
     <div className="space-y-3 pt-1">
       {cards.map((c, idx) => {
         if (c.type === 'JOB_RECOMMENDATIONS') {
-          return <JobRecommendationsCard key={`rec-${idx}`} payload={c.payload} zeroKeyMode={zeroKeyMode} onTailorJob={onTailorJob} />
+          return <JobRecommendationsCard key={`rec-${idx}`} payload={c.payload} zeroKeyMode={zeroKeyMode} onTailorJob={onTailorJob} onNavigateLink={onNavigateLink} />
         }
         if (c.type === 'TAILOR_CANDIDATE') {
           return <TailorCandidateCard key={`tailor-${idx}`} payload={c.payload} onReplyPrompt={onReplyPrompt} />
@@ -1267,6 +1285,7 @@ export function AdvisorCardList({
               payload={c.payload}
               zeroKeyMode={zeroKeyMode}
               onFollowUpPrompt={onTailorJob}
+              onNavigateLink={onNavigateLink}
             />
           )
         }
@@ -1277,6 +1296,7 @@ export function AdvisorCardList({
               payload={c.payload}
               zeroKeyMode={zeroKeyMode}
               onFollowUpPrompt={onTailorJob}
+              onNavigateLink={onNavigateLink}
             />
           )
         }
@@ -1284,7 +1304,7 @@ export function AdvisorCardList({
           return <FunnelBriefCard key={`funnel-${idx}`} payload={c.payload} />
         }
         if (c.type === 'UI_HANDOFF') {
-          return <UiHandoffCard key={`handoff-${idx}`} payload={c.payload} />
+          return <UiHandoffCard key={`handoff-${idx}`} payload={c.payload} onNavigateLink={onNavigateLink} />
         }
         return null
       })}
