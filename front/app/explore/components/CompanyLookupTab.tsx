@@ -689,7 +689,9 @@ export default function CompanyLookupTab({
                               label: `公司背调 · ${research.companyName}`,
                               subtitle: [research.industry, research.cityHint].filter(Boolean).join(' · ') || undefined,
                               companyName: research.companyName,
-                              scopeKey: `company:${research.companyName}`,
+                              industry: research.industry || undefined,
+                              city: research.cityHint || undefined,
+                              scopeKey: `company:${research.scopeKey}`,
                               quickPrompts: [
                                 {
                                   label: '结合已有背调和本地岗位，分析这家公司值不值得去',

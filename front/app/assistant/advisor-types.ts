@@ -131,11 +131,14 @@ export type ChatContextAttachment = {
   subtitle?: string
   scopeKey?: string
   companyName?: string
+  industry?: string
+  city?: string
   platform?: string
   jobId?: number
   trackId?: number
   resumeId?: number
   workspaceId?: number
+  draftStage?: 'CANDIDATE' | 'ACCEPTED'
   expectedUpdatedAt?: string
   questionId?: string
   sceneHint?: string

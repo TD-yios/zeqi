@@ -99,6 +99,8 @@ export function AdvisorChatCore({
     proposalsById,
     context,
     setContext,
+    clearContext,
+    switchContextScope,
     draft,
     setDraft,
     attachments,
@@ -223,7 +225,7 @@ export function AdvisorChatCore({
               <span className="privacy-mask inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
                 已关联：{context.label}
                 {allowClearContext && (
-                  <button type="button" aria-label="移除关联上下文" onClick={() => setContext(null)} className="hover:opacity-70 cursor-pointer">
+                  <button type="button" aria-label="移除关联上下文" onClick={clearContext} className="hover:opacity-70 cursor-pointer">
                     <X size={12} />
                   </button>
                 )}
@@ -347,7 +349,7 @@ export function AdvisorChatCore({
           <AdvisorContextPicker
             disabled={streaming}
             onSelect={picked => {
-              setContext(picked)
+              switchContextScope(picked)
               inputRef.current?.focus()
             }}
           />
@@ -584,7 +586,7 @@ export function AdvisorChatCore({
                     <button
                       type="button"
                       aria-label="取消关联当前对象"
-                      onClick={() => setContext(null)}
+                      onClick={clearContext}
                       className="shrink-0 rounded-md p-1 text-muted-foreground hover:bg-muted hover:text-foreground cursor-pointer"
                     >
                       <X size={13} />

@@ -2844,8 +2844,7 @@ function OffersWorkbenchInner() {
                                           },
                                           {
                                             label: '帮我检查简历表达并准备下一轮机会',
-                                            prompt: `结合「${targetTitle}」未通过的经历，帮我检查我的简历还有哪些真实优势没有表达充分。`,
-                                            sceneHint: 'TAILOR_RESUME',
+                                            prompt: `结合「${targetTitle}」未通过的经历，帮我只读诊断我的简历还有哪些真实优势没有表达充分（暂不直接改写草稿）。`,
                                           },
                                         ]
                                       : [

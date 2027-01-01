@@ -33,6 +33,7 @@ import PrintContactModal from './PrintContactModal'
 import ResumeMarkdownPreview from './ResumeMarkdownPreview'
 import type { ResumeSummary, ResumeTailorWorkbenchResult } from '@/app/preferences/components/resume-types'
 import { useAiActionConfirm } from '@/app/components/useAiActionConfirm'
+import { useAdvisorSession } from '@/app/assistant/AdvisorSessionProvider'
 import { ReviewChanges } from './TailorReview'
 import FollowUp from './AdoptRewriteToMasterModal'
 
@@ -131,6 +132,7 @@ export default function TailorAdviceBoard({
   const [note,setNote] = useState('')
   const [fromMaster,setFromMaster] = useState(false)
   const {confirmAiAction,aiConfirmDialog} = useAiActionConfirm()
+  const { advisorEnabled, openDrawer: openAdvisorDrawer } = useAdvisorSession()
   const [copiedKey, setCopiedKey] = useState<string | null>(null)
   const [confirmDeleteImageOpen, setConfirmDeleteImageOpen] = useState(false)
   const [confirmDeleteResumeOpen, setConfirmDeleteResumeOpen] = useState(false)
@@ -271,7 +273,51 @@ export default function TailorAdviceBoard({
     <div className={useTwoColumns?'grid items-start gap-4 xl:grid-cols-[minmax(0,1.6fr)_minmax(300px,1fr)]':'space-y-4'}>
       <Card className="min-w-0">
         <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 space-y-0 p-4">
-          <CardTitle className="text-sm">{showActive?'当前投递定稿':isPending?'候选正文':'简历正文'}</CardTitle>
+          <CardTitle className="text-sm flex items-center gap-1.5">
+            <span>{showActive?'当前投递定稿':isPending?'候选正文':'简历正文'}</span>
+            {advisorEnabled && resume.id && (
+              <button
+                type="button"
+                onClick={() => {
+                  const viewingCandidate = isPending && !showActive
+                  const jobLabel = (resume.targetCompanyName || resume.targetJobTitle)
+                    ? `${resume.targetCompanyName || ''} · ${resume.targetJobTitle || ''}`.replace(/^ · | · $/g, '')
+                    : (resume.title || '岗位定制稿')
+                  openAdvisorDrawer({
+                    label: jobLabel,
+                    subtitle: viewingCandidate ? '岗位定制候选稿' : '当前投递定稿',
+                    resumeId: resume.parentResumeId || resume.id,
+                    workspaceId: resume.id,
+                    draftStage: viewingCandidate ? 'CANDIDATE' : 'ACCEPTED',
+                    platform: resume.targetPlatform || undefined,
+                    jobId: resume.targetJobId || undefined,
+                    trackId: resume.targetTrackId || undefined,
+                    companyName: resume.targetCompanyName || undefined,
+                    scopeKey: resume.targetPlatform && resume.targetJobId
+                      ? `job:${resume.targetPlatform}:${resume.targetJobId}`
+                      : `resume:${resume.id}`,
+                    quickPrompts: [
+                      {
+                        label: viewingCandidate ? '帮我审阅这份候选稿并指出可精炼的亮点' : '帮我检查这份定稿还有哪些亮点可精炼',
+                        prompt: viewingCandidate
+                          ? '请基于我的真实经历只读审阅当前关联的这份岗位定制候选稿，指出还能进一步精炼或补充证据的 2~3 处重点（绝不编造经历）。'
+                          : '请基于我的真实经历只读审阅当前关联的这份岗位定制投递定稿，指出还能进一步精炼或补充证据的 2~3 处重点（绝不编造经历）。',
+                      },
+                      {
+                        label: '围绕这份定制稿准备高频面试追问',
+                        prompt: '请结合我当前关联的这份岗位定制稿与目标岗位要求，帮我预测面试官最可能深挖的 4 个追问及回答要点。',
+                        sceneHint: 'INTERVIEW_PREP',
+                      },
+                    ],
+                  })
+                }}
+                className="ml-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-primary/90 hover:bg-primary/10 hover:text-primary transition-colors cursor-pointer"
+              >
+                <Sparkles className="h-3 w-3" />
+                <span>问参谋</span>
+              </button>
+            )}
+          </CardTitle>
           <div className="flex flex-wrap items-center gap-1">
             {!showActive && <Button size="sm" variant="ghost" onClick={()=>setEditing(!editing)}><FileEdit/>{editing?'预览':'编辑正文'}</Button>}
             {dirty && !showActive && <Button size="sm" variant="secondary" disabled={busy||changedElsewhere||!tailoredDraft.trim()} onClick={()=>void saveCurrent()}><Save/>{isPending?'保存草稿':'保存定稿'}</Button>}

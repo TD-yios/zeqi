@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { BookUser, History, Plus, Sparkles } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { InfoTip } from '@/components/ui/tooltip'
@@ -31,6 +31,17 @@ export default function AdvisorPage() {
   const [activeTab, setActiveTab] = useState<'chat' | 'profile'>('chat')
   const [historyOpen, setHistoryOpen] = useState(false)
   const [scrollAutoTrigger, setScrollAutoTrigger] = useState<string | null>(null)
+  const consumedUrlSessionRef = useRef<string | null>(null)
+
+  const clearUrlSessionParam = useCallback(() => {
+    try {
+      const url = new URL(window.location.href)
+      if (url.searchParams.has('sessionId')) {
+        url.searchParams.delete('sessionId')
+        window.history.replaceState(null, '', url.pathname + url.search)
+      }
+    } catch {}
+  }, [])
 
   const switchTab = useCallback((next: 'chat' | 'profile') => {
     setActiveTab(next)
@@ -55,7 +66,8 @@ export default function AdvisorPage() {
         setActiveTab('profile')
       }
       const sid = params.get('sessionId')
-      if (sid && sid !== sessionId) {
+      if (sid && sid !== consumedUrlSessionRef.current) {
+        consumedUrlSessionRef.current = sid
         void openSession(sid).then(ok => {
           if (ok) {
             setScrollAutoTrigger(sid)
@@ -68,7 +80,7 @@ export default function AdvisorPage() {
     window.addEventListener('popstate', syncFromLocation)
     void loadWorkbench()
     return () => window.removeEventListener('popstate', syncFromLocation)
-  }, [closeDrawer, loadWorkbench, openSession, sessionId])
+  }, [closeDrawer, loadWorkbench, openSession])
 
   const inConversation = messages.length > 0 || streaming
 
@@ -137,6 +149,7 @@ export default function AdvisorPage() {
                   size="sm"
                   variant="outline"
                   onClick={() => {
+                    clearUrlSessionParam()
                     startNewChat(false)
                     setActiveTab('chat')
                   }}
@@ -183,6 +196,7 @@ export default function AdvisorPage() {
         sessions={brief?.recentSessions || []}
         activeSessionId={sessionId}
         onSelectSession={id => {
+          clearUrlSessionParam()
           void openSession(id).then(ok => {
             if (ok) {
               setScrollAutoTrigger(id + ':' + Date.now())
@@ -191,6 +205,7 @@ export default function AdvisorPage() {
           })
         }}
         onNewChat={() => {
+          clearUrlSessionParam()
           startNewChat(false)
           setActiveTab('chat')
         }}

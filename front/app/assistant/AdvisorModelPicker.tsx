@@ -100,7 +100,11 @@ export function AdvisorModelPicker({
       setOpen(false)
     }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setOpen(false)
+      }
     }
     document.addEventListener('mousedown', onOutside)
     document.addEventListener('keydown', onKey)
@@ -264,7 +268,7 @@ export function AdvisorModelPicker({
             top: pos.top,
             bottom: pos.bottom,
             width: pos.width,
-            zIndex: 80,
+            zIndex: 10010,
           }}
           className="overflow-hidden rounded-2xl border border-border bg-card shadow-2xl"
         >

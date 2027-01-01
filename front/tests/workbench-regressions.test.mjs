@@ -1495,6 +1495,7 @@ describe('Workbench regressions in the embedded frontend', {
     const byContextScopes = []
     const chatRequests = []
     const proposalActions = []
+    let intelFetchCount101 = 0
     const job101 = {
       id: 101,
       jobKey: 'jk_101',
@@ -1530,7 +1531,7 @@ describe('Workbench regressions in the embedded frontend', {
         sourceOriginLabel: 'HR 沟通截图 · 待本人确认',
         items: [
           { id: 'i1', label: '工作制度', fieldKey: 'workSchedule', value: '大小周', certainty: 'CONFIRMED', selected: true },
-          { id: 'i2', label: '年终奖金', fieldKey: 'annualBonusK', value: '通常约 2 个月，非明确保证', certainty: 'TYPICAL', selected: true },
+          { id: 'i2', label: '年终奖金', fieldKey: 'otherTerms', value: '通常约 2 个月，非明确保证', certainty: 'TYPICAL', selected: true },
         ],
       },
     }
@@ -1555,6 +1556,7 @@ describe('Workbench regressions in the embedded frontend', {
       if (endpoint === '/api/scoring/boss/recommendations/101') return { success: true, item: job101 }
       if (endpoint === '/api/scoring/boss/recommendations/102') return { success: true, item: job102 }
       if (endpoint === '/api/scoring/boss/jobs/101/intel') {
+        intelFetchCount101 += 1
         return {
           success: true,
           bundle: {
@@ -1563,7 +1565,7 @@ describe('Workbench regressions in the embedded frontend', {
             jobKey: 'jk_101',
             companyName: '青禾商业',
             jobName: '电商运营主管',
-            logs: [],
+            logs: intelFetchCount101 > 1 ? [{ id: 777, platform: 'boss', jobKey: 'jk_101', sourceType: 'HR_CHAT', sourceTypeLabel: 'HR 沟通', title: 'HR 沟通 · 参谋整理', content: '- 工作制度：大小周', qaAnswers: [] }] : [],
             guidedQuestions: [],
             history: [],
             hasUnappliedIntel: false,
@@ -1592,17 +1594,51 @@ describe('Workbench regressions in the embedded frontend', {
         byContextScopes.push(url.searchParams.get('scopeKey'))
         return { found: false }
       }
-      if (endpoint === '/api/agent/chat/stream' && req.method() === 'POST') {
-        chatRequests.push(req.postDataJSON())
-        const donePayload = {
-          runId: 'run-c2',
-          sessionId: 'sess-job-101',
-          messageId: 'msg-c2',
-          reply: '已从 HR 沟通内容中提炼 2 条关键条款，请你核对后再记入岗位档案。',
-          modelUsed: 'gpt-4o',
-          traces: [],
-          cards: [{ type: 'JOB_INTEL_PROPOSAL', payload: intelProposalPayload }],
+      if (endpoint === '/api/agent/sessions/sess-history-b') {
+        return {
+          session: {
+            id: 'sess-history-b',
+            title: '历史岗位B会话',
+            messageCount: 1,
+            createdAt: '2027-01-01T10:00:00',
+            updatedAt: '2027-01-01T10:00:00',
+            context: { scopeKey: 'job:boss:202', platform: 'boss', jobId: 202, workspaceId: 88, draftStage: 'CANDIDATE', companyName: '明月电商', label: '明月电商 · 店铺主管' },
+          },
+          messages: [{ id: 'm-b1', sessionId: 'sess-history-b', role: 'assistant', content: '这是历史岗位 B 的历史回复', traces: [], cards: [], createdAt: '2027-01-01T10:00:00' }],
+          proposals: [],
         }
+      }
+      if (endpoint === '/api/agent/attachments/extract' && req.method() === 'POST') {
+        return new Promise((resolve) => setTimeout(() => resolve({
+          fileName: '慢解析旧Offer.pdf', fileExt: 'pdf', charCount: 280, text: '旧会话 Offer 薪资条款。', warnings: [],
+        }), 260))
+      }
+      if (endpoint === '/api/agent/chat/stream' && req.method() === 'POST') {
+        const body = req.postDataJSON()
+        chatRequests.push(body)
+        const isJob202 = body.jobId === 202
+        const donePayload = isJob202
+          ? {
+              runId: 'run-b202',
+              sessionId: 'sess-job-202',
+              messageId: 'msg-b202-' + chatRequests.length,
+              reply: '已切换到明月电商岗位 202 进行定制与追问。',
+              modelUsed: 'gpt-4o',
+              traces: [],
+              cards: [],
+            }
+          : {
+              runId: 'run-c2',
+              sessionId: 'sess-job-101',
+              messageId: 'msg-c2',
+              reply: '已从 HR 沟通内容中提炼 2 条关键条款，请你核对后再记入岗位档案。',
+              modelUsed: 'gpt-4o',
+              traces: [],
+              cards: [
+                { type: 'JOB_INTEL_PROPOSAL', payload: intelProposalPayload },
+                { type: 'JOB_RECOMMENDATIONS', payload: { items: [{ jobId: 202, platform: 'boss', platformLabel: 'Boss', title: '店铺主管', company: '明月电商', salary: '15-20K', location: '杭州', grade: 'A', totalScore: 84, riskFlags: [] }] } },
+              ],
+            }
         return {
           __raw: true,
           response: {
@@ -1615,7 +1651,7 @@ describe('Workbench regressions in the embedded frontend', {
       if (endpoint === '/api/agent/proposals/p-intel-1/confirm' && req.method() === 'POST') {
         assert.equal(req.headers()['x-zeqi-request'], '1')
         proposalActions.push({ action: 'confirm', body: req.postDataJSON() })
-        return { id: 'p-intel-1', type: 'SAVE_JOB_INTEL', status: 'APPLIED', payload: intelProposalPayload.payload }
+        return { id: 'p-intel-1', proposalType: 'SAVE_JOB_INTEL', status: 'APPLIED', payload: intelProposalPayload.payload }
       }
       if (endpoint === '/api/agent/proposals/p-intel-1/reeval' && req.method() === 'POST') {
         assert.equal(req.headers()['x-zeqi-request'], '1')
@@ -1625,7 +1661,7 @@ describe('Workbench regressions in the embedded frontend', {
       if (endpoint === '/api/agent/proposals/p-intel-1/undo' && req.method() === 'POST') {
         assert.equal(req.headers()['x-zeqi-request'], '1')
         proposalActions.push({ action: 'undo' })
-        return { id: 'p-intel-1', type: 'SAVE_JOB_INTEL', status: 'UNDONE', payload: intelProposalPayload.payload }
+        return { id: 'p-intel-1', proposalType: 'SAVE_JOB_INTEL', status: 'UNDONE', payload: intelProposalPayload.payload }
       }
     })
     await bossCtx.addInitScript(() => {
@@ -1644,13 +1680,27 @@ describe('Workbench regressions in the embedded frontend', {
     await intelTextarea.waitFor()
     await intelTextarea.fill('未保存的面试追问草稿-8899')
 
-    await detailDrawer.getByRole('button', { name: '问参谋', exact: true }).click()
-    // 必须是同容器视图，绝不弹出第二个全局参谋抽屉
+    // 在岗位详情抽屉内按 Alt+K 必须原位切换参谋视图，绝不叠开第二抽屉；按一次 Esc 仅返回详情不关整个抽屉
+    await detailDrawer.getByText('电商运营主管').first().click()
+    await bossPage.keyboard.press('Alt+k')
     assert.equal(await bossPage.getByRole('dialog', { name: '择栖参谋快捷抽屉' }).count(), 0)
     const advisorView = detailDrawer.getByLabel('岗位详情参谋视图')
     await advisorView.waitFor()
     await advisorView.getByText('青禾商业 · 电商运营主管').waitFor()
     assert.equal(byContextScopes[0], 'job:boss:101')
+
+    // 抽屉内点击模型切换弹窗必须位于抽屉之上可见可点击，且按 Esc 仅关弹窗不关参谋视图
+    await advisorView.getByRole('button', { name: /切换参谋模型/ }).click()
+    const modelPop = bossPage.getByRole('dialog', { name: '选择择栖参谋模型' })
+    await modelPop.waitFor()
+    assert.equal(await modelPop.evaluate((el) => {
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + 20)
+      return Boolean(hit && el.contains(hit))
+    }), true)
+    await bossPage.keyboard.press('Escape')
+    await modelPop.waitFor({ state: 'detached' })
+    assert.equal(await advisorView.isVisible(), true)
 
     // 发起一条咨询并触发一手情报提案卡 → 确认记入（绝不自动重评）→ 手动点重评 → 撤销
     await advisorView.getByLabel('向择栖参谋提问').fill('HR 说大小周、年终一般 2 个月，帮我核对并记一下')
@@ -1662,9 +1712,10 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(chatRequests[0].jobId, 101)
     assert.equal(chatRequests[0].scopeKey, 'job:boss:101')
 
+    const fetchesBeforeConfirm = intelFetchCount101
     await advisorView.getByRole('button', { name: '确认记入岗位档案' }).click()
     await advisorView.getByText('已入岗位档案').waitFor()
-    // 确认后仅发生了 confirm，绝不自动调用 reeval
+    // 确认后仅发生了 confirm，绝不自动调用 reeval，且自动触发详情页情报列表刷新
     assert.deepEqual(proposalActions.map(a => a.action), ['confirm'])
     await advisorView.getByRole('button', { name: '重新评估这个岗位' }).click()
     await advisorView.getByText('已将该岗位加入重新评估队列。').waitFor()
@@ -1672,10 +1723,35 @@ describe('Workbench regressions in the embedded frontend', {
     await advisorView.getByText('已撤销').waitFor()
     assert.deepEqual(proposalActions.map(a => a.action), ['confirm', 'reeval', 'undo'])
 
-    // 返回岗位详情：此前未保存的笔记必须完好保留
+    // 在岗位 101 先写未发草稿并附带一张截图，随后点推荐卡岗位 202 的「针对此岗改简历」：
+    // 必须隔离清空 101 的草稿与截图，切到 202 新会话，且下一句追问绝不携带 101 的截图、也不回弹回 101
+    const job101Shot = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b0AAAAASUVORK5CYII=', 'base64')
+    await advisorView.getByLabel('向择栖参谋提问').fill('青禾商业未发薪资草稿')
+    await advisorView.locator('input[type="file"][aria-label="选择截图或文档附件"]').setInputFiles([
+      { name: '青禾旧截图.png', mimeType: 'image/png', buffer: job101Shot },
+    ])
+    await advisorView.getByText('青禾旧截图.png').waitFor()
+    await advisorView.getByRole('button', { name: '针对此岗改简历' }).click()
+    await advisorView.getByText('已切换到明月电商岗位 202 进行定制与追问。').waitFor()
+    assert.equal(await advisorView.getByLabel('向择栖参谋提问').inputValue(), '')
+    assert.equal(await advisorView.getByText('青禾旧截图.png').count(), 0)
+    assert.equal(chatRequests[1].sessionId, null)
+    assert.equal(chatRequests[1].jobId, 202)
+    assert.equal(chatRequests[1].scopeKey, 'job:boss:202')
+    assert.equal(chatRequests[1].attachments, null)
+    await advisorView.getByLabel('向择栖参谋提问').fill('把第 2 段再精简一点')
+    await advisorView.getByRole('button', { name: '发送', exact: true }).click()
+    await advisorView.getByText('把第 2 段再精简一点').waitFor()
+    assert.equal(chatRequests[2].sessionId, 'sess-job-202')
+    assert.equal(chatRequests[2].jobId, 202)
+    assert.equal(chatRequests[2].scopeKey, 'job:boss:202')
+    assert.equal(chatRequests[2].attachments, null)
+
+    // 返回岗位详情：此前未保存的笔记必须完好保留，且情报面板已因提案变更刷新过
     await advisorView.getByRole('button', { name: '返回岗位详情' }).click()
     await advisorView.waitFor({ state: 'detached' })
     assert.equal(await detailDrawer.getByPlaceholder(/粘贴平台 \/ 微信聊天记录/).inputValue(), '未保存的面试追问草稿-8899')
+    assert.ok(intelFetchCount101 > fetchesBeforeConfirm)
 
     // 切到下一条岗位（星海科技 · 直播运营主管）再点「问参谋」：必须隔离上下文，清掉青禾商业的历史消息
     await detailDrawer.getByRole('button', { name: '下一条' }).click()
@@ -1691,5 +1767,25 @@ describe('Workbench regressions in the embedded frontend', {
     await bossPage.waitForURL('**/assistant')
     assert.equal(await bossPage.getByLabel('向择栖参谋提问').inputValue(), '这家直播团队加班节奏如何？')
     await bossPage.getByText('已关联：星海科技 · 直播运营主管').waitFor()
+
+    // 带 ?sessionId= 进入历史岗位 B：必须清空 A 残留草稿并切换关联到 B（含恢复 workspaceId/draftStage）；
+    // 在旧文档解析期间点「新对话」：异步解析迟到结果必须被丢弃，绝不把旧文档带进新对话
+    await bossPage.goto(origin + '/assistant?sessionId=sess-history-b')
+    await bossPage.getByText('这是历史岗位 B 的历史回复').waitFor()
+    assert.equal(await bossPage.getByLabel('向择栖参谋提问').inputValue(), '')
+    await bossPage.getByText('已关联：明月电商 · 店铺主管').waitFor()
+    await bossPage.getByLabel('向择栖参谋提问').fill('未发完的半截草稿')
+    const extractDone = bossPage.waitForResponse('**/api/agent/attachments/extract')
+    await bossPage.locator('input[type="file"][aria-label="选择截图或文档附件"]').setInputFiles([
+      { name: '慢解析旧Offer.pdf', mimeType: 'application/pdf', buffer: Buffer.from('%PDF-1.4 slow') },
+    ])
+    await bossPage.getByText('正在本地解析并脱敏文档…').waitFor()
+    await bossPage.getByRole('button', { name: '新对话' }).click()
+    await bossPage.getByText('今天想先解决哪件事？').waitFor()
+    await (await extractDone).finished()
+    await bossPage.waitForTimeout(150)
+    assert.equal(await bossPage.getByLabel('向择栖参谋提问').inputValue(), '')
+    assert.equal(await bossPage.getByText('慢解析旧Offer.pdf').count(), 0)
+    assert.equal(await bossPage.getByText('这是历史岗位 B 的历史回复').count(), 0)
   })
 })

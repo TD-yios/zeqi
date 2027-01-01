@@ -29,6 +29,7 @@ export function AdvisorGlobalDrawer() {
     if (!drawerOpen) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return
         e.preventDefault()
         closeDrawer()
       }

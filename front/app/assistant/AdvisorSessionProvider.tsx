@@ -58,10 +58,13 @@ export type AdvisorSessionValue = {
 
   sessionId: string | null
   activeScopeKey: string | null
+  intelMutationTick: number
   messages: ChatMessageDto[]
   proposalsById: Record<string, ProposalDto>
   context: ChatContextAttachment | null
   setContext: (ctx: ChatContextAttachment | null) => void
+  clearContext: () => void
+  switchContextScope: (ctx?: ChatContextAttachment) => void
   draft: string
   setDraft: (v: string) => void
   attachments: PendingAttachment[]
@@ -80,6 +83,7 @@ export type AdvisorSessionValue = {
   openDrawer: (ctx?: ChatContextAttachment) => void
   closeDrawer: () => void
   activateContextInPlace: (ctx: ChatContextAttachment) => void
+  registerInPlaceToggle: (handler: (() => void) | null) => void
   continueInFullPage: (onBeforeNavigate?: () => void) => void
 
   loadWorkbench: () => Promise<void>
@@ -128,10 +132,13 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
   const [streamCards, setStreamCards] = useState<AgentCard[]>([])
   const [error, setError] = useState('')
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [intelMutationTick, setIntelMutationTick] = useState(0)
 
   const activeRunId = useRef<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
   const scopeSeqRef = useRef(0)
+  const inPlaceToggleRef = useRef<(() => void) | null>(null)
+  const prevPathnameRef = useRef(pathname)
 
   const loadWorkbench = useCallback(async () => {
     try {
@@ -203,14 +210,16 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
     return () => { cancelled = true }
   }, [brief?.aiConfigured, brief?.activeModelName])
 
-  // 进入 /assistant 完整页时自动收起快捷抽屉，确保同一时刻只有一个参谋对话视图在渲染
+  // 路由切换（含点抽屉内卡片跳转他页或进入 /assistant 完整页）时自动收起快捷抽屉，避免遮挡目标页右侧
   useEffect(() => {
-    if (pathname === '/assistant' && drawerOpen) {
+    const pathChanged = prevPathnameRef.current !== pathname
+    prevPathnameRef.current = pathname
+    if ((pathChanged || pathname === '/assistant') && drawerOpen) {
       setDrawerOpen(false)
     }
   }, [pathname, drawerOpen])
 
-  // 全局 Alt+K 快捷键：在非 /assistant 页面一键呼出或收起参谋抽屉（关闭开关或处于输入态时不抢焦点）
+  // 全局 Alt+K 快捷键：岗位详情抽屉开着时优先原位切换其内嵌参谋（绝不叠开双抽屉），其余页面一键呼出或收起全局抽屉
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!advisorEnabled || !isAdvisorShortcutEvent(event)) return
@@ -220,11 +229,20 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
       event.preventDefault()
       if (event.repeat) return
       if (pathname === '/assistant') return
+      if (inPlaceToggleRef.current) {
+        setDrawerOpen(false)
+        inPlaceToggleRef.current()
+        return
+      }
       setDrawerOpen(prev => !prev)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [advisorEnabled, pathname])
+
+  const registerInPlaceToggle = useCallback((handler: (() => void) | null) => {
+    inPlaceToggleRef.current = handler
+  }, [])
 
   const cancelStreaming = useCallback(() => {
     if (activeRunId.current) {
@@ -238,6 +256,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
     setStreamText('')
     setStreamTraces([])
     setStreamCards([])
+    setUploadingAttachment(false)
   }, [])
 
   const startNewChat = useCallback((keepContext = false) => {
@@ -250,31 +269,84 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
       setContext(null)
       setActiveScopeKey(null)
     }
+    setDraft('')
     setAttachments([])
     setError('')
   }, [cancelStreaming])
 
   const openSession = useCallback(async (id: string) => {
+    cancelStreaming()
+    const seq = ++scopeSeqRef.current
     setError('')
+    setDraft('')
+    setAttachments([])
     try {
       const res = await fetch(`${API_BASE}/api/agent/sessions/${id}`, { cache: 'no-store' })
       if (!res.ok) throw new Error()
       const det: SessionDetail = await res.json()
+      if (seq !== scopeSeqRef.current) return false
       setSessionId(det.session.id)
       setMessages(det.messages || [])
       const map: Record<string, ProposalDto> = {}
       for (const p of det.proposals || []) map[p.id] = p
       setProposalsById(map)
-      const sk = det.session.context && typeof det.session.context.scopeKey === 'string'
-        ? det.session.context.scopeKey
+      const rawCtx = det.session.context && typeof det.session.context === 'object' ? det.session.context : null
+      const sk = rawCtx && typeof rawCtx.scopeKey === 'string' && rawCtx.scopeKey.trim()
+        ? rawCtx.scopeKey.trim()
         : null
       setActiveScopeKey(sk)
+      if (rawCtx && (rawCtx.jobId || rawCtx.companyName || rawCtx.resumeId || sk)) {
+        const company = typeof rawCtx.companyName === 'string' ? rawCtx.companyName : undefined
+        const platform = typeof rawCtx.platform === 'string' ? rawCtx.platform : undefined
+        const jobId = typeof rawCtx.jobId === 'number' ? rawCtx.jobId : undefined
+        const trackId = typeof rawCtx.trackId === 'number' ? rawCtx.trackId : undefined
+        const resumeId = typeof rawCtx.resumeId === 'number' ? rawCtx.resumeId : undefined
+        const workspaceId = typeof rawCtx.workspaceId === 'number' ? rawCtx.workspaceId : undefined
+        const rawStage = typeof rawCtx.draftStage === 'string' ? rawCtx.draftStage.trim().toUpperCase() : ''
+        const draftStage = rawStage === 'CANDIDATE' || rawStage === 'ACCEPTED' ? rawStage : undefined
+        const industry = typeof rawCtx.industry === 'string' ? rawCtx.industry : undefined
+        const city = typeof rawCtx.city === 'string' ? rawCtx.city : undefined
+        const fallbackLabel = typeof rawCtx.label === 'string' && rawCtx.label.trim()
+          ? rawCtx.label.trim()
+          : (company ? (jobId ? `${company} · 岗位 #${jobId}` : `公司 · ${company}`)
+            : (resumeId ? `我的简历 #${resumeId}` : (det.session.title || '历史对话上下文')))
+        setContext({
+          label: fallbackLabel,
+          scopeKey: sk || undefined,
+          companyName: company,
+          industry,
+          city,
+          platform,
+          jobId,
+          trackId,
+          resumeId,
+          workspaceId,
+          draftStage,
+        })
+      } else {
+        setContext(null)
+      }
       return true
     } catch {
-      setError('未能加载该历史对话，请稍后重试。')
+      if (seq === scopeSeqRef.current) {
+        setError('未能加载该历史对话，请稍后重试。')
+      }
       return false
     }
-  }, [])
+  }, [cancelStreaming])
+
+  const clearContext = useCallback(() => {
+    scopeSeqRef.current += 1
+    setContext(null)
+    if (activeScopeKey) {
+      cancelStreaming()
+      setActiveScopeKey(null)
+      setSessionId(null)
+      setMessages([])
+      setProposalsById({})
+      setAttachments([])
+    }
+  }, [activeScopeKey, cancelStreaming])
 
   const deleteSession = useCallback(async (id: string) => {
     await fetch(`${API_BASE}/api/agent/sessions/${id}`, { method: 'DELETE', headers: csrfHeaders }).catch(() => {})
@@ -372,6 +444,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
 
   const handleIncomingFiles = useCallback(async (incoming: File[]) => {
     if (!incoming.length || streaming) return false
+    const startSeq = scopeSeqRef.current
     setError('')
     let imgCount = attachments.filter(a => a.kind === 'IMAGE').length
     let docCount = attachments.filter(a => a.kind === 'DOCUMENT').length
@@ -381,6 +454,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
     if (needsDocUpload) setUploadingAttachment(true)
     try {
       for (const file of incoming) {
+        if (startSeq !== scopeSeqRef.current) return false
         const kind = classifyChatFile(file)
         if (kind === 'LEGACY_DOC') {
           errors.push(`「${file.name}」为旧版 .doc 格式，请在 Word/WPS 中另存为 .docx 或 .pdf 后再拖入`)
@@ -397,6 +471,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
           }
           try {
             const img = await prepareImageAttachment(file)
+            if (startSeq !== scopeSeqRef.current) return false
             added.push(img)
             imgCount++
           } catch (e) {
@@ -409,6 +484,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
           }
           try {
             const doc = await extractDocumentAttachment(file)
+            if (startSeq !== scopeSeqRef.current) return false
             added.push(doc)
             docCount++
           } catch (e) {
@@ -416,6 +492,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
           }
         }
       }
+      if (startSeq !== scopeSeqRef.current) return false
       if (added.length > 0) {
         setAttachments(prev => [...prev, ...added])
       }
@@ -424,7 +501,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
       }
       return added.length > 0
     } finally {
-      if (needsDocUpload) setUploadingAttachment(false)
+      if (needsDocUpload && startSeq === scopeSeqRef.current) setUploadingAttachment(false)
     }
   }, [attachments, streaming])
 
@@ -454,16 +531,60 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
             })
       : context
 
+    // 推进序号守卫：立即作废任何在途的 /by-context 或历史会话慢加载回包，绝不覆写刚发出的新消息
+    scopeSeqRef.current += 1
+
+    const overrideScope = overrideCtx ? deriveScopeKey(overrideCtx) : null
+    // 推荐卡跨岗改简历（从 A 岗切到 B 岗）：不把 B 岗混写进 A 岗会话，也不让下一句回弹回 A 岗，而是直接切到 B 岗新会话并同步绑定 B 岗上下文
+    const isCrossJobPivot = Boolean(
+      overrideCtx?.jobId && !overrideCtx.questionId && activeScopeKey && activeScopeKey.startsWith('job:') && overrideScope && overrideScope !== activeScopeKey
+    )
     const effectiveScopeKey = deriveScopeKey(ctx) || activeScopeKey
+    const requestSessionId = isCrossJobPivot ? null : sessionId
 
     setError('')
+    if (isCrossJobPivot && ctx) {
+      setSessionId(null)
+      setProposalsById({})
+      setDraft('')
+      setAttachments([])
+      setUploadingAttachment(false)
+      setActiveScopeKey(effectiveScopeKey)
+      setContext({
+        label: ctx.label,
+        subtitle: ctx.subtitle,
+        scopeKey: effectiveScopeKey || undefined,
+        platform: ctx.platform,
+        jobId: ctx.jobId,
+        trackId: ctx.trackId,
+        resumeId: ctx.resumeId,
+        companyName: ctx.companyName,
+      })
+    } else if (!clearDraft && overrideCtx?.jobId && !overrideCtx.questionId && ctx) {
+      // 从通用对话 / 简历会话点推荐卡改某岗简历时，同步把后续对话锚定到该岗位并隔离旧草稿/附件（去掉单次 TAILOR_RESUME 权限提示）
+      if (effectiveScopeKey && effectiveScopeKey !== activeScopeKey) {
+        setDraft('')
+        setAttachments([])
+      }
+      setActiveScopeKey(effectiveScopeKey)
+      setContext({
+        label: ctx.label,
+        subtitle: ctx.subtitle,
+        scopeKey: effectiveScopeKey || undefined,
+        platform: ctx.platform,
+        jobId: ctx.jobId,
+        trackId: ctx.trackId,
+        resumeId: ctx.resumeId,
+        companyName: ctx.companyName,
+      })
+    }
     if (clearDraft) {
       setDraft('')
       setAttachments([])
       // 保留由业务页锚定的 scope 上下文（如岗位详情/抽屉），仅清掉单次临时的追问绑定
       if (context && !activeScopeKey) setContext(null)
       else if (context?.questionId) {
-        setContext({ ...context, questionId: undefined, workspaceId: undefined, expectedUpdatedAt: undefined })
+        setContext({ ...context, questionId: undefined, expectedUpdatedAt: undefined })
       }
     }
     setStreaming(true)
@@ -486,19 +607,19 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
 
     const optimisticUser: ChatMessageDto = {
       id: 'tmp-u-' + Date.now(),
-      sessionId: sessionId || '',
+      sessionId: requestSessionId || '',
       role: 'user',
       content: text,
       traces: [],
       cards: optimisticCards,
       createdAt: new Date().toISOString(),
     }
-    setMessages(prev => [...prev, optimisticUser])
+    setMessages(prev => isCrossJobPivot ? [optimisticUser] : [...prev, optimisticUser])
 
     const controller = new AbortController()
     abortRef.current = controller
     const body = {
-      sessionId,
+      sessionId: requestSessionId,
       message: text,
       sceneHint: ctx?.sceneHint || null,
       platform: ctx?.platform || null,
@@ -506,9 +627,13 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
       trackId: ctx?.trackId || null,
       resumeId: ctx?.resumeId || null,
       workspaceId: ctx?.workspaceId || null,
+      draftStage: ctx?.draftStage || null,
       expectedUpdatedAt: ctx?.expectedUpdatedAt || null,
       questionId: ctx?.questionId || null,
       companyName: ctx?.companyName || null,
+      industry: ctx?.industry || null,
+      city: ctx?.city || null,
+      contextLabel: ctx?.label || null,
       scopeKey: effectiveScopeKey || null,
       attachments: pendingAtts.length > 0
         ? pendingAtts.map(a => (
@@ -615,6 +740,9 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
 
   const updateProposal = useCallback((updated: ProposalDto) => {
     setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
+    if (updated.proposalType === 'SAVE_JOB_INTEL' && (updated.status === 'APPLIED' || updated.status === 'UNDONE')) {
+      setIntelMutationTick(t => t + 1)
+    }
     void loadWorkbench()
   }, [loadWorkbench])
 
@@ -633,10 +761,13 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
         setActiveSupportsVision,
         sessionId,
         activeScopeKey,
+        intelMutationTick,
         messages,
         proposalsById,
         context,
         setContext,
+        clearContext,
+        switchContextScope,
         draft,
         setDraft,
         attachments,
@@ -653,6 +784,7 @@ export function AdvisorSessionProvider({ children }: { children: ReactNode }) {
         openDrawer,
         closeDrawer,
         activateContextInPlace,
+        registerInPlaceToggle,
         continueInFullPage,
         loadWorkbench,
         enableAdvisorNow,

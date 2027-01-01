@@ -483,13 +483,19 @@ export default function BossJobDetailDrawer({
   const { confirmAiAction, aiConfirmDialog } = useAiActionConfirm()
   const {
     advisorEnabled,
+    drawerOpen: globalAdvisorDrawerOpen,
+    intelMutationTick,
     activateContextInPlace,
+    registerInPlaceToggle,
     continueInFullPage,
     startNewChat,
     messages: advisorMessages,
     streaming: advisorStreaming,
   } = useAdvisorSession()
   const [advisorView, setAdvisorView] = useState(false)
+  const advisorViewRef = useRef(advisorView)
+  advisorViewRef.current = advisorView
+  const openAdvisorRef = useRef<() => void>(() => {})
   const platformDesc = getPlatformDescriptor(platform)
   const [copiedField, setCopiedField] = useState<string | null>(null)
   const initialTrackId = selectedTrackId ?? job?.bestTrackId ?? job?.trackScores?.[0]?.trackId ?? null
@@ -735,6 +741,7 @@ export default function BossJobDetailDrawer({
         target &&
         (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)
       if (e.key === "Escape") {
+        if (e.defaultPrevented || globalAdvisorDrawerOpen) return
         e.preventDefault()
         if (advisorView) {
           setAdvisorView(false)
@@ -756,7 +763,17 @@ export default function BossJobDetailDrawer({
     }
     window.addEventListener("keydown", handleKeyDown)
     return () => window.removeEventListener("keydown", handleKeyDown)
-  }, [job, onClose, onPrev, onNext, showFooterMoreMenu, showDeliverSplitMenu, advisorView])
+  }, [job, onClose, onPrev, onNext, showFooterMoreMenu, showDeliverSplitMenu, advisorView, globalAdvisorDrawerOpen])
+
+  // 岗位详情打开期间接管 Alt+K：原地切进/切出本抽屉内的参谋视图，绝不叠开第二抽屉（用 ref 判断，避免 updater 内跨组件 setState）
+  useEffect(() => {
+    if (!job || !advisorEnabled) return
+    registerInPlaceToggle(() => {
+      if (advisorViewRef.current) setAdvisorView(false)
+      else openAdvisorRef.current()
+    })
+    return () => registerInPlaceToggle(null)
+  }, [job, advisorEnabled, registerInPlaceToggle])
 
   const jdRendered = useMemo(() => {
     if (!job?.jobDescription) return null
@@ -859,6 +876,8 @@ export default function BossJobDetailDrawer({
       jobId: job.id,
       trackId: effectiveTrackId ?? undefined,
       companyName: company || undefined,
+      industry: job.industry?.trim() || undefined,
+      city: job.location?.split(/[·\-\s,/]+/)[0]?.trim() || undefined,
       scopeKey: `job:${platform}:${job.id}`,
       quickPrompts: [
         {
@@ -871,13 +890,14 @@ export default function BossJobDetailDrawer({
         },
         {
           label: "帮我针对这个岗位改简历",
-          prompt: `请针对「${targetTitle}」结合我的母版简历生成岗位定制草稿，并只基于我的真实经历优化表述。`,
+          prompt: `请针对「${targetTitle}」结合我的简历生成岗位定制草稿，并只基于我的真实经历优化表述。`,
           sceneHint: "TAILOR_RESUME",
         },
       ],
     })
     setAdvisorView(true)
   }
+  openAdvisorRef.current = handleOpenAdvisorView
 
   return createPortal(
     <div
@@ -2154,7 +2174,7 @@ export default function BossJobDetailDrawer({
                 platform={platform}
                 jobId={job.id}
                 trackId={effectiveTrackId}
-                refreshKey={aiReportRefreshKey + intelRefreshTick}
+                refreshKey={aiReportRefreshKey + intelRefreshTick + intelMutationTick}
                 onIntelChanged={() => setIntelRefreshTick((tick) => tick + 1)}
                 onReevalQueued={(msg) => {
                   onReportNotice?.({ success: true, text: msg })
@@ -2168,7 +2188,7 @@ export default function BossJobDetailDrawer({
                   platform={platform}
                   jobId={job.id}
                   trackId={effectiveTrackId}
-                  refreshKey={aiReportRefreshKey + intelRefreshTick}
+                  refreshKey={aiReportRefreshKey + intelRefreshTick + intelMutationTick}
                   onFactsSaved={() => setIntelRefreshTick((tick) => tick + 1)}
                 />
               </div>

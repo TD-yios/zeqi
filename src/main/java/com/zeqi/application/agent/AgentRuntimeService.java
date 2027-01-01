@@ -86,11 +86,12 @@ public class AgentRuntimeService {
               "summary": "一句话客观总结",
               "items": [
                 {"label": "工作制度", "fieldKey": "workSchedule", "value": "大小周", "certainty": "CONFIRMED"},
-                {"label": "年终奖金", "fieldKey": "annualBonusK", "value": "通常约 2 个月，非明确保证", "certainty": "TYPICAL"}
+                {"label": "年终奖金", "fieldKey": "otherTerms", "value": "通常约 2 个月，非明确保证", "certainty": "TYPICAL"}
               ]
             }
             <<<END_JOB_INTEL_JSON>>>
             可用 fieldKey：workSchedule / monthlySalaryK / salaryMonths / annualBonusK / probationMonths / probationDiscountPct / teamSize / reportTo / benefitsSummary / conversionRate / offerDeadline / otherTerms。
+            注意：monthlySalaryK 与 annualBonusK 仅用于明确具体金额（须带单位如 15K / 1.5万 / 3万元）；按“几个月/绩效浮动”描述的年终奖一律归入 otherTerms。
             certainty 严格区分：CONFIRMED（截图明确书面确认）、TYPICAL（口头通常情况/非明确保证）、UNCERTAIN（推断或待核实）。
             """;
 
@@ -695,6 +696,7 @@ public class AgentRuntimeService {
     ) {
         StringBuilder digest = new StringBuilder();
 
+        String scene = Objects.toString(req.sceneHint(), "").trim().toUpperCase(Locale.ROOT);
         if (allowTailor && (req.jobId() != null || req.workspaceId() != null)
                 && !isBudgetExhaustedForFollowUpCall(budget, 0L, myReserved)) {
             JSONObject args = new JSONObject();
@@ -709,6 +711,19 @@ public class AgentRuntimeService {
             }
             var out = executeAndRecord(sessionId, AgentToolRegistry.TOOL_TAILOR_RESUME, args, req, traces, cards, cb);
             digest.append(out.sanitizedOutput());
+        } else if ("INTERVIEW_PREP".equals(scene)) {
+            var out = executeAndRecord(sessionId, AgentToolRegistry.TOOL_INTERVIEW_BRIEF, new JSONObject(), req, traces, cards, cb);
+            digest.append(out.sanitizedOutput());
+        } else if ("REVIEW_PROGRESS".equals(scene)) {
+            var out = executeAndRecord(sessionId, AgentToolRegistry.TOOL_FUNNEL_REVIEW, new JSONObject().put("days", 30), req, traces, cards, cb);
+            digest.append(out.sanitizedOutput());
+        } else if (req.companyName() != null && !req.companyName().isBlank() && req.jobId() == null) {
+            var out = executeAndRecord(sessionId, AgentToolRegistry.TOOL_COMPANY_RESEARCH, new JSONObject(), req, traces, cards, cb);
+            digest.append(out.sanitizedOutput());
+        } else if (req.jobId() != null && req.jobId() > 0) {
+            var det = executeAndRecord(sessionId, AgentToolRegistry.TOOL_GET_JOB_DETAIL, new JSONObject(), req, traces, cards, cb);
+            var resume = executeAndRecord(sessionId, AgentToolRegistry.TOOL_GET_RESUME_AND_FACTS, new JSONObject(), req, traces, cards, cb);
+            digest.append(det.sanitizedOutput()).append("\n").append(resume.sanitizedOutput());
         } else {
             var jobs = executeAndRecord(sessionId, AgentToolRegistry.TOOL_LIST_JOBS, new JSONObject().put("limit", 5), req, traces, cards, cb);
             var resume = executeAndRecord(sessionId, AgentToolRegistry.TOOL_GET_RESUME_AND_FACTS, new JSONObject(), req, traces, cards, cb);
@@ -815,6 +830,21 @@ public class AgentRuntimeService {
         if (req.companyName() != null && !req.companyName().isBlank()) {
             ctx.put("companyName", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(req.companyName()), 80));
         }
+        if (req.industry() != null && !req.industry().isBlank()) {
+            ctx.put("industry", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(req.industry()), 40));
+        }
+        if (req.city() != null && !req.city().isBlank()) {
+            ctx.put("city", AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(req.city()), 40));
+        }
+        if (req.contextLabel() != null && !req.contextLabel().isBlank()) {
+            ctx.put("label", AgentEgressSanitizer.clip(req.contextLabel().trim(), 80));
+        }
+        if (req.workspaceId() != null && req.workspaceId() > 0) {
+            ctx.put("workspaceId", req.workspaceId());
+        }
+        if (req.draftStage() != null && !req.draftStage().isBlank()) {
+            ctx.put("draftStage", req.draftStage().trim().toUpperCase(Locale.ROOT));
+        }
         return ctx;
     }
 
@@ -828,7 +858,11 @@ public class AgentRuntimeService {
         }
         if (req.trackId() != null && req.trackId() > 0) parts.add("方向ID=" + req.trackId());
         if (req.resumeId() != null && req.resumeId() > 0) parts.add("简历ID=" + req.resumeId());
-        if (req.workspaceId() != null && req.workspaceId() > 0) parts.add("定制草稿ID=" + req.workspaceId());
+        if (req.workspaceId() != null && req.workspaceId() > 0) {
+            String stageTxt = "CANDIDATE".equalsIgnoreCase(req.draftStage()) ? "（待采纳候选稿）"
+                    : "ACCEPTED".equalsIgnoreCase(req.draftStage()) ? "（当前投递定稿）" : "";
+            parts.add("正在审阅定制简历ID=" + req.workspaceId() + stageTxt);
+        }
         if (req.questionId() != null && !req.questionId().isBlank()) {
             parts.add("正在回答定制草稿追问 questionId=" + req.questionId() + "（请调用 tailor_resume_for_job 将用户补充的真实经历更新到当前草稿，同时视价值调用 propose_career_memory）");
         }

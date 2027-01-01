@@ -204,12 +204,20 @@ public class AgentProposalService {
     @SuppressWarnings("unchecked")
     private ProposalDto confirmJobIntelInTx(ProposalDto prop, Map<String, Object> overrides) {
         if (jobIntelService == null) throw new IllegalStateException("岗位一手情报服务尚未就绪");
-        Map<String, Object> merged = new LinkedHashMap<>(prop.payload());
-        if (overrides != null) merged.putAll(overrides);
+        // 安全铁律：提案归属目标（platform/jobId/trackId）强制锁定原提案 payload，绝不允许 confirm 请求覆盖改写到别的岗位
+        Map<String, Object> orig = prop.payload() != null ? prop.payload() : Map.of();
+        Map<String, Object> merged = new LinkedHashMap<>(orig);
+        if (overrides != null) {
+            for (String editableKey : List.of("items", "title", "content", "sourceType")) {
+                if (overrides.containsKey(editableKey)) {
+                    merged.put(editableKey, overrides.get(editableKey));
+                }
+            }
+        }
 
-        String platform = ScoringModels.normalizePlatform(str(merged.get("platform"), "boss"));
-        Long jobId = parseLong(merged.get("jobId"));
-        Long trackId = parseLong(merged.get("trackId"));
+        String platform = ScoringModels.normalizePlatform(str(orig.get("platform"), "boss"));
+        Long jobId = parseLong(orig.get("jobId"));
+        Long trackId = parseLong(orig.get("trackId"));
         if (jobId == null || jobId <= 0) {
             throw new IllegalArgumentException("提案缺少有效的目标岗位标识");
         }
@@ -217,6 +225,8 @@ public class AgentProposalService {
         String title = AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(merged.get("title"), prop.title())), 80);
         if (title.isBlank()) title = M3DecisionModels.sourceTypeLabel(sourceType) + " · 参谋整理";
 
+        boolean hadStructuredItems = (prop.payload().get("items") instanceof List<?> pl && !pl.isEmpty())
+                || (overrides != null && overrides.containsKey("items"));
         List<Map<String, Object>> rawItems = merged.get("items") instanceof List<?> l
                 ? (List<Map<String, Object>>) (List<?>) l
                 : List.of();
@@ -228,9 +238,14 @@ public class AgentProposalService {
         String explicitNote = overrides != null && overrides.containsKey("content")
                 ? AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(overrides.get("content"), "")), 2000)
                 : "";
+        if (hadStructuredItems && selectedItems.isEmpty() && explicitNote.isBlank()) {
+            throw new IllegalArgumentException("请至少勾选一条有效岗位情报或填写补充说明后再确认入档");
+        }
         String finalContent = !selectedItems.isEmpty()
                 ? buildIntelContentFromItems(selectedItems, explicitNote)
-                : AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(merged.get("content"), prop.summary())), 2000);
+                : (!explicitNote.isBlank()
+                        ? explicitNote
+                        : AgentEgressSanitizer.clip(AgentEgressSanitizer.sanitizeField(str(merged.get("content"), prop.summary())), 2000));
         if (finalContent.isBlank()) {
             throw new IllegalArgumentException("请至少勾选一条岗位情报或填写补充说明后再确认入档");
         }
@@ -321,16 +336,19 @@ public class AgentProposalService {
         var snap = store.decode(snapJson, new com.fasterxml.jackson.core.type.TypeReference<Map<String, String>>() {}, Map.<String, String>of());
         if (intelId != null && intelId > 0) {
             var rows = store.db.queryForList(
-                    "SELECT source_type,title,content,structured_facts_json FROM job_intel_log WHERE id=?",
+                    "SELECT source_type,title,content,qa_answers_json,structured_facts_json,images_json,updated_at FROM job_intel_log WHERE id=?",
                     intelId);
             if (!rows.isEmpty()) {
                 var row = rows.getFirst();
                 boolean unchanged = Objects.equals(snap.getOrDefault("sourceType", ""), Objects.toString(row.get("source_type"), ""))
                         && Objects.equals(snap.getOrDefault("title", ""), Objects.toString(row.get("title"), ""))
                         && Objects.equals(snap.getOrDefault("content", ""), Objects.toString(row.get("content"), ""))
-                        && Objects.equals(snap.getOrDefault("structuredFactsJson", ""), Objects.toString(row.get("structured_facts_json"), ""));
+                        && Objects.equals(snap.getOrDefault("qaAnswersJson", ""), Objects.toString(row.get("qa_answers_json"), ""))
+                        && Objects.equals(snap.getOrDefault("structuredFactsJson", ""), Objects.toString(row.get("structured_facts_json"), ""))
+                        && Objects.equals(snap.getOrDefault("imagesJson", ""), Objects.toString(row.get("images_json"), ""))
+                        && (!snap.containsKey("updatedAt") || Objects.equals(snap.get("updatedAt"), Objects.toString(row.get("updated_at"), "")));
                 if (!unchanged) {
-                    throw new ConflictException("你在入档后已手动修改过这条岗位情报，为防误删请前往岗位详情「一手情报」单独管理");
+                    throw new ConflictException("你在入档后已手动修改或补充过这条岗位情报，为防误删请前往岗位详情「一手情报」单独管理");
                 }
                 jobIntelService.deleteIntelLog(intelId);
             }
@@ -394,18 +412,23 @@ public class AgentProposalService {
         Map<String, String> snap = new LinkedHashMap<>();
         snap.put("intelId", String.valueOf(intelId));
         var rows = store.db.queryForList(
-                "SELECT source_type,title,content,structured_facts_json FROM job_intel_log WHERE id=?", intelId);
+                "SELECT source_type,title,content,qa_answers_json,structured_facts_json,images_json,updated_at FROM job_intel_log WHERE id=?", intelId);
         if (!rows.isEmpty()) {
             var row = rows.getFirst();
             snap.put("sourceType", Objects.toString(row.get("source_type"), ""));
             snap.put("title", Objects.toString(row.get("title"), ""));
             snap.put("content", Objects.toString(row.get("content"), ""));
+            snap.put("qaAnswersJson", Objects.toString(row.get("qa_answers_json"), ""));
             snap.put("structuredFactsJson", Objects.toString(row.get("structured_facts_json"), ""));
+            snap.put("imagesJson", Objects.toString(row.get("images_json"), ""));
+            snap.put("updatedAt", Objects.toString(row.get("updated_at"), ""));
         } else {
             snap.put("sourceType", fallbackSourceType);
             snap.put("title", fallbackTitle);
             snap.put("content", fallbackContent);
+            snap.put("qaAnswersJson", "");
             snap.put("structuredFactsJson", "");
+            snap.put("imagesJson", "");
         }
         return snap;
     }
@@ -421,9 +444,10 @@ public class AgentProposalService {
             if (value.isBlank()) continue;
             if (label.isBlank()) label = "关键信息 " + idx;
             String fieldKey = str(raw.get("fieldKey"), "otherTerms");
-            String certainty = str(raw.get("certainty"), "CONFIRMED").toUpperCase(Locale.ROOT);
+            // 确定性缺失或非法时默认按 UNCERTAIN（待核实）处理，绝不把未确认条款误计入 Offer 测算
+            String certainty = str(raw.get("certainty"), "UNCERTAIN").toUpperCase(Locale.ROOT);
             if (!certainty.equals("CONFIRMED") && !certainty.equals("TYPICAL") && !certainty.equals("UNCERTAIN")) {
-                certainty = "CONFIRMED";
+                certainty = "UNCERTAIN";
             }
             boolean selected = !Boolean.FALSE.equals(raw.get("selected"));
             Map<String, Object> item = new LinkedHashMap<>();
@@ -458,6 +482,13 @@ public class AgentProposalService {
         return AgentEgressSanitizer.clip(sb.toString(), 2000);
     }
 
+    /**
+     * 严格的数据可信度门禁（宁留原话，绝不硬猜）：
+     * 1. 仅 certainty == CONFIRMED 才允许写入参与 Offer 年薪/时薪测算的结构化数值与作息字段；
+     *    TYPICAL（通常情况/非明确保证）与 UNCERTAIN（待核实）一律仅保留原话在 content / otherTerms；
+     * 2. 金额字段必须具备明确无歧义的单值与单位（万/w→×10，k/K/千→原值，元/块→÷1000），
+     *    凡含区间（-/~/至/到）或“个月/薪/天/小时”口径一律不硬塞进 *K 字段，防止测算失真。
+     */
     static M3DecisionModels.StructuredIntelFactsDto buildStructuredFactsFromItems(List<Map<String, Object>> items) {
         M3DecisionModels.StructuredIntelFactsDto.StructuredIntelFactsDtoBuilder b = M3DecisionModels.StructuredIntelFactsDto.builder();
         List<String> otherParts = new ArrayList<>();
@@ -465,7 +496,13 @@ public class AgentProposalService {
             String key = str(it.get("fieldKey"), "otherTerms");
             String val = str(it.get("value"), "");
             String label = str(it.get("label"), "");
+            String certainty = str(it.get("certainty"), "UNCERTAIN").toUpperCase(Locale.ROOT);
             if (val.isBlank()) continue;
+            if (!"CONFIRMED".equals(certainty)) {
+                String tag = "TYPICAL".equals(certainty) ? "（通常情况）" : "（待核实）";
+                otherParts.add(label + "：" + val + tag);
+                continue;
+            }
             switch (key) {
                 case "workSchedule" -> {
                     String mapped = mapWorkSchedule(val);
@@ -473,27 +510,27 @@ public class AgentProposalService {
                     else otherParts.add(label + "：" + val);
                 }
                 case "monthlySalaryK" -> {
-                    Double num = extractFirstNumber(val);
-                    if (num != null && num > 0 && num < 500) b.monthlySalaryK(num);
+                    Double numK = parseConfirmedMoneyK(val, true);
+                    if (numK != null && numK > 0 && numK < 500) b.monthlySalaryK(numK);
                     else otherParts.add(label + "：" + val);
                 }
                 case "salaryMonths" -> {
-                    Double num = extractFirstNumber(val);
-                    if (num != null && num >= 10 && num <= 36) b.salaryMonths(num);
+                    Double num = !looksLikeRange(val) ? extractFirstNumber(val) : null;
+                    if (num != null && num >= 12 && num <= 24) b.salaryMonths(num);
                     else otherParts.add(label + "：" + val);
                 }
                 case "annualBonusK" -> {
-                    Double num = extractFirstNumber(val);
-                    if (num != null && num >= 0 && num < 5000) b.annualBonusK(num);
+                    Double numK = parseConfirmedMoneyK(val, false);
+                    if (numK != null && numK >= 0 && numK < 5000) b.annualBonusK(numK);
                     else otherParts.add(label + "：" + val);
                 }
                 case "probationMonths" -> {
-                    Double num = extractFirstNumber(val);
+                    Double num = !looksLikeRange(val) ? extractFirstNumber(val) : null;
                     if (num != null && num >= 1 && num <= 12) b.probationMonths(num.intValue());
                     else otherParts.add(label + "：" + val);
                 }
                 case "probationDiscountPct" -> {
-                    Integer pct = extractProbationPct(val);
+                    Integer pct = !looksLikeRange(val) ? extractProbationPct(val) : null;
                     if (pct != null && pct >= 50 && pct <= 100) b.probationDiscountPct(pct);
                     else otherParts.add(label + "：" + val);
                 }
@@ -509,6 +546,42 @@ public class AgentProposalService {
             b.otherTerms(AgentEgressSanitizer.clip(String.join("；", otherParts), 300));
         }
         return b.build();
+    }
+
+    private static boolean looksLikeRange(String raw) {
+        return raw != null && java.util.regex.Pattern.compile("\\d\\s*[-–—−~～至到]\\s*\\d").matcher(raw).find();
+    }
+
+    /** 轻量单值金额解析（单位：K），仅认明确单位，歧义/区间/月数口径返回 null 退回原话文本。 */
+    private static Double parseConfirmedMoneyK(String raw, boolean isMonthly) {
+        if (raw == null || raw.isBlank() || looksLikeRange(raw)) return null;
+        String s = raw.replace(",", "").replace("，", "").trim();
+        String lower = s.toLowerCase(Locale.ROOT);
+        // 拒绝把“2个月”“14薪”“200元/天”“年薪”等非 K 金额口径硬塞进 *K 字段
+        if (lower.contains("个月") || lower.contains("日薪")
+                || lower.contains("/天") || lower.contains("每天") || lower.contains("/日")
+                || lower.contains("/时") || lower.contains("小时")) {
+            return null;
+        }
+        if (!isMonthly && (lower.contains("薪") || lower.contains("月薪"))) return null;
+        if (isMonthly && (lower.contains("年薪") || lower.contains("/年") || lower.contains("每年") || lower.contains("总包"))) {
+            return null;
+        }
+        // 仅允许明确带单位的单一金额（万/w、k/K/千、元/块）
+        var m = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)\\s*(万|w|k|千|元|块)", java.util.regex.Pattern.CASE_INSENSITIVE).matcher(s);
+        if (!m.find()) return null;
+        if (m.find()) return null; // 出现多个金额时不做猜测，留原话
+        m.reset();
+        m.find();
+        double val;
+        try { val = Double.parseDouble(m.group(1)); } catch (NumberFormatException e) { return null; }
+        String unit = m.group(2).toLowerCase(Locale.ROOT);
+        return switch (unit) {
+            case "万", "w" -> Math.round(val * 100.0) / 10.0; // ×10 并保留 1 位小数
+            case "k", "千" -> Math.round(val * 10.0) / 10.0;
+            case "元", "块" -> Math.round((val / 1000.0) * 10.0) / 10.0;
+            default -> null;
+        };
     }
 
     private static String mapWorkSchedule(String raw) {

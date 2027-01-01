@@ -118,18 +118,23 @@ public final class AgentModels {
             String questionId,
             List<ChatAttachmentInput> attachments,
             String companyName,
-            String scopeKey
+            String scopeKey,
+            String industry,
+            String city,
+            String contextLabel,
+            String draftStage
     ) {
         public ChatRequest(String sessionId, String message, String sceneHint,
                            String platform, Long jobId, Long trackId, Long resumeId) {
-            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId, null, null, null, null, null, null);
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
+                    null, null, null, null, null, null, null, null, null, null);
         }
 
         public ChatRequest(String sessionId, String message, String sceneHint,
                            String platform, Long jobId, Long trackId, Long resumeId,
                            Long workspaceId, String expectedUpdatedAt, String questionId) {
             this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
-                    workspaceId, expectedUpdatedAt, questionId, null, null, null);
+                    workspaceId, expectedUpdatedAt, questionId, null, null, null, null, null, null, null);
         }
 
         public ChatRequest(String sessionId, String message, String sceneHint,
@@ -137,7 +142,25 @@ public final class AgentModels {
                            Long workspaceId, String expectedUpdatedAt, String questionId,
                            List<ChatAttachmentInput> attachments) {
             this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
-                    workspaceId, expectedUpdatedAt, questionId, attachments, null, null);
+                    workspaceId, expectedUpdatedAt, questionId, attachments, null, null, null, null, null, null);
+        }
+
+        public ChatRequest(String sessionId, String message, String sceneHint,
+                           String platform, Long jobId, Long trackId, Long resumeId,
+                           Long workspaceId, String expectedUpdatedAt, String questionId,
+                           List<ChatAttachmentInput> attachments, String companyName, String scopeKey) {
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
+                    workspaceId, expectedUpdatedAt, questionId, attachments, companyName, scopeKey, null, null, null, null);
+        }
+
+        public ChatRequest(String sessionId, String message, String sceneHint,
+                           String platform, Long jobId, Long trackId, Long resumeId,
+                           Long workspaceId, String expectedUpdatedAt, String questionId,
+                           List<ChatAttachmentInput> attachments, String companyName, String scopeKey,
+                           String industry, String city, String contextLabel) {
+            this(sessionId, message, sceneHint, platform, jobId, trackId, resumeId,
+                    workspaceId, expectedUpdatedAt, questionId, attachments, companyName, scopeKey,
+                    industry, city, contextLabel, null);
         }
     }
 
