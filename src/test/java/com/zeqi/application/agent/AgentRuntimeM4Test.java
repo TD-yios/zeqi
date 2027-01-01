@@ -637,7 +637,7 @@ class AgentRuntimeM4Test {
         assertTrue(resumeOutcome.sanitizedOutput().contains("原始简历 #1"));
         assertFalse(resumeOutcome.sanitizedOutput().contains("张三"));
 
-        // 验证仅剩 AI_OPTIMIZED 另存母版（原始母版已删除）时，绝不回退 toolFacade 吐出 AI 衍生内容
+        // 验证仅剩 AI_OPTIMIZED 另存母版（原始母版已删除）时，只读参考平滑兜底并明确标注来源防夸大，不再一刀切拒读
         var aiOnlyMaster = com.zeqi.application.scoring.dto.ResumeModels.ResumeSummaryDto.builder()
                 .id(9L).title("优化另存稿").resumeKind("MASTER").generatedOrigin("AI_OPTIMIZED").active(true).build();
         org.mockito.Mockito.when(userResumeSvc.listResumes()).thenReturn(List.of(aiOnlyMaster));
@@ -654,9 +654,11 @@ class AgentRuntimeM4Test {
 
         var deletedMasterOutcome = strictRegistry.execute("s1", AgentToolRegistry.TOOL_GET_RESUME_AND_FACTS,
                 new JSONObject(), new ChatRequest(null, "看我的简历", null, null, null, null, null));
-        assertFalse(deletedMasterOutcome.sanitizedOutput().contains("跨境供应链"),
-                "原始简历删除后绝不可将 AI 优化另存稿作为事实依据返回");
-        assertTrue(deletedMasterOutcome.sanitizedOutput().contains("原始简历"));
+        assertTrue(deletedMasterOutcome.ok());
+        assertTrue(deletedMasterOutcome.sanitizedOutput().contains("跨境供应链"),
+                "原稿删除且仅剩用户已保存的优化母版时，应平滑兜底读取");
+        assertTrue(deletedMasterOutcome.sanitizedOutput().contains("\"resumeSource\":\"AI_OPTIMIZED_MASTER\""));
+        assertTrue(deletedMasterOutcome.sanitizedOutput().contains("不要在其基础上继续夸大"));
 
         // 5. B4 步间预算收紧（2500 上限下，第 1 步已消耗 1600 时绝不再发第 2 步造成 3200 超支）且 429 前不留孤儿消息
         store.updateAgentEnabled(true);
@@ -1144,5 +1146,124 @@ class AgentRuntimeM4Test {
         assertTrue(accReview.sanitizedOutput().contains("当前投递定稿专属复盘亮点"));
         assertFalse(accReview.sanitizedOutput().contains("待采纳候选稿专属大促亮点"));
         assertTrue(accReview.sanitizedOutput().contains("原始母版基准经历"));
+    }
+
+    @Test
+    void m4c2LoosensOverDefensiveGuardsPreservesValidJsonAndEmitsActionCards() throws Exception {
+        var json = new ObjectMapper();
+
+        // 1. 分句授权判定：局部否定约束 + 正向重写诉求必须放行；纯拒绝改简历仍拦截
+        assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "不要改教育背景，把项目经历重写一版", null, "boss", 101L, null, null)));
+        assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "别改简历里的教育背景，帮我把项目经历按JD润色一版", null, "boss", 101L, null, null)));
+        assertTrue(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "先不要动基本信息，针对这个岗位帮我优化一下简历", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "先不要改简历，先帮我看看这个岗位值不值得投", null, "boss", 101L, null, null)));
+        assertFalse(AgentToolRegistry.isTailorIntentAuthorized(
+                new ChatRequest(null, "不要帮我改简历，也不要优化草稿", null, "boss", 101L, null, null)));
+
+        // 2. CareerPrivacy & AgentEgressSanitizer：正常技术/职场词不整行误杀，真凭据/个人路径精准就地替换
+        String normalTechAndOps = "优化 Token: 刷新机制，改造 Cookie: 跨域登录，权限采用 Authorization: RBAC 模型，排查 /var/log/nginx 与 /etc/nginx 及 /opt/deploy，大促口令：红包裂变，密码：弱口令巡检";
+        String cleanedNormal = AgentEgressSanitizer.sanitizeUserMessage(normalTechAndOps);
+        assertTrue(cleanedNormal.contains("Token: 刷新机制"));
+        assertTrue(cleanedNormal.contains("Cookie: 跨域登录"));
+        assertTrue(cleanedNormal.contains("Authorization: RBAC"));
+        assertTrue(cleanedNormal.contains("/var/log/nginx"));
+        assertTrue(cleanedNormal.contains("/etc/nginx"));
+        assertTrue(cleanedNormal.contains("大促口令：红包裂变"));
+
+        String mixedSecret = "我在项目排查时遇到 token: sk-leak99999 和路径 C:\\Users\\alice\\secret.txt，请帮我提炼成果";
+        String cleanedMixed = AgentEgressSanitizer.sanitizeUserMessage(mixedSecret);
+        assertTrue(cleanedMixed.contains("我在项目排查时遇到"), "真凭据同行正常文本不应被整行抹杀");
+        assertTrue(cleanedMixed.contains("请帮我提炼成果"));
+        assertFalse(cleanedMixed.contains("sk-leak99999"));
+        assertFalse(cleanedMixed.contains("C:\\Users\\alice"));
+
+        // 3. 已有未采纳候选草稿时，允许按用户新指令直接重生成覆盖草稿（沿用 workspaceId 与 expectedUpdatedAt，透传新指令）
+        var userResumeSvc = org.mockito.Mockito.mock(com.zeqi.application.scoring.service.UserResumeService.class);
+        var tailorSvc = org.mockito.Mockito.mock(com.zeqi.application.scoring.service.ResumeTailorService.class);
+        var master1 = com.zeqi.application.scoring.dto.ResumeModels.ResumeSummaryDto.builder()
+                .id(1L).title("原始母版").resumeKind("MASTER").generatedOrigin("UPLOADED").active(true).build();
+        var masterDraft = com.zeqi.application.scoring.dto.ResumeModels.ParsedResumeDraftDto.builder()
+                .structuredMarkdown("# 原始母版\n- 门店运营 3 年").build();
+        org.mockito.Mockito.when(userResumeSvc.getResumeDetail(1L)).thenReturn(
+                new com.zeqi.application.scoring.service.UserResumeService.ResumeDetailResult(
+                        master1, masterDraft, "门店运营 3 年", "", null, List.of(), null));
+        var existingWs = new com.zeqi.application.scoring.entity.UserResumeEntity();
+        existingWs.setId(77L);
+        existingWs.setPendingCandidateJson("{\"tailoredMarkdown\":\"旧草稿\"}");
+        var wsUpdatedAt = java.time.LocalDateTime.of(2027, 1, 2, 3, 0);
+        existingWs.setUpdatedAt(wsUpdatedAt);
+        org.mockito.Mockito.when(userResumeSvc.findOptimization(1L, "JOB", "boss", 101L, 1L, null))
+                .thenReturn(existingWs);
+        var reqCaptor = org.mockito.ArgumentCaptor.forClass(com.zeqi.application.scoring.dto.ResumeModels.TailorResumeRequest.class);
+        org.mockito.Mockito.when(tailorSvc.tailorResume(org.mockito.Mockito.eq(1L), reqCaptor.capture()))
+                .thenReturn(com.zeqi.application.scoring.dto.ResumeModels.ResumeTailorWorkbenchDto.builder()
+                        .savedResumeId(77L).sourceResumeId(1L).targetPlatform("boss").targetJobId(101L).targetTrackId(1L)
+                        .targetCompanyName("青禾商业").targetJobTitle("运营主管")
+                        .changeSummary("已按新要求精简项目一").tailoredMarkdown("# 新草稿").build());
+        var loosenReg = new AgentToolRegistry(json, null, userResumeSvc, tailorSvc, null, null, null, proposals);
+        var regenOut = loosenReg.execute("s-regen", AgentToolRegistry.TOOL_TAILOR_RESUME,
+                new JSONObject().put("platform", "boss").put("jobId", 101L).put("trackId", 1L),
+                new ChatRequest(null, "把项目一再精简一点，帮我重写一版简历", "TAILOR_RESUME", "boss", 101L, 1L, 1L));
+        assertTrue(regenOut.ok());
+        assertTrue(regenOut.sanitizedOutput().contains("CANDIDATE_READY"));
+        assertFalse(regenOut.sanitizedOutput().contains("EXISTING_CANDIDATE_PRESERVED"));
+        assertEquals(77L, reqCaptor.getValue().getWorkspaceId());
+        assertEquals(wsUpdatedAt, reqCaptor.getValue().getExpectedUpdatedAt());
+        assertTrue(reqCaptor.getValue().getUserFocusNote().contains("把项目一再精简一点"));
+
+        // 4. 保合法 JSON 预算缩减 + runGetJobDetail / runGetResumeAndFacts 防截断损坏
+        String hugeJson = json.writeValueAsString(Map.of(
+                "longFieldA", "非常长的岗位职责描述段落。".repeat(400),
+                "longFieldB", "非常长的历史简历正文段落。".repeat(400),
+                "tailoredDraftBeingReviewed", Map.of("workspaceId", 88L, "markdown", "核心定制高亮内容"),
+                "guidance", "必须完整保留的尾部指令"
+        ));
+        String shrunk = AgentEgressSanitizer.sanitizeToolJson(hugeJson, 2000);
+        assertTrue(shrunk.length() <= 2000);
+        JSONObject parsedShrunk = new JSONObject(shrunk);
+        assertEquals("必须完整保留的尾部指令", parsedShrunk.getString("guidance"));
+        assertEquals("核心定制高亮内容", parsedShrunk.getJSONObject("tailoredDraftBeingReviewed").getString("markdown"));
+
+        // 5. 只读遇缺一键动作卡：COMPANY_BRIEF 携带触发参数 + INTERVIEW_PREP_ACTION 返回状态与直达链
+        var companySvc = org.mockito.Mockito.mock(com.zeqi.application.scoring.service.CompanyResearchService.class);
+        org.mockito.Mockito.when(companySvc.getCachedCompanyResearch("星海科技", "消费", "上海"))
+                .thenReturn(new com.zeqi.application.scoring.service.CompanyResearchService.CachedCompanyResearch(
+                        "星海科技", "k_sh", "k_sh", false, false, 0, null, null,
+                        null, List.of(), List.of(), null, null, true, "native", false));
+        var facade = org.mockito.Mockito.mock(com.zeqi.application.toolfacade.ZeQiToolFacade.class);
+        org.mockito.Mockito.when(facade.getJobDetail(org.mockito.Mockito.isNull(), org.mockito.Mockito.eq("boss"),
+                org.mockito.Mockito.eq(101L), org.mockito.Mockito.isNull(), org.mockito.Mockito.any(), org.mockito.Mockito.any()))
+                .thenReturn(Map.of(
+                        "jobId", 101L, "jobKey", "jk_101", "platform", "boss", "trackId", 1L,
+                        "job", Map.of("title", "运营主管", "company", "星海科技", "industry", "消费", "location", "上海"),
+                        "jobDescription", "负责华东区运营增长"
+                ));
+        var cardReg = new AgentToolRegistry(json, facade, null, null, null, null, null, proposals);
+        cardReg.setCompanyResearchService(companySvc);
+        cardReg.setAgentStore(store);
+
+        var coOut = cardReg.execute("s-card", AgentToolRegistry.TOOL_COMPANY_RESEARCH,
+                new JSONObject(), new ChatRequest(null, "帮我查星海科技", null, "boss", 101L, 1L, null,
+                        null, null, null, null, "星海科技", "company:星海科技", "消费", "上海", "星海科技"));
+        assertTrue(coOut.ok());
+        assertEquals("COMPANY_BRIEF", coOut.cards().getFirst().type());
+        assertEquals("消费", coOut.cards().getFirst().payload().get("industry"));
+        assertEquals("上海", coOut.cards().getFirst().payload().get("city"));
+        assertEquals(true, coOut.cards().getFirst().payload().get("searchConfigured"));
+        assertEquals(false, coOut.cards().getFirst().payload().get("hasCachedResearch"));
+
+        var prepOut = cardReg.execute("s-card", AgentToolRegistry.TOOL_INTERVIEW_BRIEF,
+                new JSONObject().put("roundType", "ROUND_2"),
+                new ChatRequest(null, "帮我准备二面主管面", "INTERVIEW_PREP", "boss", 101L, 1L, null));
+        assertTrue(prepOut.ok());
+        assertEquals(1, prepOut.cards().size());
+        assertEquals("INTERVIEW_PREP_ACTION", prepOut.cards().getFirst().type());
+        assertEquals("ROUND_2", prepOut.cards().getFirst().payload().get("roundType"));
+        assertEquals(false, prepOut.cards().getFirst().payload().get("hasExactRoundPrep"));
+        assertTrue(String.valueOf(prepOut.cards().getFirst().payload().get("stage2Href")).contains("round=ROUND_2"));
     }
 }

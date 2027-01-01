@@ -4,11 +4,12 @@ import Link from 'next/link'
 import { useEffect, useState } from 'react'
 import {
   AlertTriangle, ArrowUpRight, BookmarkCheck, BriefcaseBusiness, Building2, Check,
-  ClipboardList, FileEdit, Loader2, PencilLine, RefreshCw, RotateCcw, Send, ShieldAlert, TrendingUp, Wand2,
+  ClipboardList, FileEdit, Loader2, PencilLine, RefreshCw, RotateCcw, Search, Send, ShieldAlert, TrendingUp, Wand2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { API_BASE } from '@/lib/api'
 import { AUTH_CSRF_HEADER, AUTH_CSRF_VALUE } from '@/lib/auth'
+import { getInterviewRoundMeta } from '@/lib/interview-rounds'
 import { getPlatformDescriptor } from '@/lib/platforms'
 import { type AgentCard, type ChatContextAttachment, type ProposalDto } from './advisor-types'
 import { card, input, secondary } from './career'
@@ -772,29 +773,102 @@ function JobIntelProposalCard({
   )
 }
 
-function CompanyBriefCard({ payload }: { payload: Record<string, unknown> }) {
+function CompanyBriefCard({
+  payload, zeroKeyMode = false, onFollowUpPrompt,
+}: {
+  payload: Record<string, unknown>
+  zeroKeyMode?: boolean
+  onFollowUpPrompt?: (prompt: string, ctx: ChatContextAttachment) => void
+}) {
   const companyName = String(payload.companyName || '')
   if (!companyName) return null
-  const hasCache = payload.hasCachedResearch === true
-  const cacheExpired = payload.cacheExpired === true
-  const redFlagCount = typeof payload.redFlagCount === 'number' ? payload.redFlagCount : 0
-  const redFlagTitles = Array.isArray(payload.redFlagTitles) ? (payload.redFlagTitles as string[]) : []
+  const industry = typeof payload.industry === 'string' ? payload.industry : ''
+  const city = typeof payload.city === 'string' ? payload.city : ''
+  const platform = typeof payload.platform === 'string' && payload.platform ? payload.platform : undefined
+  const jobId = typeof payload.jobId === 'number' && payload.jobId > 0 ? payload.jobId : undefined
+  const searchConfigured = payload.searchConfigured === true
+  const zhilianCardSupported = payload.zhilianCardSupported === true
+
+  const initialHasCache = payload.hasCachedResearch === true
+  const initialExpired = payload.cacheExpired === true
+  const initialRedFlagCount = typeof payload.redFlagCount === 'number' ? payload.redFlagCount : 0
+  const initialRedFlagTitles = Array.isArray(payload.redFlagTitles) ? (payload.redFlagTitles as string[]) : []
   const localJobsCount = typeof payload.localJobsCount === 'number' ? payload.localJobsCount : 0
   const exploreHref = String(payload.exploreHref || '/explore?tab=company')
-  const updatedAt = typeof payload.updatedAt === 'string' && payload.updatedAt ? payload.updatedAt.slice(0, 10) : ''
+  const initialUpdatedAt = typeof payload.updatedAt === 'string' && payload.updatedAt ? payload.updatedAt.slice(0, 10) : ''
+
+  const [hasCache, setHasCache] = useState(initialHasCache)
+  const [cacheExpired, setCacheExpired] = useState(initialExpired)
+  const [redFlagCount, setRedFlagCount] = useState(initialRedFlagCount)
+  const [redFlagTitles, setRedFlagTitles] = useState<string[]>(initialRedFlagTitles)
+  const [updatedAt, setUpdatedAt] = useState(initialUpdatedAt)
+  const [busy, setBusy] = useState(false)
+  const [doneMsg, setDoneMsg] = useState('')
+  const [summaryPreview, setSummaryPreview] = useState('')
+  const [err, setErr] = useState('')
+
+  const canRunOneClick = (!hasCache || cacheExpired) && (searchConfigured || zhilianCardSupported || !zeroKeyMode)
+  const zhilianOnly = !searchConfigured && zhilianCardSupported
+
+  async function runCompanyResearchNow() {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    setDoneMsg('')
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/company-research/refresh`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          companyName,
+          industry: industry || undefined,
+          cityHint: city || undefined,
+          platform,
+          jobId,
+          zhilianCardOnly: zhilianOnly || undefined,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || data.success === false) {
+        setErr(String(data.message || '背调未返回有效公开来源，请稍后或前往背调页手动核查'))
+        return
+      }
+      const flags = Array.isArray(data.redFlags) ? (data.redFlags as Array<{ title?: string }>) : []
+      const evs = Array.isArray(data.evidences) ? data.evidences : []
+      const snap = (data.snapshot || {}) as Record<string, unknown>
+      setHasCache(true)
+      setCacheExpired(false)
+      setUpdatedAt('刚刚')
+      setRedFlagCount(flags.length)
+      setRedFlagTitles(flags.map(f => String(f?.title || '')).filter(Boolean).slice(0, 3))
+      const preview = String(snap.reputationSummary || snap.businessSummary || '').trim()
+      setSummaryPreview(preview)
+      setDoneMsg(
+        evs.length > 0
+          ? `已完成背调（采集 ${evs.length} 条公开来源${flags.length > 0 ? `，识别 ${flags.length} 条风险线索` : ''}）`
+          : String(data.message || '已完成背调并更新缓存')
+      )
+    } catch {
+      setErr('未能连接本机服务，请稍后重试')
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
-    <div className={card + ' overflow-hidden border-border/90 px-4 py-3 text-xs space-y-2'}>
+    <div className={card + ' overflow-hidden border-border/90 px-4 py-3 text-xs space-y-2.5'}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 font-semibold text-foreground min-w-0">
           <Building2 size={14} className="shrink-0 text-primary" />
           <span className="privacy-mask truncate">{companyName}</span>
-          <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground">
-            {hasCache ? (cacheExpired ? `背调缓存已过期 · ${updatedAt}` : `已有背调缓存 · ${updatedAt}`) : '暂无联网背调缓存'}
+          <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground tabular-nums">
+            {hasCache
+              ? (cacheExpired ? `背调缓存已过期 · ${updatedAt}` : (updatedAt === '刚刚' ? '刚完成背调' : `已有背调缓存 · ${updatedAt}`))
+              : '暂无联网背调缓存'}
           </span>
         </div>
         <Link href={exploreHref} prefetch={false} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
-          {hasCache ? '查看完整背调' : '去查这家公司'} <ArrowUpRight size={12} />
+          {hasCache ? '查看完整背调' : '去背调页'} <ArrowUpRight size={12} />
         </Link>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-muted-foreground">
@@ -815,6 +889,272 @@ function CompanyBriefCard({ payload }: { payload: Record<string, unknown> }) {
               {t}
             </span>
           ))}
+        </div>
+      )}
+      {summaryPreview && (
+        <p className="privacy-mask rounded-lg bg-muted/40 px-3 py-2 leading-5 text-foreground/90">
+          {summaryPreview}
+        </p>
+      )}
+      {doneMsg && (
+        <p role="status" className="privacy-mask rounded-lg bg-emerald-500/10 px-3 py-1.5 text-[11.5px] text-emerald-800 dark:text-emerald-300">
+          {doneMsg}
+        </p>
+      )}
+      {err && (
+        <p role="alert" className="privacy-mask rounded-lg bg-amber-500/10 px-3 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300">
+          {err}
+        </p>
+      )}
+      {canRunOneClick && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+          <span className="text-[11px] text-muted-foreground">
+            {zhilianOnly
+              ? '可免配置拉取该司平台公开企业名片与口碑摘要。'
+              : (hasCache ? '背调缓存已过保鲜期，可原地重新查证最新公开信息。' : '确认后由本机触发一次联网背调，不会自动静默消耗额度。')}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            className="h-7 px-3 text-xs gap-1"
+            disabled={busy}
+            onClick={() => void runCompanyResearchNow()}
+          >
+            {busy ? <Loader2 size={12} className="animate-spin" /> : <Search size={12} />}
+            {busy ? '正在查询…' : (zhilianOnly ? '拉取平台企业名片' : (hasCache ? '重新背调' : '一键联网背调'))}
+          </Button>
+        </div>
+      )}
+      {doneMsg && !zeroKeyMode && onFollowUpPrompt && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className={secondary + ' h-7 px-2.5 text-xs gap-1'}
+            onClick={() => onFollowUpPrompt(
+              `刚已完成「${companyName}」的最新公司背调，请结合刚查到的公开证据、风险线索和本机岗位，帮我判断这家公司值不值得继续跟进，并给出面试必核实问题。`,
+              {
+                label: `公司背调 · ${companyName}`,
+                companyName,
+                industry: industry || undefined,
+                city: city || undefined,
+                platform,
+                jobId,
+              }
+            )}
+          >
+            <RefreshCw size={12} />让参谋结合新背调继续分析
+          </Button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function InterviewPrepActionCard({
+  payload, zeroKeyMode = false, onFollowUpPrompt,
+}: {
+  payload: Record<string, unknown>
+  zeroKeyMode?: boolean
+  onFollowUpPrompt?: (prompt: string, ctx: ChatContextAttachment) => void
+}) {
+  const platform = typeof payload.platform === 'string' && payload.platform ? payload.platform : ''
+  const jobId = typeof payload.jobId === 'number' && payload.jobId > 0 ? payload.jobId : null
+  if (!platform || !jobId) return null
+
+  const trackId = typeof payload.trackId === 'number' && payload.trackId > 0 ? payload.trackId : undefined
+  const companyName = String(payload.companyName || '')
+  const jobTitle = String(payload.jobTitle || '目标岗位')
+  const roundType = String(payload.roundType || 'GENERAL')
+  const roundLabel = String(payload.roundLabel || getInterviewRoundMeta(roundType).label)
+  const hasStage1Eval = payload.hasStage1Eval === true
+  const initialHasExact = payload.hasExactRoundPrep === true
+  const initialStale = payload.prepStale === true
+  const savedRounds = Array.isArray(payload.savedRounds) ? (payload.savedRounds as string[]) : []
+  const routeBase = getPlatformDescriptor(platform).routePath
+  const stage2Href = `${routeBase}?tab=advisor&jobId=${jobId}&stage=stage2&round=${encodeURIComponent(roundType)}${trackId ? `&trackId=${trackId}` : ''}`
+  const stage1Href = `${routeBase}?tab=advisor&jobId=${jobId}${trackId ? `&trackId=${trackId}` : ''}`
+
+  const [hasExactPrep, setHasExactPrep] = useState(initialHasExact)
+  const [prepStale, setPrepStale] = useState(initialStale)
+  const [busy, setBusy] = useState(false)
+  const [queuedStage1, setQueuedStage1] = useState(false)
+  const [doneMsg, setDoneMsg] = useState('')
+  const [openingPreview, setOpeningPreview] = useState('')
+  const [questionCount, setQuestionCount] = useState<number | null>(null)
+  const [err, setErr] = useState('')
+
+  const needsGenerate = !hasExactPrep || prepStale
+
+  async function generateRoundPrepNow() {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    setDoneMsg('')
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/${encodeURIComponent(platform)}/jobs/${jobId}/interview-prep`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          roundType,
+          trackId,
+          force: prepStale,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || data.success === false) {
+        setErr(String(data.message || '生成该轮面试攻略失败，请前往深度研判页查看'))
+        return
+      }
+      const prep = (data.interviewPrep || {}) as Record<string, unknown>
+      const pitch = String(prep.openingPitch || '').trim()
+      const qs = Array.isArray(prep.predictedQuestions) ? prep.predictedQuestions.length : 0
+      setHasExactPrep(true)
+      setPrepStale(false)
+      setOpeningPreview(pitch.length > 140 ? `${pitch.slice(0, 140)}…` : pitch)
+      setQuestionCount(qs > 0 ? qs : null)
+      setDoneMsg(String(data.message || `已生成「${roundLabel}」完整面试攻略并保存到该岗位档案`))
+    } catch {
+      setErr('未能连接本机服务，请稍后重试')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function enqueueStage1Now() {
+    if (busy) return
+    setBusy(true)
+    setErr('')
+    try {
+      const res = await fetch(`${API_BASE}/api/scoring/analysis/tasks`, {
+        method: 'POST',
+        headers: csrfHeaders,
+        body: JSON.stringify({
+          platform,
+          jobIds: [jobId],
+          trackId,
+        }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || data.success === false) {
+        setErr(String(data.message || '加入深度研判队列失败，请前往深度研判页手动发起'))
+        return
+      }
+      setQueuedStage1(true)
+      setDoneMsg(String(data.message || '已将该岗位加入深度研判队列，研判完成后即可一键生成分轮攻略'))
+    } catch {
+      setErr('未能连接本机服务，请稍后重试')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className={card + ' overflow-hidden border-border/90 px-4 py-3 text-xs space-y-2.5'}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5 font-semibold text-foreground min-w-0">
+          <ClipboardList size={14} className="shrink-0 text-primary" />
+          <span className="privacy-mask truncate">{companyName ? `${companyName} · ` : ''}{jobTitle}</span>
+          <span className="rounded-md bg-primary/10 px-1.5 py-0.5 text-[10.5px] font-medium text-primary">
+            {roundLabel}
+          </span>
+          <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10.5px] font-normal text-muted-foreground">
+            {hasExactPrep ? (prepStale ? '本轮攻略待更新' : '已有本轮攻略') : '尚未生成本轮攻略'}
+          </span>
+        </div>
+        <Link href={hasStage1Eval ? stage2Href : stage1Href} prefetch={false} className="inline-flex shrink-0 items-center gap-0.5 font-medium text-primary hover:underline">
+          {hasExactPrep ? '打开完整攻略' : '前往面试攻略页'} <ArrowUpRight size={12} />
+        </Link>
+      </div>
+
+      {savedRounds.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+          <span>该岗已存场次：</span>
+          {savedRounds.map(r => (
+            <span key={r} className="rounded bg-muted/70 px-1.5 py-0.5 text-foreground/85">
+              {getInterviewRoundMeta(r).shortLabel}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {openingPreview && (
+        <div className="rounded-lg bg-muted/40 px-3 py-2 space-y-1">
+          <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+            <span>本轮开场自我介绍摘要</span>
+            {questionCount !== null && <span className="tabular-nums">含 {questionCount} 道高频追问与答法</span>}
+          </div>
+          <p className="privacy-mask leading-5 text-foreground/90">{openingPreview}</p>
+        </div>
+      )}
+
+      {doneMsg && (
+        <p role="status" className="privacy-mask rounded-lg bg-emerald-500/10 px-3 py-1.5 text-[11.5px] text-emerald-800 dark:text-emerald-300">
+          {doneMsg}
+        </p>
+      )}
+      {err && (
+        <p role="alert" className="privacy-mask rounded-lg bg-amber-500/10 px-3 py-1.5 text-[11.5px] text-amber-800 dark:text-amber-300">
+          {err}
+        </p>
+      )}
+
+      {!zeroKeyMode && needsGenerate && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
+          <span className="text-[11px] text-muted-foreground">
+            {hasStage1Eval
+              ? (prepStale
+                  ? '岗位研判或一手情报已有更新，可原地刷新并保存本轮完整作战包。'
+                  : '点击确认即可按本轮面试官视角生成完整开场白、高频追问、STAR 腹稿与反问清单并持久化保存。')
+              : '生成分轮面试攻略前需先完成岗位深度研判，点击即可将该岗加入研判队列。'}
+          </span>
+          {hasStage1Eval ? (
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 px-3 text-xs gap-1"
+              disabled={busy}
+              onClick={() => void generateRoundPrepNow()}
+            >
+              {busy ? <Loader2 size={12} className="animate-spin" /> : <Wand2 size={12} />}
+              {busy ? '生成攻略中…' : (prepStale ? `更新${getInterviewRoundMeta(roundType).shortLabel}攻略` : `一键生成${getInterviewRoundMeta(roundType).shortLabel}攻略`)}
+            </Button>
+          ) : !queuedStage1 ? (
+            <Button
+              type="button"
+              size="sm"
+              className="h-7 px-3 text-xs gap-1"
+              disabled={busy}
+              onClick={() => void enqueueStage1Now()}
+            >
+              {busy ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}
+              {busy ? '入队中…' : '先排队做深度研判'}
+            </Button>
+          ) : null}
+        </div>
+      )}
+
+      {doneMsg && hasExactPrep && !zeroKeyMode && onFollowUpPrompt && (
+        <div className="flex flex-wrap items-center gap-2 border-t border-border/60 pt-2">
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className={secondary + ' h-7 px-2.5 text-xs gap-1'}
+            onClick={() => onFollowUpPrompt(
+              `刚已生成并保存「${roundLabel}」完整面试攻略，请直接基于这份新攻略挑出最容易被追问翻车的 2 个问题对我进行模拟追问。`,
+              {
+                label: `${companyName ? `${companyName} · ` : ''}${jobTitle}`,
+                platform,
+                jobId,
+                trackId,
+                sceneHint: 'INTERVIEW_PREP',
+              }
+            )}
+          >
+            <Check size={12} />基于新攻略模拟追问
+          </Button>
         </div>
       )}
     </div>
@@ -921,7 +1261,24 @@ export function AdvisorCardList({
           )
         }
         if (c.type === 'COMPANY_BRIEF') {
-          return <CompanyBriefCard key={`company-${idx}`} payload={c.payload} />
+          return (
+            <CompanyBriefCard
+              key={`company-${idx}`}
+              payload={c.payload}
+              zeroKeyMode={zeroKeyMode}
+              onFollowUpPrompt={onTailorJob}
+            />
+          )
+        }
+        if (c.type === 'INTERVIEW_PREP_ACTION') {
+          return (
+            <InterviewPrepActionCard
+              key={`prep-${idx}`}
+              payload={c.payload}
+              zeroKeyMode={zeroKeyMode}
+              onFollowUpPrompt={onTailorJob}
+            />
+          )
         }
         if (c.type === 'FUNNEL_BRIEF') {
           return <FunnelBriefCard key={`funnel-${idx}`} payload={c.payload} />

@@ -15,6 +15,7 @@ export type AgentCard = {
     | 'MEMORY_PROPOSAL'
     | 'JOB_INTEL_PROPOSAL'
     | 'COMPANY_BRIEF'
+    | 'INTERVIEW_PREP_ACTION'
     | 'FUNNEL_BRIEF'
     | 'UI_HANDOFF'
     | 'USER_ATTACHMENTS'

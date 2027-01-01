@@ -37,7 +37,10 @@ public final class AgentEgressSanitizer {
     public static String sanitizeUserMessage(String message) {
         if (message == null || message.isBlank()) return "";
         String cleaned = message.lines()
-                .map(line -> CareerPrivacy.unsafe(line) ? "[已拦截敏感凭据或本机路径]" : CareerPrivacy.field(line))
+                .map(line -> {
+                    String redacted = CareerPrivacy.redactInline(line);
+                    return com.zeqi.application.scoring.service.ResumeSanitizer.sanitizeField(redacted);
+                })
                 .collect(java.util.stream.Collectors.joining("\n"))
                 .strip();
         return clip(cleaned, 2000);
@@ -48,13 +51,89 @@ public final class AgentEgressSanitizer {
         try {
             JsonNode tree = JSON.readTree(rawJson);
             JsonNode sanitized = sanitizeNode(tree);
-            return clip(JSON.writeValueAsString(sanitized), maxChars);
+            String encoded = JSON.writeValueAsString(sanitized);
+            if (encoded.codePointCount(0, encoded.length()) <= maxChars) {
+                return encoded;
+            }
+            // 超限时按字段值缩减最长文本字段，优先保住合法 JSON 与尾部核心字段（如 guidance / jobDetail），避免硬截成残 JSON
+            shrinkLongestTextFields(sanitized, maxChars);
+            encoded = JSON.writeValueAsString(sanitized);
+            if (encoded.codePointCount(0, encoded.length()) <= maxChars) {
+                return encoded;
+            }
+            return clip(encoded, maxChars);
         } catch (Exception ignored) {
             // 非合法 JSON 时退回逐行文本清洗
             String cleaned = rawJson.lines()
                     .map(AgentEgressSanitizer::sanitizeValueText)
                     .collect(java.util.stream.Collectors.joining("\n"));
             return clip(cleaned, maxChars);
+        }
+    }
+
+    private static void shrinkLongestTextFields(JsonNode root, int maxChars) {
+        for (int pass = 0; pass < 16; pass++) {
+            try {
+                String current = JSON.writeValueAsString(root);
+                int currentLen = current.codePointCount(0, current.length());
+                if (currentLen <= maxChars) return;
+                int excess = currentLen - maxChars;
+                java.util.List<TextSlot> slots = new java.util.ArrayList<>();
+                collectTextSlots(root, slots);
+                if (slots.isEmpty()) return;
+                slots.sort((a, b) -> Integer.compare(b.length(), a.length()));
+                TextSlot longest = slots.getFirst();
+                if (longest.length() <= 120) return;
+                int targetLen = Math.max(100, longest.length() - Math.max(excess, longest.length() / 3));
+                longest.set(clip(longest.value(), targetLen));
+            } catch (Exception ignored) {
+                return;
+            }
+        }
+    }
+
+    private interface TextSlot {
+        String value();
+        int length();
+        void set(String next);
+    }
+
+    private static void collectTextSlots(JsonNode node, java.util.List<TextSlot> out) {
+        if (node == null) return;
+        if (node instanceof ObjectNode obj) {
+            for (Map.Entry<String, JsonNode> e : obj.properties()) {
+                JsonNode child = e.getValue();
+                if (child != null && child.isTextual()) {
+                    String key = e.getKey();
+                    out.add(new TextSlot() {
+                        @Override public String value() { return obj.get(key).textValue(); }
+                        @Override public int length() {
+                            String v = value();
+                            return v.codePointCount(0, v.length());
+                        }
+                        @Override public void set(String next) { obj.put(key, next); }
+                    });
+                } else {
+                    collectTextSlots(child, out);
+                }
+            }
+        } else if (node instanceof ArrayNode arr) {
+            for (int i = 0; i < arr.size(); i++) {
+                JsonNode child = arr.get(i);
+                if (child != null && child.isTextual()) {
+                    final int idx = i;
+                    out.add(new TextSlot() {
+                        @Override public String value() { return arr.get(idx).textValue(); }
+                        @Override public int length() {
+                            String v = value();
+                            return v.codePointCount(0, v.length());
+                        }
+                        @Override public void set(String next) { arr.set(idx, TextNode.valueOf(next)); }
+                    });
+                } else {
+                    collectTextSlots(child, out);
+                }
+            }
         }
     }
 
@@ -83,7 +162,7 @@ public final class AgentEgressSanitizer {
     private static String sanitizeValueText(String text) {
         if (text == null || text.isEmpty()) return "";
         String cleaned = text.lines()
-                .map(line -> CareerPrivacy.unsafe(line) ? "[已拦截敏感凭据或本机路径]" : line)
+                .map(CareerPrivacy::redactInline)
                 .collect(java.util.stream.Collectors.joining("\n"));
         cleaned = PHONE.matcher(cleaned).replaceAll("[已脱敏手机号]");
         cleaned = EMAIL.matcher(cleaned).replaceAll("[已脱敏邮箱]");

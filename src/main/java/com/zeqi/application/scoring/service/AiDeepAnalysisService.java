@@ -302,11 +302,12 @@ public class AiDeepAnalysisService {
         String userPrompt = career.attach(buildUserPrompt(job, profile, localCtx, research, intelCtx));
 
         // 发起大模型调用 + 1 次 JSON 修复重试（Stage 1 走长任务流式聚合与 300s 共享总预算；JSON 修复保持 60s）
+        Set<String> supportedExternalDims = resolveSupportedExternalDims(research, intelCtx);
         AiService.AiChatResult chatResult = (!customCallerInjected && aiService != null)
                 ? aiService.sendLongChatCompletion(AiScene.DEEP_ANALYSIS, systemPrompt, userPrompt, true)
                 : llmCaller.call(systemPrompt, userPrompt, true, LLM_TIMEOUT_SECONDS);
         JSONObject parsed = parseOrRepairJson(chatResult.content(), "AI 深度研判",
-                root -> validateStageOne(root, research.webSearchEnabled(), intelCtx.supportedExternalDims()));
+                root -> validateStageOne(root, research.webSearchEnabled(), supportedExternalDims));
 
         // 解析并执行代码级防幻觉与溯源硬校验
         JobEvaluationEntity saved = buildAndPersistEvaluation(
@@ -859,6 +860,25 @@ public class AiDeepAnalysisService {
         return ScoringModels.DIM_PROJECT_FUNDING.equals(dimension) || ScoringModels.DIM_INDUSTRY_OUTLOOK.equals(dimension);
     }
 
+    /**
+     * 合并未联网状态下具备真实实证的客观维度：同时认可岗位一手情报（job_intel_log）与公司级人工核实备注（company userNotes），
+     * 仅放行含明确事实依据而非传闻猜测的维度。
+     */
+    static Set<String> resolveSupportedExternalDims(
+            CompanyResearchContext research,
+            JobIntelService.SanitizedIntelContext intelCtx
+    ) {
+        Set<String> dims = new LinkedHashSet<>();
+        if (intelCtx != null && intelCtx.supportedExternalDims() != null) {
+            dims.addAll(intelCtx.supportedExternalDims());
+        }
+        if (research != null && isNonBlank(research.userNotes())) {
+            dims.addAll(JobIntelService.detectSupportedExternalDims(
+                    ResumeSanitizer.sanitizeField(research.userNotes().trim())));
+        }
+        return Set.copyOf(dims);
+    }
+
     static String researchKeyForJob(BossJobDataEntity job) {
         return CompanyResearchService.companyResearchKey(job.getCompanyName(), job.getIndustry(), job.getLocation());
     }
@@ -1115,9 +1135,9 @@ public class AiDeepAnalysisService {
             }
         }
 
-        // 2. 解析并校验 10 个维度分数（若求职者已回填一手情报，允许解锁对应客观维度）
+        // 2. 解析并校验 10 个维度分数（若求职者已回填一手情报或人工核实公司备注，允许解锁对应客观维度）
         Map<String, DimensionScore> dimensions = parseAndGuardDimensions(
-                root.optJSONObject("dimensions"), research.webSearchEnabled(), intelCtx.supportedExternalDims());
+                root.optJSONObject("dimensions"), research.webSearchEnabled(), resolveSupportedExternalDims(research, intelCtx));
 
         // 3. 风险扣分（0~20）与本地硬红线继承（黑名单/硬红线绝不被 AI 覆写洗白）
         double riskPenalty = clamp(root.optDouble("riskPenalty", 0.0), 0.0, 20.0);
@@ -1335,12 +1355,12 @@ public class AiDeepAnalysisService {
             String confidence = normalizeConfidence(item != null ? item.optString("confidence", "") : "", scored);
             String reason = cleanStr(item != null ? item.optString("reason", "") : "", 220);
 
-            // 联网关闭时，只允许本次实际输入中有对应一手证据的客观维度计分。
+            // 联网关闭时，只允许本次实际输入（人工核实背调备注或一手情报）中有对应证据的客观维度计分。
             if (!webSearchEnabled && needsExternalEvidence(key) && !supportedExternalDims.contains(key)) {
                 scored = false;
                 scoreVal = null;
                 confidence = "UNKNOWN";
-                reason = "未开启联网背调，本次一手情报也缺少该维度的对应证据。";
+                reason = "未开启联网背调，本次人工备注与一手情报也缺少该维度的对应证据。";
             }
 
             if (!scored) {
@@ -1909,10 +1929,21 @@ public class AiDeepAnalysisService {
                 sb.append("做深入分析；\n");
                 sb.append("2. 严禁编造公司财报、融资金额、裁员传闻或任何外部链接（evidences[].url 与 redFlags[].sourceUrl 必须为 null）；\n");
             }
-            if (!intelCtx.supportedExternalDims().isEmpty()) {
-                sb.append("3. 仅以下客观维度可引用第七节的对应一手证据：")
-                        .append(String.join("、", new TreeSet<>(intelCtx.supportedExternalDims())))
-                        .append("。project_funding 与 industry_outlook 如无对应证据，必须标为 status=\"UNKNOWN\"、score=null。\n");
+            Set<String> noteDims = isNonBlank(research.userNotes())
+                    ? JobIntelService.detectSupportedExternalDims(ResumeSanitizer.sanitizeField(research.userNotes().trim()))
+                    : Set.of();
+            Set<String> intelDims = intelCtx != null && intelCtx.supportedExternalDims() != null
+                    ? intelCtx.supportedExternalDims() : Set.of();
+            Set<String> unlockedDims = new TreeSet<>();
+            unlockedDims.addAll(noteDims);
+            unlockedDims.addAll(intelDims);
+            if (!unlockedDims.isEmpty()) {
+                List<String> sources = new ArrayList<>();
+                if (!noteDims.isEmpty()) sources.add("第六节用户人工核实背调备注");
+                if (!intelDims.isEmpty()) sources.add("第七节一线沟通情报");
+                sb.append("3. 仅以下客观维度可引用").append(String.join("与", sources)).append("中的对应事实打分（并在 reason 中标明「依据：人工核实备注」或「依据：一线情报」）：")
+                        .append(String.join("、", unlockedDims))
+                        .append("。project_funding 与 industry_outlook 其余无对应证据的维度仍必须标为 status=\"UNKNOWN\"、score=null。\n");
             } else {
                 sb.append("3. project_funding（团队资源与项目资金）和 industry_outlook（行业未来前景）必须标为 status=\"UNKNOWN\"、score=null。\n");
             }
@@ -1922,8 +1953,8 @@ public class AiDeepAnalysisService {
         }
         if (isNonBlank(research.userNotes())) {
             sb.append("\n### 六、用户人工核实背调备注（高可信度一手信息，已脱敏）\n");
-            sb.append("以下为用户在社区/内推/沟通中亲自核实并经本地脱敏的一手补充信息，请高度重视并融入对应维度评分、优缺点、风险提示与反问建议：\n");
-            sb.append(truncate(ResumeSanitizer.sanitizeForExternalAi(research.userNotes().trim()), 1500)).append("\n");
+            sb.append("以下为用户在社区/内推/沟通中亲自核实并经本地脱敏的一手补充信息，请高度重视并融入对应维度评分（未联网时可据此解锁具备明确事实依据的客观维度并在 reason 中注明「依据：人工核实备注」）、优缺点、风险提示与反问建议；若备注仅为猜测/传闻则严禁硬打分：\n");
+            sb.append(truncate(ResumeSanitizer.sanitizeField(research.userNotes().trim()), 1500)).append("\n");
         }
         if (intelCtx != null && intelCtx.logCount() > 0 && isNonBlank(intelCtx.promptBlock())) {
             sb.append("\n### 七、求职者一线沟通与面试一手情报（最高可信度证据 · 增量重评）\n");

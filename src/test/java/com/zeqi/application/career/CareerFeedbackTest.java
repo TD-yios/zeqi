@@ -83,21 +83,22 @@ class CareerFeedbackTest {
     @Test void normalLatencyAndEmploymentPhrasesSurviveContextSnapshotAndTransfer() {
         String line="接口 P99 RT: 120ms 优化至 35ms，RT=35ms";
         String english="Worked at: Alibaba";
-        for (String text:List.of(line,english)) {
+        String techOps="优化 Token: 刷新机制与 Cookie: 跨域登录，排查 /var/log/nginx 日志，大促口令：红包裂变";
+        for (String text:List.of(line,english,techOps)) {
             assertEquals(text,CareerPrivacy.field(text));
             assertTrue(CareerPrivacy.resume(text,null).contains(text));
             add(text,Scope.ALL_RELATED,null);
         }
         for (var secret:List.of("at=demo_token_999","rt=12345678","userid=12345","cusername=private-name",
-                "Cookie: at=120ms","Bearer test-token-1234","api_key: example-key","/home/demo/file")) {
+                "Cookie: at=120ms","Bearer test-token-1234","api_key: example-key","token: sk-leak99999","/home/demo/file")) {
             assertTrue(CareerPrivacy.field(secret).isBlank(),secret);
         }
         var files=transfer();
         var saved=env.snapshots.create(store.revision());
         var data=files.export(store.revision(),"md");
-        assertEquals(2,files.apply(store.revision(),CareerTransferService.Mode.REPLACE,"md",data).imported());
+        assertEquals(3,files.apply(store.revision(),CareerTransferService.Mode.REPLACE,"md",data).imported());
         env.snapshots.restore(store.revision(),saved);
-        assertEquals(2,env.selector.select(null).usable().size());
+        assertEquals(3,env.selector.select(null).usable().size());
     }
 
     @Test void lockedDuplicateKeepsDifferentRoleOnBothImports() {
