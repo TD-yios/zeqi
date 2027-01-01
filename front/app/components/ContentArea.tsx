@@ -59,7 +59,7 @@ export default function ContentArea({
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
         transition={{ duration: 0.25, ease: "easeOut" }}
-        className={pathname === '/assistant' ? 'relative z-10 h-screen overflow-hidden' : 'relative z-10 container py-7'}
+        className={pathname === '/assistant' ? 'relative z-10 h-screen overflow-hidden p-4 sm:p-5' : 'relative z-10 container py-7'}
       >
         {children}
       </motion.div>
