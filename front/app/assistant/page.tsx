@@ -24,6 +24,7 @@ import { AdvisorContextPicker } from './AdvisorContextPicker'
 import { AdvisorHistoryDrawer } from './AdvisorHistoryDrawer'
 import { AdvisorLiveTicker } from './AdvisorLiveTicker'
 import { AdvisorMarkdown } from './AdvisorMarkdown'
+import { AdvisorModelPicker } from './AdvisorModelPicker'
 import { AdvisorStepTimeline } from './AdvisorStepTimeline'
 import { ProfileWorkspace } from './ProfileDrawer'
 import {
@@ -633,15 +634,13 @@ export default function AdvisorPage() {
               </Link>
             </div>
           ) : brief?.aiConfigured ? (
-            <Link
-              href="/env-config?tab=ai-policy"
-              prefetch={false}
-              title="前往「设置 → AI 策略」管理参谋总开关与每日 Token 上限"
-              className="inline-flex h-8 max-w-[220px] items-center gap-1.5 rounded-full border border-border/80 bg-card px-3 text-[11.5px] text-muted-foreground transition-colors hover:border-primary/35 hover:text-foreground"
-            >
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
-              <span className="truncate">{brief.activeModelName || 'AI 模型已就绪'}</span>
-            </Link>
+            <AdvisorModelPicker
+              activeModelName={brief.activeModelName}
+              disabled={streaming}
+              onModelChanged={nextModel => {
+                setBrief(prev => (prev ? { ...prev, activeModelName: nextModel } : prev))
+              }}
+            />
           ) : null}
         </div>
 

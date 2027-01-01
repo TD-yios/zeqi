@@ -517,4 +517,36 @@ class AgentRuntimeM4Test {
         assertFalse(imgHistory.get(0).content().contains("data:image/"));
         assertTrue(imgHistory.get(0).cards().stream().anyMatch(c -> "USER_ATTACHMENTS".equals(c.type())));
     }
+
+    @Test
+    void listsAndSwitchesAgentChatModelInPlacePreservingFallback() {
+        var resolver = org.mockito.Mockito.mock(com.zeqi.application.ai.service.AiRouteResolverService.class);
+        var p1 = com.zeqi.application.ai.AiRoutingModels.ProviderSummaryDto.builder()
+                .id("p1").name("中转网关").enabled(true).primary(true).defaultModel("gpt-6.2-sol")
+                .cachedModels(List.of("gpt-6.2-sol", "gpt-4o"))
+                .capabilities(com.zeqi.application.ai.AiRoutingModels.ProviderCapabilities.builder().supportsVision(true).build())
+                .build();
+        var existingRoute = com.zeqi.application.ai.AiRoutingModels.SceneRouteDto.builder()
+                .sceneKey("AGENT_CHAT").providerId(null).modelOverride(null)
+                .fallbackMode("POOL_AUTO").effectiveProviderId("p1").effectiveProviderName("中转网关").effectiveModel("gpt-6.2-sol")
+                .build();
+        org.mockito.Mockito.when(resolver.listProviderSummaries()).thenReturn(List.of(p1));
+        org.mockito.Mockito.when(resolver.listVisibleSceneRoutes()).thenReturn(List.of(existingRoute));
+
+        var ctrlWithResolver = new AgentController(store, workbench, runtime, proposals,
+                new com.zeqi.application.scoring.service.ResumeDocumentExtractor(), resolver);
+
+        Map<String, Object> listed = ctrlWithResolver.listModels();
+        assertEquals(true, listed.get("followPrimary"));
+        assertEquals("gpt-6.2-sol", listed.get("activeModel"));
+
+        var captor = org.mockito.ArgumentCaptor.forClass(com.zeqi.application.ai.AiRoutingModels.SaveSceneRoutesRequest.class);
+        ctrlWithResolver.switchModel(Map.of("providerId", "p1", "model", "gpt-4o"));
+        org.mockito.Mockito.verify(resolver).saveSceneRoutes(captor.capture());
+        var savedItem = captor.getValue().getRoutes().get(0);
+        assertEquals("AGENT_CHAT", savedItem.getSceneKey());
+        assertEquals("p1", savedItem.getProviderId());
+        assertEquals("gpt-4o", savedItem.getModelOverride());
+        assertEquals("POOL_AUTO", savedItem.getFallbackMode());
+    }
 }

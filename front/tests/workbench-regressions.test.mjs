@@ -1327,10 +1327,37 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(settingsPayloads[1].agentEnabled, true)
     assert.equal(settingsPayloads[2].dailyTokenBudget, 100000)
 
-    // 2. 参谋页统一 FloatingTabBar 原地切换「我的资料」、无多余齿轮按钮，控制台「关联」、传图/文档附件与 Markdown 富文本正常
+    // 2. 参谋页统一 FloatingTabBar 原地切换「我的资料」、无多余齿轮按钮，控制台原地切模型、「关联」、传图/文档附件与 Markdown 富文本正常
     const chatPayloads = []
+    const modelSwitchPayloads = []
     const ctxPage = await openPage(t, '/assistant', (path, req) => {
       if (path === '/api/agent/workbench') return brief
+      if (path === '/api/agent/models') {
+        return {
+          followPrimary: true,
+          activeProviderId: 'p-1',
+          activeProviderName: '主力网关',
+          activeModel: brief.activeModelName,
+          providers: [
+            { id: 'p-1', name: '主力网关', primary: true, defaultModel: 'DeepSeek-V3', models: ['DeepSeek-V3', 'gpt-4o'], supportsVision: true },
+          ],
+        }
+      }
+      if (path === '/api/agent/model' && req.method() === 'PUT') {
+        assert.equal(req.headers()['x-zeqi-request'], '1')
+        const body = req.postDataJSON()
+        modelSwitchPayloads.push(body)
+        brief.activeModelName = body.model || 'DeepSeek-V3'
+        return {
+          followPrimary: Boolean(body.followPrimary),
+          activeProviderId: body.providerId || 'p-1',
+          activeProviderName: '主力网关',
+          activeModel: brief.activeModelName,
+          providers: [
+            { id: 'p-1', name: '主力网关', primary: true, defaultModel: 'DeepSeek-V3', models: ['DeepSeek-V3', 'gpt-4o'], supportsVision: true },
+          ],
+        }
+      }
       if (path === '/api/career') return careerWorkspace()
       if (path === '/api/resumes') return { success: true, resumes: [{ id: 1, title: '电商运营主管', active: true, resumeKind: 'MASTER' }] }
       if (path === '/api/resumes/tailor-jobs') return { success: true, jobs: [{ platform: 'boss', jobId: 88, jobName: '电商主管', companyName: '青禾零售', salary: '14-18K', grade: 'S' }] }
@@ -1344,6 +1371,13 @@ describe('Workbench regressions in the embedded frontend', {
       }
     })
     assert.equal(await ctxPage.getByRole('link', { name: '参谋设置' }).count(), 0)
+    // 原地切模型：点模型胶囊直接弹层选择 gpt-4o，无需跳转设置页
+    await ctxPage.getByRole('button', { name: /切换参谋模型/ }).click()
+    await ctxPage.getByRole('dialog', { name: '选择择栖参谋模型' }).getByRole('button', { name: 'gpt-4o' }).click()
+    await ctxPage.getByRole('button', { name: /切换参谋模型（当前：gpt-4o）/ }).waitFor()
+    assert.equal(modelSwitchPayloads.length, 1)
+    assert.equal(modelSwitchPayloads[0].providerId, 'p-1')
+    assert.equal(modelSwitchPayloads[0].model, 'gpt-4o')
     await ctxPage.getByRole('tab', { name: /我的资料/ }).click()
     assert.equal(await ctxPage.getByRole('tab', { name: /我的资料/ }).getAttribute('aria-selected'), 'true')
     await ctxPage.getByRole('region', { name: '我的资料' }).waitFor()

@@ -1,5 +1,7 @@
 package com.zeqi.application.agent;
 
+import com.zeqi.application.ai.AiRoutingModels;
+import com.zeqi.application.ai.service.AiRouteResolverService;
 import com.zeqi.application.scoring.service.ResumeDocumentExtractor;
 import com.zeqi.application.security.AuthLockService;
 import com.zeqi.application.security.LocalAccessGuard;
@@ -37,6 +39,7 @@ public class AgentController {
     private final AgentRuntimeService runtime;
     private final AgentProposalService proposals;
     private final ResumeDocumentExtractor documentExtractor;
+    private final AiRouteResolverService routeResolver;
 
     public AgentController(
             AgentStore store,
@@ -44,7 +47,7 @@ public class AgentController {
             AgentRuntimeService runtime,
             AgentProposalService proposals
     ) {
-        this(store, workbench, runtime, proposals, new ResumeDocumentExtractor());
+        this(store, workbench, runtime, proposals, new ResumeDocumentExtractor(), null);
     }
 
     @Autowired
@@ -53,13 +56,15 @@ public class AgentController {
             AgentWorkbenchService workbench,
             AgentRuntimeService runtime,
             AgentProposalService proposals,
-            ResumeDocumentExtractor documentExtractor
+            ResumeDocumentExtractor documentExtractor,
+            @Autowired(required = false) AiRouteResolverService routeResolver
     ) {
         this.store = store;
         this.workbench = workbench;
         this.runtime = runtime;
         this.proposals = proposals;
         this.documentExtractor = documentExtractor != null ? documentExtractor : new ResumeDocumentExtractor();
+        this.routeResolver = routeResolver;
     }
 
     private final ConcurrentHashMap<String, AiChatStreamClient.RequestCancelScope> activeRuns = new ConcurrentHashMap<>();
@@ -180,6 +185,113 @@ public class AgentController {
                 "dailyTokenBudget", store.dailyTokenBudget(),
                 "agentEnabled", store.isAgentEnabled()
         );
+    }
+
+    /** 列出参谋当前生效模型及所有已启用渠道的可选模型，供输入框原地一键切换（绝不返回 API Key）。 */
+    @GetMapping("/models")
+    public Map<String, Object> listModels() {
+        return buildModelPickerState();
+    }
+
+    /** 原地切换择栖参谋（AGENT_CHAT 场景）所用渠道与模型，保留既有容灾兜底配置。 */
+    @PutMapping("/model")
+    public Map<String, Object> switchModel(@RequestBody Map<String, Object> body) {
+        if (routeResolver == null) {
+            throw new IllegalArgumentException("模型路由服务尚未就绪，请在「设置 → 模型与服务」中配置模型");
+        }
+        boolean followPrimary = body != null && Boolean.TRUE.equals(body.get("followPrimary"));
+        String requestedPid = body != null && body.get("providerId") != null
+                ? String.valueOf(body.get("providerId")).trim() : "";
+        String requestedModel = body != null && body.get("model") != null
+                ? String.valueOf(body.get("model")).trim() : "";
+
+        AiRoutingModels.SceneRouteDto existing = findAgentChatRoute();
+        AiRoutingModels.SceneRouteItemRequest item = new AiRoutingModels.SceneRouteItemRequest();
+        item.setSceneKey(AiRoutingModels.AiScene.AGENT_CHAT.name());
+        if (existing != null) {
+            item.setReasoningEffortOverride(existing.getReasoningEffortOverride());
+            item.setFallbackMode(existing.getFallbackMode());
+            item.setFallbackProviderId(existing.getFallbackProviderId());
+            item.setFallbackModelOverride(existing.getFallbackModelOverride());
+            item.setMaxTokensBudget(existing.getMaxTokensBudget());
+        } else {
+            item.setFallbackMode(AiRoutingModels.FallbackMode.OFF.name());
+        }
+
+        if (followPrimary) {
+            item.setProviderId(null);
+            item.setModelOverride(null);
+        } else {
+            List<AiRoutingModels.ProviderSummaryDto> providers = routeResolver.listProviderSummaries();
+            AiRoutingModels.ProviderSummaryDto chosen = providers.stream()
+                    .filter(p -> p.isEnabled() && Objects.equals(p.getId(), requestedPid))
+                    .findFirst()
+                    .orElse(null);
+            if (chosen == null) {
+                throw new IllegalArgumentException("未找到该已启用的模型渠道，请刷新后重试");
+            }
+            String defaultModel = Objects.toString(chosen.getDefaultModel(), "").trim();
+            String finalModel = requestedModel.isEmpty() ? defaultModel : requestedModel;
+            if (finalModel.isEmpty()) {
+                throw new IllegalArgumentException("请指定要切换的模型名称");
+            }
+            item.setProviderId(chosen.getId());
+            item.setModelOverride(Objects.equals(finalModel, defaultModel) ? null : finalModel);
+        }
+
+        routeResolver.saveSceneRoutes(new AiRoutingModels.SaveSceneRoutesRequest(List.of(item)));
+        return buildModelPickerState();
+    }
+
+    private AiRoutingModels.SceneRouteDto findAgentChatRoute() {
+        if (routeResolver == null) return null;
+        return routeResolver.listVisibleSceneRoutes().stream()
+                .filter(r -> AiRoutingModels.AiScene.AGENT_CHAT.name().equals(r.getSceneKey()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    private Map<String, Object> buildModelPickerState() {
+        Map<String, Object> out = new LinkedHashMap<>();
+        AiRoutingModels.SceneRouteDto route = findAgentChatRoute();
+        boolean followPrimary = route == null
+                || ((route.getProviderId() == null || route.getProviderId().isBlank())
+                    && (route.getModelOverride() == null || route.getModelOverride().isBlank()));
+        String activeProviderId = route != null ? Objects.toString(route.getEffectiveProviderId(), "") : "";
+        String activeProviderName = route != null ? Objects.toString(route.getEffectiveProviderName(), "") : "";
+        String activeModel = route != null && route.getEffectiveModel() != null && !route.getEffectiveModel().isBlank()
+                ? route.getEffectiveModel().trim()
+                : Objects.toString(runtime.activeModelName(), "");
+
+        List<Map<String, Object>> providerItems = new ArrayList<>();
+        if (routeResolver != null) {
+            for (AiRoutingModels.ProviderSummaryDto p : routeResolver.listProviderSummaries()) {
+                if (!p.isEnabled()) continue;
+                LinkedHashSet<String> models = new LinkedHashSet<>();
+                if (p.getDefaultModel() != null && !p.getDefaultModel().isBlank()) {
+                    models.add(p.getDefaultModel().trim());
+                }
+                if (p.getCachedModels() != null) {
+                    for (String m : p.getCachedModels()) {
+                        if (m != null && !m.isBlank()) models.add(m.trim());
+                    }
+                }
+                Map<String, Object> pm = new LinkedHashMap<>();
+                pm.put("id", p.getId());
+                pm.put("name", Objects.toString(p.getName(), p.getId()));
+                pm.put("primary", p.isPrimary());
+                pm.put("defaultModel", Objects.toString(p.getDefaultModel(), "").trim());
+                pm.put("models", List.copyOf(models));
+                pm.put("supportsVision", p.getCapabilities() != null && Boolean.TRUE.equals(p.getCapabilities().getSupportsVision()));
+                providerItems.add(pm);
+            }
+        }
+        out.put("followPrimary", followPrimary);
+        out.put("activeProviderId", activeProviderId);
+        out.put("activeProviderName", activeProviderName);
+        out.put("activeModel", activeModel);
+        out.put("providers", providerItems);
+        return out;
     }
 
     private static void sendEvent(SseEmitter emitter, String name, Object data) {
