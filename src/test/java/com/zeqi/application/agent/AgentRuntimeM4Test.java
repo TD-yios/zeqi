@@ -142,6 +142,7 @@ class AgentRuntimeM4Test {
 
         WorkbenchBrief brief = workbench.buildBrief();
         assertEquals(1, brief.masterCount());
+        assertEquals("电商运营主管", brief.activeMasterTitle());
         assertEquals(1, brief.highScoreJobsCount());
         assertEquals(2, brief.recentProgress().size());
         assertEquals("INTERVIEW", brief.recentProgress().get(0).kind());

@@ -53,6 +53,12 @@ public class AgentWorkbenchService {
             int masterCount = count("SELECT count(*) FROM user_resume WHERE coalesce(resume_kind,'MASTER')='MASTER' AND coalesce(generated_origin,'')<>'AI_OPTIMIZED'");
             int tailoredCount = count("SELECT count(*) FROM user_resume WHERE resume_kind='TAILORED'");
             int trackCount = count("SELECT count(*) FROM job_track WHERE coalesce(enabled,1)=1");
+            int activeMemoryCount = count("SELECT count(*) FROM agent_memory_item WHERE status='ACTIVE'");
+            String activeMasterTitle = queryFirstString("""
+                    SELECT title FROM user_resume
+                    WHERE coalesce(resume_kind,'MASTER')='MASTER' AND coalesce(generated_origin,'')<>'AI_OPTIMIZED'
+                    ORDER BY is_active DESC, updated_at DESC LIMIT 1
+                    """);
             int pendingProposals = store.countPendingProposals();
 
             String cutoff24h = LocalDateTime.now().minusHours(24).toString().substring(0, 19);
@@ -175,11 +181,14 @@ public class AgentWorkbenchService {
                     headline,
                     aiConfigured,
                     agentEnabled,
+                    aiConfigured ? runtime.activeModelName() : "",
                     budget,
                     todayTokens,
                     masterCount,
                     tailoredCount,
                     trackCount,
+                    activeMemoryCount,
+                    activeMasterTitle,
                     recentJobs,
                     highScoreJobs,
                     riskJobs,
@@ -311,6 +320,16 @@ public class AgentWorkbenchService {
         } catch (Exception ignored) {
             return 0;
         }
+    }
+
+    private String queryFirstString(String sql, Object... args) {
+        try {
+            List<String> rows = store.db.query(sql, (rs, i) -> rs.getString(1), args);
+            if (!rows.isEmpty() && rows.getFirst() != null) {
+                return rows.getFirst().trim();
+            }
+        } catch (Exception ignored) {}
+        return "";
     }
 
     private static String timeGreeting() {

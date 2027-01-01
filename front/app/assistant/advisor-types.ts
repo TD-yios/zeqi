@@ -93,11 +93,14 @@ export type WorkbenchBrief = {
   headline: string
   aiConfigured: boolean
   agentEnabled?: boolean
+  activeModelName?: string
   dailyTokenBudget: number
   todayAgentTokens: number
   masterCount: number
   tailoredCount: number
   trackCount: number
+  activeMemoryCount?: number
+  activeMasterTitle?: string
   recentJobsCount: number
   highScoreJobsCount: number
   riskJobsCount: number

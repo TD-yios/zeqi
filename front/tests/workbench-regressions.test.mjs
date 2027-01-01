@@ -1322,6 +1322,24 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(settingsPayloads.length, 1)
     assert.equal(settingsPayloads[0].agentEnabled, true)
 
+    // 控制台「关联」挂载本地岗位后插入上下文胶囊，并在回复时渲染 Markdown 加粗而非裸露 **
+    const ctxPage = await openPage(t, '/assistant', (path) => {
+      if (path === '/api/agent/workbench') return { ...brief, agentEnabled: true, activeModelName: 'DeepSeek-V3' }
+      if (path === '/api/resumes') return { success: true, resumes: [{ id: 1, title: '电商运营主管', active: true, resumeKind: 'MASTER' }] }
+      if (path === '/api/resumes/tailor-jobs') return { success: true, jobs: [{ platform: 'boss', jobId: 88, jobName: '电商主管', companyName: '青禾零售', salary: '14-18K', grade: 'S' }] }
+      if (path === '/api/agent/chat/stream') {
+        return { __raw: true, response: { status: 200, headers: { 'content-type': 'text/event-stream; charset=utf-8' }, body: 'event: done\ndata: {"runId":"r2","sessionId":"s2","messageId":"m2","reply":"### 结论\\n**青禾零售**值得优先投递。","modelUsed":"DeepSeek-V3","traces":[{"toolName":"list_recommended_jobs","label":"检索本地岗位库","authLevel":"L1_AUTO_READ","ok":true,"elapsedMs":18}],"cards":[]}\n\n' } }
+      }
+    })
+    await ctxPage.getByRole('button', { name: '关联本地岗位或简历' }).click()
+    await ctxPage.getByText('电商主管').click()
+    await ctxPage.getByText('已关联：青禾零售 · 电商主管').waitFor()
+    await ctxPage.getByLabel('向择栖参谋提问').fill('帮我评估这个岗位')
+    await ctxPage.getByRole('button', { name: '发送' }).click()
+    await ctxPage.locator('strong', { hasText: '青禾零售' }).waitFor()
+    assert.equal(await ctxPage.getByText('**青禾零售**').count(), 0)
+    await ctxPage.getByText(/已核对 1 项本地资料/).waitFor()
+
     // 简历中心：0 份定制稿时点「针对岗位优化」原地弹窗，关闭后仍停留在「我的简历」且预览态无重复导出/预览按钮
     const resumePage = await openPage(t, '/resumes', resumeApi(true))
     await resumePage.getByText('简历正文预览').waitFor()

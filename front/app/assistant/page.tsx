@@ -3,8 +3,9 @@
 import Link from 'next/link'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
-  ArrowUpRight, BookUser, BriefcaseBusiness, ChevronDown, FileEdit,
-  History, Loader2, MessageSquareText, Plus, Send, Settings2, Sparkles, Square, X,
+  ArrowUp, ArrowUpRight, BookUser, BriefcaseBusiness, ChevronRight,
+  ClipboardCheck, FileEdit, FileText, History, MessageSquare, PanelLeft,
+  Plus, Settings2, ShieldCheck, Sparkles, Square, Target, Trash2, TrendingUp, Wand2, X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -13,42 +14,18 @@ import { API_BASE } from '@/lib/api'
 import { AUTH_CSRF_HEADER, AUTH_CSRF_VALUE } from '@/lib/auth'
 import { isImeSafeEnter } from '@/lib/utils'
 import { AdvisorCardList } from './AdvisorCards'
+import { AdvisorContextPicker } from './AdvisorContextPicker'
 import { AdvisorHistoryDrawer } from './AdvisorHistoryDrawer'
+import { AdvisorMarkdown } from './AdvisorMarkdown'
+import { AdvisorStepTimeline } from './AdvisorStepTimeline'
 import { ProfileDrawer } from './ProfileDrawer'
 import {
   type AgentCard, type ChatContextAttachment, type ChatMessageDto,
   type ProposalDto, type SessionDetail, type ToolTrace, type TurnResult, type WorkbenchBrief,
 } from './advisor-types'
-import { card, input, secondary } from './career'
+import { date, input } from './career'
 
 const csrfHeaders = { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE }
-
-const QUICK_SCENES = [
-  {
-    label: '帮我挑岗位',
-    sceneHint: 'RECOMMEND_JOBS',
-    localFree: true,
-    prompt: '帮我从本地岗位库里挑出最值得优先投递的 3 个岗位，结合我的简历说明原因和需要注意的风险。',
-  },
-  {
-    label: '帮我改简历',
-    sceneHint: 'TAILOR_RESUME',
-    localFree: false,
-    prompt: '请先阅读我的当前简历，告诉我最值得优化的 3 处重点，或者结合我的高分岗位帮我定改简历方向。',
-  },
-  {
-    label: '准备面试',
-    sceneHint: 'INTERVIEW_PREP',
-    localFree: false,
-    prompt: '请结合我的简历、已确认经历和最近的求职进展，帮我梳理最可能被问到的高频面试追问与回答思路。',
-  },
-  {
-    label: '求职复盘',
-    sceneHint: 'REVIEW_PROGRESS',
-    localFree: false,
-    prompt: '帮我看看最近的求职方向、岗位行情和投递进展，指出最值得调整的下一步行动。',
-  },
-] as const
 
 type PendingSend = {
   text: string
@@ -56,36 +33,10 @@ type PendingSend = {
   clearDraft: boolean
 }
 
-function ToolTraceRow({ traces }: { traces: ToolTrace[] }) {
-  const [open, setOpen] = useState(false)
-  if (!traces.length) return null
-  return (
-    <div className="mb-1.5">
-      <button
-        type="button"
-        onClick={() => setOpen(!open)}
-        className="inline-flex items-center gap-1 rounded-full bg-muted/70 px-2.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-      >
-        <Sparkles size={11} className="text-primary" />
-        已核对 {traces.length} 项本地资料
-        <ChevronDown size={11} className={open ? 'rotate-180' : ''} />
-      </button>
-      {open && (
-        <div className="mt-1.5 flex flex-wrap gap-1.5">
-          {traces.map((t, idx) => (
-            <span key={`${t.toolName}-${idx}`} className="rounded-md border border-border/70 bg-card px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground">
-              {t.label} · {t.ok ? `${t.elapsedMs}ms` : '跳过'}
-            </span>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
 export default function AdvisorPage() {
   const [brief, setBrief] = useState<WorkbenchBrief | null>(null)
   const [loading, setLoading] = useState(true)
+  const [railOpen, setRailOpen] = useState(false)
   const [profileOpen, setProfileOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
@@ -143,6 +94,10 @@ export default function AdvisorPage() {
     const params = new URLSearchParams(window.location.search)
     if (params.get('tab') === 'memory' || params.get('view') === 'profile') {
       setProfileOpen(true)
+    }
+    // 桌面宽屏默认展开轻量对话侧栏，窄屏自动折叠保留主舞台呼吸感
+    if (window.innerWidth >= 1260) {
+      setRailOpen(true)
     }
     void loadWorkbench()
   }, [loadWorkbench])
@@ -399,7 +354,6 @@ export default function AdvisorPage() {
     const ctx = overrideCtx !== undefined ? overrideCtx : context
     const clearDraft = overrideText === undefined
 
-    // AI 模型已配置但参谋开关处于关闭状态时：本地免费挑岗直接走 0-Token 通道；其余需要模型的操作先弹轻确认，取消零消耗零留痕
     if (brief?.aiConfigured && brief.agentEnabled === false && ctx?.sceneHint !== 'RECOMMEND_JOBS') {
       setPendingSend({ text, ctx, clearDraft })
       return
@@ -420,334 +374,638 @@ export default function AdvisorPage() {
   }
 
   const inConversation = messages.length > 0 || streaming
+  const chatReady = Boolean(brief?.aiConfigured && brief?.agentEnabled)
   const showLocalFreeTag = Boolean(brief && (!brief.aiConfigured || brief.agentEnabled === false))
+  const activeSessionTitle = brief?.recentSessions?.find(s => s.id === sessionId)?.title || ''
 
-  const composerForm = (
+  const skillCards = [
+    {
+      label: '帮我挑岗位',
+      sceneHint: 'RECOMMEND_JOBS',
+      localFree: true,
+      icon: Target,
+      subtitle: (brief?.highScoreJobsCount ?? 0) > 0
+        ? `从库内 ${brief!.highScoreJobsCount} 个 S/A 优质岗筛选 Top 3 并排雷`
+        : '结合简历从本地岗位库筛选高匹配机会',
+      prompt: '帮我从本地岗位库里挑出最值得优先投递的 3 个岗位，结合我的简历说明原因和需要注意的风险。',
+    },
+    {
+      label: '帮我改简历',
+      sceneHint: 'TAILOR_RESUME',
+      localFree: false,
+      icon: Wand2,
+      subtitle: brief?.activeMasterTitle
+        ? `基于「${brief.activeMasterTitle}」逐岗定制与追问`
+        : '基于真实经历一岗一策改写，零编造追问',
+      prompt: '请先阅读我的当前简历，告诉我最值得优化的 3 处重点，或者结合我的高分岗位帮我定改简历方向。',
+    },
+    {
+      label: '准备面试',
+      sceneHint: 'INTERVIEW_PREP',
+      localFree: false,
+      icon: ClipboardCheck,
+      subtitle: '结合真实经历与近期约面，梳理高频追问与思路',
+      prompt: '请结合我的简历、已确认经历和最近的求职进展，帮我梳理最可能被问到的高频面试追问与回答思路。',
+    },
+    {
+      label: '求职复盘',
+      sceneHint: 'REVIEW_PROGRESS',
+      localFree: false,
+      icon: TrendingUp,
+      subtitle: '诊断求职方向、市场行情与下一步转化策略',
+      prompt: '帮我看看最近的求职方向、岗位行情和投递进展，指出最值得调整的下一步行动。',
+    },
+  ] as const
+
+  const consoleEl = (
     <form
-      className={card + (inConversation ? ' mt-3 shrink-0 bg-card/95 p-3 shadow-md backdrop-blur-md' : ' bg-card/95 p-3 shadow-sm')}
+      className={
+        'rounded-[24px] border border-border/90 bg-card/95 backdrop-blur-md transition-all ' +
+        'shadow-[0_8px_30px_rgba(15,23,42,0.06)] dark:shadow-[0_10px_34px_rgba(0,0,0,0.35)] ' +
+        'focus-within:border-primary/45 focus-within:ring-4 focus-within:ring-primary/[0.08] ' +
+        (inConversation ? 'p-3' : 'p-3.5 sm:p-4')
+      }
       onSubmit={e => { e.preventDefault(); sendMessage() }}
     >
       {context && (
-        <div className="mb-2 flex items-center gap-1.5">
-          <span className="privacy-mask inline-flex items-center gap-1.5 rounded-full bg-primary/10 px-2.5 py-0.5 text-xs text-primary">
+        <div className="mb-2 flex items-center gap-1.5 px-1">
+          <span className="privacy-mask inline-flex items-center gap-1.5 rounded-full border border-primary/20 bg-primary/10 px-2.5 py-0.5 text-xs font-medium text-primary">
             已关联：{context.label}
-            <button type="button" aria-label="移除关联上下文" onClick={() => setContext(null)}>
+            <button type="button" aria-label="移除关联上下文" onClick={() => setContext(null)} className="hover:opacity-70 cursor-pointer">
               <X size={12} />
             </button>
           </span>
         </div>
       )}
-      <div className="flex items-end gap-2">
-        <textarea
-          ref={inputRef}
-          rows={2}
-          maxLength={2000}
-          aria-label="向择栖参谋提问"
-          placeholder="想解决什么求职问题？可以直接告诉我，例如「帮我挑 3 个最值得投的岗位」或「帮我改简历」…"
-          className="privacy-mask max-h-36 min-h-[44px] flex-1 resize-none bg-transparent px-1.5 py-1 text-sm leading-6 text-foreground outline-none placeholder:text-muted-foreground"
-          value={draft}
-          onChange={e => setDraft(e.target.value)}
-          onKeyDown={e => {
-            if (isImeSafeEnter(e) && !e.shiftKey) {
-              e.preventDefault()
-              sendMessage()
-            }
-          }}
-        />
-        {streaming ? (
-          <Button type="button" size="sm" variant="outline" className="h-9 shrink-0 gap-1.5 text-xs" onClick={cancelStreaming}>
-            <Square size={12} />停止
-          </Button>
-        ) : (
-          <Button type="submit" size="sm" className="h-9 shrink-0 gap-1.5 px-4 text-xs" disabled={!draft.trim()}>
-            <Send size={13} />发送
-          </Button>
-        )}
+
+      <textarea
+        ref={inputRef}
+        rows={inConversation ? 2 : 3}
+        maxLength={2000}
+        aria-label="向择栖参谋提问"
+        placeholder="直接交代求职任务，或点下方「关联」带入本地简历与高分岗位…"
+        className="privacy-mask max-h-40 min-h-[48px] w-full resize-none bg-transparent px-1.5 py-1 text-[14.5px] leading-6 text-foreground outline-none placeholder:text-muted-foreground/80"
+        value={draft}
+        onChange={e => setDraft(e.target.value)}
+        onKeyDown={e => {
+          if (isImeSafeEnter(e) && !e.shiftKey) {
+            e.preventDefault()
+            sendMessage()
+          }
+        }}
+      />
+
+      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/55 pt-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <AdvisorContextPicker
+            disabled={streaming}
+            onSelect={picked => {
+              setContext(picked)
+              inputRef.current?.focus()
+            }}
+          />
+
+          {brief && !brief.aiConfigured ? (
+            <div className="inline-flex h-8 items-center gap-2 rounded-full border border-border/75 bg-muted/45 px-3 text-[11.5px] text-muted-foreground">
+              <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/60" />
+              <span>当前为本机 0-Key 模式</span>
+              <Link href="/env-config" prefetch={false} className="inline-flex items-center gap-0.5 font-medium text-primary hover:underline">
+                配置模型 <ArrowUpRight size={11} />
+              </Link>
+            </div>
+          ) : brief && brief.aiConfigured && brief.agentEnabled === false ? (
+            <button
+              type="button"
+              disabled={enablingAgent}
+              onClick={() => void updateAgentEnabled(true)}
+              className="inline-flex h-8 items-center gap-1.5 rounded-full border border-primary/25 bg-primary/[0.07] px-3 text-[11.5px] font-medium text-primary transition-colors hover:bg-primary/[0.13] disabled:opacity-50 cursor-pointer"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-amber-500" />
+              <span>{enablingAgent ? '开启中…' : 'AI 对话已关闭 · 点击启用'}</span>
+            </button>
+          ) : brief?.aiConfigured ? (
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              className="inline-flex h-8 max-w-[220px] items-center gap-1.5 rounded-full border border-border/75 bg-background/70 px-3 text-[11.5px] text-muted-foreground transition-colors hover:border-primary/35 hover:text-foreground cursor-pointer"
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500" />
+              <span className="truncate">{brief.activeModelName || 'AI 模型已就绪'}</span>
+            </button>
+          ) : null}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {streaming ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-9 rounded-full px-3.5 text-xs gap-1.5"
+              onClick={cancelStreaming}
+            >
+              <Square size={11} />停止
+            </Button>
+          ) : (
+            <Button
+              type="submit"
+              size="icon"
+              aria-label="发送"
+              disabled={!draft.trim()}
+              className="h-9 w-9 rounded-full shadow-xs"
+            >
+              <ArrowUp size={16} />
+            </Button>
+          )}
+        </div>
       </div>
     </form>
   )
 
   return (
-    <div
-      className={
-        inConversation
-          ? 'mx-auto flex h-[calc(100vh-3.5rem)] max-w-4xl flex-col overflow-hidden pb-2'
-          : 'mx-auto max-w-4xl pb-12'
-      }
-    >
-      {/* 顶栏：极简一排，历史对话、我的资料与参谋设置收在右上角 */}
-      <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 pb-4">
-        <div className="flex items-center gap-3">
-          <span className="flex h-10 w-10 items-center justify-center rounded-xl border border-primary/15 bg-primary/10 text-primary">
-            <Sparkles size={19} />
-          </span>
-          <div>
-            <h1 className="text-lg font-semibold tracking-tight text-foreground">择栖参谋</h1>
-            <p className="text-xs text-muted-foreground">理解你的目标，帮你挑岗位、改简历、准备面试</p>
-          </div>
-        </div>
-        <div className="flex items-center gap-2">
-          {inConversation && (
-            <Button type="button" size="sm" variant="ghost" className={secondary + ' h-8 text-xs'} onClick={startNewChat}>
-              <Plus size={14} />新对话
-            </Button>
-          )}
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className={secondary + ' h-8 text-xs'}
-            onClick={() => setHistoryOpen(true)}
-          >
-            <History size={14} />历史对话
-            {(brief?.recentSessions?.length ?? 0) > 0 && (
-              <span className="text-[11px] tabular-nums text-muted-foreground">{brief!.recentSessions.length}</span>
-            )}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="ghost"
-            className={secondary + ' h-8 text-xs'}
-            onClick={() => setProfileOpen(true)}
-          >
-            <BookUser size={14} />我的资料
-          </Button>
-
-          {/* 独立参谋设置弹层：真 Switch 开关 + 每日预算 */}
-          <div ref={settingsRef} className="relative">
-            <Button
+    <div className="flex h-full w-full overflow-hidden">
+      {/* 左侧可折叠内嵌会话与本机大脑边栏（桌面宽屏默认展开，一键收放不抢空间） */}
+      {railOpen && (
+        <aside
+          aria-label="参谋工作区侧栏"
+          className="hidden sm:flex w-[236px] shrink-0 flex-col border-r border-border/75 bg-card/70 backdrop-blur-md"
+        >
+          <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2.5">
+            <button
               type="button"
-              size="sm"
-              variant="ghost"
-              aria-label="参谋设置"
-              aria-expanded={settingsOpen}
-              title="参谋设置"
-              className={secondary + ' h-8 w-8 px-0'}
-              onClick={() => setSettingsOpen(v => !v)}
+              onClick={startNewChat}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-border/90 bg-card px-3 py-2 text-xs font-medium text-foreground shadow-2xs transition-colors hover:border-primary/40 hover:text-primary cursor-pointer"
             >
-              <Settings2 size={15} />
-            </Button>
-            {settingsOpen && (
-              <div
-                role="region"
-                aria-label="参谋设置"
-                className="absolute right-0 top-10 z-40 w-80 space-y-3.5 rounded-2xl border border-border bg-card p-4 shadow-xl"
-              >
-                <div className="flex items-start justify-between gap-3 text-xs">
-                  <div className="space-y-0.5">
-                    <div className="font-medium text-foreground">参谋 AI 对话</div>
-                    <p className="text-[11px] leading-4 text-muted-foreground">
-                      关闭后绝不外发模型请求，本机资料与挑岗仍可用
-                    </p>
-                  </div>
-                  <Switch
-                    size="sm"
-                    aria-label="参谋 AI 对话开关"
-                    checked={Boolean(brief?.agentEnabled)}
-                    disabled={enablingAgent}
-                    onCheckedChange={checked => void updateAgentEnabled(checked)}
-                  />
-                </div>
-                <div className="space-y-2 border-t border-border/70 pt-3">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-foreground">每日 Token 上限</span>
-                    <span className="tabular-nums text-muted-foreground">
-                      今日已用 {(brief?.todayAgentTokens ?? 0).toLocaleString()}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      min={0}
-                      step={10000}
-                      aria-label="参谋每日 Token 上限"
-                      className={input + ' h-8 py-1 text-xs tabular-nums'}
-                      value={budgetDraft}
-                      onChange={e => setBudgetDraft(e.target.value)}
-                    />
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      className="h-8 shrink-0 text-xs"
-                      disabled={savingBudget}
-                      onClick={() => void saveBudget()}
-                    >
-                      {budgetSavedHint ? '已保存' : '保存'}
-                    </Button>
-                  </div>
-                  <p className="text-[11px] text-muted-foreground">填 0 表示关闭硬预算限制，默认 200,000。</p>
-                </div>
-              </div>
-            )}
+              <Plus size={14} className="text-primary" />
+              <span>新对话</span>
+            </button>
           </div>
-        </div>
-      </header>
 
-      {/* 主体区：未开聊时自然紧凑排布（消灭中部大白洞）；开聊后锁定独立滚动视口 */}
-      {!inConversation ? (
-        loading && !brief ? (
-          <p className="py-20 text-center text-sm text-muted-foreground">正在整理你的求职进展…</p>
-        ) : (
-          <div className="space-y-5 pt-1">
-            <div className="space-y-1">
-              <h2 className="text-xl font-semibold tracking-tight text-foreground">
-                {brief?.greeting || '你好'}
-              </h2>
-              <p className="text-sm text-muted-foreground">
-                {brief?.headline || '有什么求职问题，直接告诉我即可。'}
-              </p>
-            </div>
-
-            {brief && !brief.aiConfigured && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-muted/40 px-4 py-3 text-xs">
-                <span className="text-muted-foreground">
-                  当前为本机 0-Key 模式：所有本地数据、简历与「我的资料」均正常可用；点「帮我挑岗位」可直接按本机规则筛选。
+          {/* 本机职业大脑速览（直达「我的资料」） */}
+          <div className="px-3.5 pb-3">
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              className="group w-full rounded-xl border border-border/75 bg-background/65 p-3 text-left transition-colors hover:border-primary/40 hover:bg-card cursor-pointer"
+            >
+              <div className="flex items-center justify-between text-[11px] font-semibold text-foreground">
+                <span className="inline-flex items-center gap-1.5">
+                  <BookUser size={13} className="text-primary" />
+                  本机职业大脑
                 </span>
-                <Link href="/env-config" prefetch={false} className="inline-flex shrink-0 items-center gap-1 font-medium text-primary hover:underline">
-                  前往配置模型 <ArrowUpRight size={13} />
-                </Link>
+                <ChevronRight size={12} className="text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-primary" />
               </div>
-            )}
-
-            {brief && brief.aiConfigured && brief.agentEnabled === false && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3 text-xs">
-                <span className="text-foreground/90">
-                  AI 模型已就绪，参谋对话默认关闭以避免意外消耗额度；开启后即可进行多轮挑岗、挖经历与一岗一策改简历。
-                </span>
-                <Button type="button" size="sm" className="h-7 shrink-0 px-3 text-xs" disabled={enablingAgent} onClick={() => void updateAgentEnabled(true)}>
-                  {enablingAgent ? '启用中…' : '启用参谋对话'}
-                </Button>
-              </div>
-            )}
-
-            {/* 1. 动态今日焦点卡（0 Token 本地确定性生成） */}
-            {(brief?.highlights ?? []).map((h, i) => (
-              <section key={i} className={card + ' flex flex-col gap-4 border-primary/20 p-5 sm:flex-row sm:items-center sm:justify-between'}>
-                <div className="space-y-1">
-                  <h3 className="text-base font-semibold text-foreground">{h.title}</h3>
-                  <p className="text-sm leading-6 text-muted-foreground">{h.detail}</p>
+              <div className="mt-2 space-y-1 text-[11px] text-muted-foreground">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="shrink-0">默认简历</span>
+                  <span className="privacy-mask truncate font-medium text-foreground/90">
+                    {brief?.activeMasterTitle || (brief?.masterCount ? `${brief.masterCount} 份` : '未上传')}
+                  </span>
                 </div>
-                <div className="shrink-0">
-                  {h.actionType === 'CHAT_PROMPT' && h.promptText ? (
-                    <Button size="sm" onClick={() => sendMessage(h.promptText!, { label: h.title, sceneHint: 'RECOMMEND_JOBS' })}>
-                      {h.actionLabel} <ArrowUpRight size={14} />
-                    </Button>
-                  ) : (
-                    <Button size="sm" asChild>
-                      <Link href={h.href || '/explore'} prefetch={false}>
-                        {h.actionLabel} <ArrowUpRight size={14} />
-                      </Link>
-                    </Button>
-                  )}
+                <div className="flex items-center justify-between gap-2">
+                  <span>待筛优质</span>
+                  <span className="tabular-nums font-medium text-primary">
+                    {brief?.highScoreJobsCount ?? 0} 个 S/A
+                  </span>
                 </div>
-              </section>
-            ))}
-
-            {error && (
-              <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-card px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
-                <span>{error}</span>
-                <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
+                <div className="flex items-center justify-between gap-2">
+                  <span>长期记忆</span>
+                  <span className="tabular-nums font-medium text-foreground/90">
+                    {brief?.activeMemoryCount ?? 0} 条
+                  </span>
+                </div>
               </div>
-            )}
+            </button>
+          </div>
 
-            {/* 2. 核心提问区 + 4 颗高频自然意图按钮紧跟焦点卡下方 */}
-            <div className="space-y-3">
-              {composerForm}
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-                {QUICK_SCENES.map(scene => (
-                  <button
-                    key={scene.label}
-                    type="button"
-                    onClick={() => sendMessage(scene.prompt, { label: scene.label, sceneHint: scene.sceneHint })}
-                    className="flex items-center justify-center gap-1.5 rounded-xl border border-border bg-card px-3 py-2.5 text-sm font-medium text-foreground shadow-sm transition-colors hover:border-primary/40 hover:bg-primary/[0.04] hover:text-primary"
-                  >
-                    <MessageSquareText size={14} className="shrink-0 text-primary/80" />
-                    <span>{scene.label}</span>
-                    {scene.localFree && showLocalFreeTag && (
-                      <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
-                        本机免费
-                      </span>
-                    )}
-                  </button>
-                ))}
-              </div>
+          {/* 最近对话列表 */}
+          <div className="flex min-h-0 flex-1 flex-col border-t border-border/60 pt-2.5">
+            <div className="px-4 pb-1.5 text-[11px] font-medium text-muted-foreground">
+              最近对话
             </div>
-
-            {/* 3. 最近的求职进展（面试提醒 / 研判完待改简历 / 投递复盘） */}
-            {(brief?.recentProgress?.length ?? 0) > 0 && (
-              <section className="space-y-2.5 pt-1">
-                <h3 className="px-0.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                  最近的求职进展
-                </h3>
-                <div className={card + ' divide-y divide-border/70 overflow-hidden'}>
-                  {(brief?.recentProgress ?? []).map((item, idx) => (
-                    <div key={idx} className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5">
-                      <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex items-center gap-2 text-sm font-medium text-foreground">
-                          {item.kind === 'TAILOR_PENDING'
-                            ? <FileEdit size={14} className="shrink-0 text-primary" />
-                            : <BriefcaseBusiness size={14} className="shrink-0 text-primary" />}
-                          <span className="privacy-mask truncate">
-                            {item.company}{item.title ? ` · ${item.title}` : ''}
-                          </span>
+            <div className="flex-1 overflow-y-auto px-2.5 pb-3">
+              {(brief?.recentSessions?.length ?? 0) > 0 ? (
+                <div className="space-y-0.5">
+                  {brief!.recentSessions.map(s => (
+                    <div
+                      key={s.id}
+                      className={
+                        'group flex items-center justify-between gap-1 rounded-xl px-2.5 py-2 transition-colors ' +
+                        (sessionId === s.id
+                          ? 'bg-primary/10 text-primary font-medium'
+                          : 'text-foreground/85 hover:bg-muted/70')
+                      }
+                    >
+                      <button
+                        type="button"
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                        onClick={() => void openSession(s.id)}
+                      >
+                        <div className="privacy-mask truncate text-xs">{s.title}</div>
+                        <div className="mt-0.5 text-[10px] tabular-nums text-muted-foreground">
+                          {date(s.updatedAt)} · {s.messageCount} 条
                         </div>
-                        <p className="privacy-mask text-xs leading-5 text-muted-foreground">{item.summary}</p>
-                      </div>
-                      <div className="shrink-0">
-                        {item.actionType === 'CHAT_PROMPT' && item.promptText ? (
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            className="h-8 text-xs text-primary hover:bg-primary/10"
-                            onClick={() => sendMessage(item.promptText!, {
-                              label: `${item.company} · ${item.title}`,
-                              platform: item.platform || undefined,
-                              jobId: item.jobId || undefined,
-                              trackId: item.trackId || undefined,
-                              sceneHint: item.kind === 'TAILOR_PENDING' ? 'TAILOR_RESUME' : 'INTERVIEW_PREP',
-                            })}
-                          >
-                            {item.actionLabel} <ArrowUpRight size={13} />
-                          </Button>
-                        ) : (
-                          <Link
-                            href={item.href || '/resumes'}
-                            prefetch={false}
-                            className="inline-flex h-8 items-center gap-1 rounded-md px-2.5 text-xs font-medium text-primary hover:bg-primary/10"
-                          >
-                            {item.actionLabel} <ArrowUpRight size={13} />
-                          </Link>
-                        )}
-                      </div>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="删除对话"
+                        onClick={() => void deleteSession(s.id)}
+                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted-foreground opacity-0 transition-opacity hover:bg-rose-500/10 hover:text-rose-600 group-hover:opacity-100 cursor-pointer"
+                      >
+                        <Trash2 size={12} />
+                      </button>
                     </div>
                   ))}
                 </div>
-              </section>
+              ) : (
+                <div className="flex flex-col items-center justify-center gap-1.5 px-3 py-10 text-center text-[11px] leading-5 text-muted-foreground">
+                  <MessageSquare size={18} className="opacity-35" />
+                  <span>开始对话后，记录会自动留存本机</span>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 border-t border-border/60 px-4 py-2.5 text-[10.5px] text-muted-foreground">
+            <ShieldCheck size={12} className="shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span>脱敏外发 · 资料仅留本机</span>
+          </div>
+        </aside>
+      )}
+
+      {/* 右侧主智能体舞台 */}
+      <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* 极简悬浮顶栏：左 边栏折叠 | 中 豆包风居中胶囊切换 | 右 历史与设置 */}
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 px-4 sm:px-6">
+          <div className="flex min-w-0 items-center gap-2">
+            <button
+              type="button"
+              aria-label="切换对话侧栏"
+              title={railOpen ? '收起对话侧栏' : '展开对话侧栏'}
+              onClick={() => setRailOpen(v => !v)}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted/80 hover:text-foreground cursor-pointer"
+            >
+              <PanelLeft size={16} />
+            </button>
+            {inConversation ? (
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="privacy-mask truncate text-sm font-medium text-foreground">
+                  {activeSessionTitle || '当前对话'}
+                </span>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 rounded-full px-2.5 text-xs text-primary hover:bg-primary/10"
+                  onClick={startNewChat}
+                >
+                  <Plus size={13} />新对话
+                </Button>
+              </div>
+            ) : (
+              <span className="hidden md:inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+                <Sparkles size={13} className="text-primary" />
+                择栖参谋
+              </span>
             )}
           </div>
-        )
-      ) : (
-        <>
-          <div className="min-h-0 flex-1 overflow-y-auto pr-1 pt-2 pb-4">
-            <div className="space-y-5 pb-10">
-              {messages.map(msg => (
-                <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : 'space-y-2'}>
-                  {msg.role === 'user' ? (
-                    <div className="privacy-mask max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-sm leading-6 text-foreground shadow-2xs">
-                      {msg.content}
+
+          {/* 居中分段切换胶囊 */}
+          <div className="inline-flex items-center rounded-full border border-border/80 bg-card/88 p-0.5 shadow-2xs backdrop-blur-md">
+            <button
+              type="button"
+              onClick={() => setProfileOpen(false)}
+              className={`rounded-full px-4 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                !profileOpen ? 'bg-primary/12 text-primary' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              参谋对话
+            </button>
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              className={`inline-flex items-center gap-1.5 rounded-full px-4 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                profileOpen ? 'bg-primary/12 text-primary' : 'text-muted-foreground hover:text-foreground'
+              }`}
+            >
+              我的资料
+              {(brief?.activeMemoryCount ?? 0) > 0 && (
+                <span className="rounded-full bg-muted px-1.5 py-0 text-[10px] tabular-nums text-muted-foreground">
+                  {brief!.activeMemoryCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            {!railOpen && (
+              <button
+                type="button"
+                aria-label="历史对话"
+                onClick={() => setHistoryOpen(true)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-border/80 bg-card/85 px-3 text-xs font-medium text-foreground/85 shadow-2xs backdrop-blur-md transition-colors hover:border-primary/40 hover:text-primary cursor-pointer"
+              >
+                <History size={13} />
+                <span className="hidden sm:inline">历史对话</span>
+                {(brief?.recentSessions?.length ?? 0) > 0 && (
+                  <span className="text-[11px] tabular-nums text-muted-foreground">{brief!.recentSessions.length}</span>
+                )}
+              </button>
+            )}
+
+            <div ref={settingsRef} className="relative">
+              <button
+                type="button"
+                aria-label="参谋设置"
+                aria-expanded={settingsOpen}
+                title="参谋设置"
+                onClick={() => setSettingsOpen(v => !v)}
+                className="relative inline-flex h-8 w-8 items-center justify-center rounded-full border border-border/80 bg-card/85 text-muted-foreground shadow-2xs backdrop-blur-md transition-colors hover:border-primary/40 hover:text-foreground cursor-pointer"
+              >
+                <Settings2 size={15} />
+                <span
+                  aria-hidden="true"
+                  className={`absolute right-1 top-1 h-1.5 w-1.5 rounded-full ${
+                    chatReady ? 'bg-emerald-500' : 'bg-muted-foreground/45'
+                  }`}
+                />
+              </button>
+
+              {settingsOpen && (
+                <div
+                  role="region"
+                  aria-label="参谋设置"
+                  className="absolute right-0 top-10 z-40 w-80 space-y-3.5 rounded-2xl border border-border bg-card p-4 shadow-2xl"
+                >
+                  <div className="flex items-start justify-between gap-3 text-xs">
+                    <div className="space-y-0.5">
+                      <div className="font-medium text-foreground">参谋 AI 对话</div>
+                      <p className="text-[11px] leading-4 text-muted-foreground">
+                        关闭后绝不外发模型请求，本机资料与挑岗仍可用
+                      </p>
                     </div>
-                  ) : (
-                    <div className="space-y-2">
-                      <ToolTraceRow traces={msg.traces} />
-                      {msg.content && (
-                        <div className={card + ' privacy-mask whitespace-pre-wrap break-words px-5 py-4 text-sm leading-7 text-foreground'}>
-                          {msg.content}
+                    <Switch
+                      size="sm"
+                      aria-label="参谋 AI 对话开关"
+                      checked={Boolean(brief?.agentEnabled)}
+                      disabled={enablingAgent}
+                      onCheckedChange={checked => void updateAgentEnabled(checked)}
+                    />
+                  </div>
+                  <div className="space-y-2 border-t border-border/70 pt-3">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-medium text-foreground">每日 Token 上限</span>
+                      <span className="tabular-nums text-muted-foreground">
+                        今日已用 {(brief?.todayAgentTokens ?? 0).toLocaleString()}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        min={0}
+                        step={10000}
+                        aria-label="参谋每日 Token 上限"
+                        className={input + ' h-8 py-1 text-xs tabular-nums'}
+                        value={budgetDraft}
+                        onChange={e => setBudgetDraft(e.target.value)}
+                      />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        className="h-8 shrink-0 text-xs"
+                        disabled={savingBudget}
+                        onClick={() => void saveBudget()}
+                      >
+                        {budgetSavedHint ? '已保存' : '保存'}
+                      </Button>
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">填 0 表示关闭硬预算限制，默认 200,000。</p>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        </header>
+
+        {/* 主体舞台：未开聊时居中呼吸聚焦，开聊后平滑切入全高对话流 */}
+        {!inConversation ? (
+          <div className="min-h-0 flex-1 overflow-y-auto px-5 sm:px-8">
+            {loading && !brief ? (
+              <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
+                正在整理你的求职进展…
+              </div>
+            ) : (
+              <div className="mx-auto flex min-h-full max-w-[740px] flex-col justify-center py-6 pb-12">
+                {/* 1. 居中主视觉问候 */}
+                <div className="mb-6 text-center">
+                  <div className="mx-auto mb-3.5 flex h-11 w-11 items-center justify-center rounded-2xl border border-primary/20 bg-card/90 text-primary shadow-sm backdrop-blur-md">
+                    <Sparkles size={20} />
+                  </div>
+                  <h2 className="text-2xl font-semibold tracking-tight text-foreground sm:text-[28px]">
+                    {brief?.greeting || '你好'}
+                  </h2>
+                  <p className="mt-1.5 text-sm text-muted-foreground">
+                    告诉我你想解决的求职问题，我会结合你的简历与本地岗位库给出建议
+                  </p>
+                </div>
+
+                {error && (
+                  <div role="alert" className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-card/95 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+                    <span>{error}</span>
+                    <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
+                  </div>
+                )}
+
+                {/* 2. 核心智能体控制台 */}
+                {consoleEl}
+
+                {/* 3. 2×2 动态数据驱动的专属技能卡片 */}
+                <div className="mt-4 grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  {skillCards.map(skill => {
+                    const Icon = skill.icon
+                    return (
+                      <button
+                        key={skill.label}
+                        type="button"
+                        onClick={() => sendMessage(skill.prompt, { label: skill.label, sceneHint: skill.sceneHint })}
+                        className="group flex items-start gap-3 rounded-2xl border border-border/80 bg-card/85 px-4 py-3 text-left shadow-2xs backdrop-blur-md transition-all hover:border-primary/40 hover:bg-card/96 hover:shadow-sm cursor-pointer"
+                      >
+                        <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary transition-colors group-hover:bg-primary/15">
+                          <Icon size={15} />
+                        </span>
+                        <span className="min-w-0 flex-1">
+                          <span className="flex items-center gap-1.5 text-[13.5px] font-medium text-foreground group-hover:text-primary">
+                            <span>{skill.label}</span>
+                            {skill.localFree && showLocalFreeTag && (
+                              <span className="rounded-full bg-primary/10 px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                                本机免费
+                              </span>
+                            )}
+                          </span>
+                          <span className="privacy-mask mt-0.5 block truncate text-[11.5px] leading-5 text-muted-foreground">
+                            {skill.subtitle}
+                          </span>
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {/* 4. 轻量动态求职情报与近期进展（不压主视觉，随手可点） */}
+                {((brief?.highlights?.length ?? 0) > 0 || (brief?.recentProgress?.length ?? 0) > 0) && (
+                  <div className="mt-5 space-y-2">
+                    {(brief?.highlights ?? []).map((h, i) => (
+                      <div
+                        key={`hl-${i}`}
+                        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/18 bg-card/82 px-4 py-3 backdrop-blur-md"
+                      >
+                        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                          <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-primary" />
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-medium text-foreground">{h.title}</div>
+                            <p className="mt-0.5 text-xs leading-5 text-muted-foreground">{h.detail}</p>
+                          </div>
+                        </div>
+                        <div className="shrink-0">
+                          {h.actionType === 'CHAT_PROMPT' && h.promptText ? (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-8 rounded-full bg-primary/10 px-3 text-xs font-medium text-primary hover:bg-primary/15"
+                              onClick={() => sendMessage(h.promptText!, { label: h.title, sceneHint: 'RECOMMEND_JOBS' })}
+                            >
+                              {h.actionLabel} <ArrowUpRight size={13} />
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              asChild
+                              className="h-8 rounded-full bg-primary/10 px-3 text-xs font-medium text-primary hover:bg-primary/15"
+                            >
+                              <Link href={h.href || '/explore'} prefetch={false}>
+                                {h.actionLabel} <ArrowUpRight size={13} />
+                              </Link>
+                            </Button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+
+                    {(brief?.recentProgress?.length ?? 0) > 0 && (
+                      <div className="divide-y divide-border/65 overflow-hidden rounded-2xl border border-border/80 bg-card/82 backdrop-blur-md">
+                        {(brief?.recentProgress ?? []).map((item, idx) => (
+                          <div key={`prog-${idx}`} className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5">
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-2 text-xs font-medium text-foreground">
+                                {item.kind === 'TAILOR_PENDING'
+                                  ? <FileEdit size={13} className="shrink-0 text-primary" />
+                                  : <BriefcaseBusiness size={13} className="shrink-0 text-primary" />}
+                                <span className="privacy-mask truncate">
+                                  {item.company}{item.title ? ` · ${item.title}` : ''}
+                                </span>
+                              </div>
+                              <p className="privacy-mask mt-0.5 truncate text-[11.5px] text-muted-foreground">{item.summary}</p>
+                            </div>
+                            <div className="shrink-0">
+                              {item.actionType === 'CHAT_PROMPT' && item.promptText ? (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  className="h-7 rounded-full px-2.5 text-xs text-primary hover:bg-primary/10"
+                                  onClick={() => sendMessage(item.promptText!, {
+                                    label: `${item.company} · ${item.title}`,
+                                    platform: item.platform || undefined,
+                                    jobId: item.jobId || undefined,
+                                    trackId: item.trackId || undefined,
+                                    sceneHint: item.kind === 'TAILOR_PENDING' ? 'TAILOR_RESUME' : 'INTERVIEW_PREP',
+                                  })}
+                                >
+                                  {item.actionLabel} <ArrowUpRight size={12} />
+                                </Button>
+                              ) : (
+                                <Link
+                                  href={item.href || '/resumes'}
+                                  prefetch={false}
+                                  className="inline-flex h-7 items-center gap-1 rounded-full px-2.5 text-xs font-medium text-primary hover:bg-primary/10"
+                                >
+                                  {item.actionLabel} <ArrowUpRight size={12} />
+                                </Link>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : (
+          <>
+            {/* 全高对话流（独立滚动 + Markdown 富文本 + 实时步骤轨迹 + 业务卡片） */}
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 sm:px-8 pt-3 pb-4">
+              <div className="mx-auto max-w-3xl space-y-6 pb-8">
+                {messages.map(msg => (
+                  <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : 'flex items-start gap-3'}>
+                    {msg.role === 'user' ? (
+                      <div className="privacy-mask max-w-[82%] whitespace-pre-wrap break-words rounded-2xl rounded-tr-sm border border-primary/20 bg-primary/[0.09] px-4 py-2.5 text-[14px] leading-6 text-foreground shadow-2xs">
+                        {msg.content}
+                      </div>
+                    ) : (
+                      <>
+                        <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
+                          <Sparkles size={14} />
+                        </span>
+                        <div className="min-w-0 flex-1 space-y-2.5">
+                          <AdvisorStepTimeline traces={msg.traces} />
+                          {msg.content && (
+                            <div className="rounded-2xl border border-border/80 bg-card/92 px-5 py-4 shadow-2xs backdrop-blur-md">
+                              <AdvisorMarkdown content={msg.content} />
+                            </div>
+                          )}
+                          <AdvisorCardList
+                            cards={msg.cards}
+                            proposalsById={proposalsById}
+                            onTailorJob={(promptText, ctx) => sendMessage(promptText, ctx)}
+                            onReplyPrompt={(prefix, ctx) => {
+                              setDraft(prefix)
+                              if (ctx) setContext(ctx)
+                              inputRef.current?.focus()
+                            }}
+                            onProposalUpdated={updated => {
+                              setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
+                              void loadWorkbench()
+                            }}
+                          />
+                          {msg.modelUsed && (
+                            <div className="flex items-center gap-1.5 px-1 text-[10.5px] text-muted-foreground/80">
+                              <FileText size={11} />
+                              <span>{msg.modelUsed} · 仅依据本机真实资料生成</span>
+                            </div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                ))}
+
+                {streaming && (
+                  <div className="flex items-start gap-3">
+                    <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl border border-primary/20 bg-primary/10 text-primary">
+                      <Sparkles size={14} />
+                    </span>
+                    <div className="min-w-0 flex-1 space-y-2.5">
+                      <AdvisorStepTimeline traces={streamTraces} streaming hasStreamText={Boolean(streamText)} />
+                      {streamText && (
+                        <div className="rounded-2xl border border-border/80 bg-card/92 px-5 py-4 shadow-2xs backdrop-blur-md">
+                          <AdvisorMarkdown content={streamText} />
                         </div>
                       )}
                       <AdvisorCardList
-                        cards={msg.cards}
+                        cards={streamCards}
                         proposalsById={proposalsById}
                         onTailorJob={(promptText, ctx) => sendMessage(promptText, ctx)}
                         onReplyPrompt={(prefix, ctx) => {
@@ -761,53 +1019,27 @@ export default function AdvisorPage() {
                         }}
                       />
                     </div>
-                  )}
-                </div>
-              ))}
-
-              {streaming && (
-                <div className="space-y-2">
-                  <ToolTraceRow traces={streamTraces} />
-                  <div className={card + ' px-5 py-4 text-sm leading-7 text-foreground'}>
-                    {streamText ? (
-                      <div className="privacy-mask whitespace-pre-wrap break-words">{streamText}</div>
-                    ) : (
-                      <span className="inline-flex items-center gap-2 text-xs text-muted-foreground">
-                        <Loader2 size={14} className="animate-spin text-primary" />
-                        正在查阅本机资料并思考回复…
-                      </span>
-                    )}
                   </div>
-                  <AdvisorCardList
-                    cards={streamCards}
-                    proposalsById={proposalsById}
-                    onTailorJob={(promptText, ctx) => sendMessage(promptText, ctx)}
-                    onReplyPrompt={(prefix, ctx) => {
-                      setDraft(prefix)
-                      if (ctx) setContext(ctx)
-                      inputRef.current?.focus()
-                    }}
-                    onProposalUpdated={updated => {
-                      setProposalsById(prev => ({ ...prev, [updated.id]: updated }))
-                      void loadWorkbench()
-                    }}
-                  />
-                </div>
-              )}
-              <div ref={bottomRef} />
+                )}
+                <div ref={bottomRef} />
+              </div>
             </div>
-          </div>
 
-          {error && (
-            <div role="alert" className="mb-3 flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-card px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
-              <span>{error}</span>
-              <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
+            {/* 底部悬浮控制台 */}
+            <div className="shrink-0 px-4 sm:px-8 pb-4 pt-1">
+              <div className="mx-auto max-w-3xl space-y-2">
+                {error && (
+                  <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-card/95 px-4 py-2 text-xs text-amber-800 dark:text-amber-300">
+                    <span>{error}</span>
+                    <button type="button" onClick={() => setError('')} aria-label="关闭提示"><X size={14} /></button>
+                  </div>
+                )}
+                {consoleEl}
+              </div>
             </div>
-          )}
-
-          {composerForm}
-        </>
-      )}
+          </>
+        )}
+      </div>
 
       <ProfileDrawer
         open={profileOpen}

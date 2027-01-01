@@ -114,6 +114,30 @@ public class AgentRuntimeService {
         }
     }
 
+    public String activeModelName() {
+        if (callerOverride != null) return "mock-agent";
+        try {
+            if (routeResolver != null) {
+                var route = routeResolver.resolve(AiScene.AGENT_CHAT).orElse(null);
+                if (route != null) {
+                    var target = (route.skipPrimaryToFallback() && route.fallback() != null)
+                            ? route.fallback()
+                            : (route.primary() != null ? route.primary() : route.fallback());
+                    if (target != null && target.model() != null && !target.model().isBlank()) {
+                        return target.model().trim();
+                    }
+                }
+            }
+            if (configService != null) {
+                Map<String, String> gw = configService.getAiGatewaySettings();
+                String m = gw != null ? gw.get("AI_MODEL") : null;
+                if (m == null || m.isBlank()) m = configService.getConfigValue("AI_MODEL");
+                return m != null ? m.trim() : "";
+            }
+        } catch (RuntimeException ignored) {}
+        return "";
+    }
+
     public TurnResult runTurn(ChatRequest req, TurnListener listener) {
         TurnListener cb = listener != null ? listener : new TurnListener() {};
         if (req == null || req.message() == null || req.message().isBlank()) {
