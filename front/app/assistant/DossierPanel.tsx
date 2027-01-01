@@ -268,15 +268,15 @@ export function DossierPanel(props: Actions) {
           <div className="flex min-w-0 flex-wrap items-center gap-2.5">
             <Compass size={17} className="shrink-0 text-primary" />
             <h2 className="text-sm font-semibold tracking-tight text-foreground">
-              {d ? '我的职业画像' : activeMaster ? '职业画像预览' : '建立职业画像'}
+              {d || activeMaster ? '我的职业画像' : '建立职业画像'}
             </h2>
             {d ? (
               <span className="rounded-md bg-muted px-2 py-0.5 text-[11px] tabular-nums text-muted-foreground">
                 更新于 {date(d.updatedAt)}
               </span>
             ) : activeMaster ? (
-              <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary">
-                自动预览 · 未单独建档
+              <span className="rounded-md bg-muted/80 px-2 py-0.5 text-[11px] font-medium text-muted-foreground">
+                已自动读取简历 · 无需建档
               </span>
             ) : null}
             {data.masters.length > 1 && (
@@ -298,10 +298,10 @@ export function DossierPanel(props: Actions) {
             {data.masters.length > 0 && (
               <Button
                 size="sm"
-                variant={d ? 'ghost' : aiReady ? 'default' : 'ghost'}
-                className={d || !aiReady ? secondary : ''}
+                variant="ghost"
+                className={secondary}
                 disabled={busy || aiBusy || !aiReady}
-                title={!data.aiConfigured ? '请先在「设置 → AI 模型」中配置模型' : `基于简历「${activeMaster?.title || ''}」提炼职业画像`}
+                title={!data.aiConfigured ? '请先在「设置 → AI 模型」中配置模型' : `基于简历「${activeMaster?.title || ''}」提炼一句职业定位`}
                 onClick={() => void handleAiDraft()}
               >
                 {aiBusy ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
@@ -311,13 +311,13 @@ export function DossierPanel(props: Actions) {
             {(d || activeMaster) && (
               <Button
                 size="sm"
-                variant={d || aiReady ? 'ghost' : 'default'}
-                className={d || aiReady ? secondary : ''}
+                variant="ghost"
+                className={secondary}
                 disabled={busy || aiBusy}
                 onClick={() => openManualEditor(!d)}
               >
                 <PencilLine size={14} />
-                {d ? '编辑' : '确认并保存'}
+                {d ? '编辑' : '微调定位'}
               </Button>
             )}
           </div>
@@ -407,7 +407,7 @@ export function DossierPanel(props: Actions) {
             )}
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-muted-foreground">
               <span>
-                资料自动读取自简历「<span className="privacy-mask">{activeMaster.title}</span>」· 保存后将参与深度研判与打招呼辅助
+                已直接读取自简历「<span className="privacy-mask">{activeMaster.title}</span>」，开箱即用；仅在需要补充定位或纠偏时再微调
               </span>
               <Link href="/resumes" prefetch={false} className="inline-flex items-center gap-1 text-primary hover:underline">
                 查看我的简历 <ArrowUpRight size={13} />

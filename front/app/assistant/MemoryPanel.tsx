@@ -466,10 +466,10 @@ export function MemoryPanel(props: Actions & {
         </section>
       ) : (
         <>
-          {/* 分区 A：我的补充经历 */}
-          <section className="space-y-2.5">
-            <div className="flex flex-wrap items-end justify-between gap-2 px-0.5">
-              <div className="space-y-0.5">
+          {/* 分区 A：我的补充经历（标题与操作收进白卡头部，零背景撞色） */}
+          <section className={card + ' overflow-hidden'}>
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-3.5">
+              <div className="min-w-0 space-y-0.5">
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-semibold text-foreground">我的补充经历</h2>
                   <span className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">{facts.length}</span>
@@ -478,55 +478,53 @@ export function MemoryPanel(props: Actions & {
                   简历正文之外沉淀的真实细节，定制简历与面试攻略时按复用范围自动参考
                 </p>
               </div>
-              <div className="flex items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-2">
                 {totalActive > 0 && !showSearchBar && (
                   <Button
                     size="sm"
                     variant="ghost"
-                    className="h-8 px-2.5 text-xs text-muted-foreground"
+                    className={secondary + ' h-8 gap-1.5 px-2.5 text-xs'}
                     disabled={privacyMode}
                     onClick={() => setSearchOpen(true)}
                   >
                     <Search size={13} />搜索
                   </Button>
                 )}
-                <Button size="sm" variant="ghost" className={secondary + ' h-8 text-xs'} disabled={busy} onClick={() => openEditor(true)}>
+                <Button size="sm" variant="ghost" className={secondary + ' h-8 gap-1 text-xs'} disabled={busy} onClick={() => openEditor(true)}>
                   <Plus size={14} />添加经历
                 </Button>
               </div>
-            </div>
+            </header>
 
-            <div className={card + ' overflow-hidden'}>
-              {facts.length > 0 ? (
-                <div className="divide-y divide-border/70">
-                  {facts.map(item => (
-                    <CompactEntryRow key={item.id} {...props} item={item} edit={() => openEditor(true, item)} />
-                  ))}
+            {facts.length > 0 ? (
+              <div className="divide-y divide-border/70">
+                {facts.map(item => (
+                  <CompactEntryRow key={item.id} {...props} item={item} edit={() => openEditor(true, item)} />
+                ))}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-3 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-2.5 text-sm leading-6 text-muted-foreground">
+                  <Sparkles size={16} className="mt-1 shrink-0 text-primary" />
+                  <span>
+                    暂无补充经历。在简历中心定制岗位或与参谋沟通时，顺手点「记住」的新细节会自动沉淀到这里，也可以随时手动添加。
+                  </span>
                 </div>
-              ) : (
-                <div className="flex flex-col gap-3 px-5 py-5 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="flex items-start gap-2.5 text-sm leading-6 text-muted-foreground">
-                    <Sparkles size={16} className="mt-1 shrink-0 text-primary" />
-                    <span>
-                      暂无补充经历。在简历中心定制岗位并回答 AI 追问后，确认的新细节会自动沉淀到这里，也可以随时手动添加。
-                    </span>
-                  </div>
-                  <Link
-                    href="/resumes"
-                    prefetch={false}
-                    className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-primary hover:underline"
-                  >
-                    前往简历中心 <ArrowUpRight size={13} />
-                  </Link>
-                </div>
-              )}
-            </div>
+                <Link
+                  href="/resumes"
+                  prefetch={false}
+                  className="inline-flex shrink-0 items-center gap-1 text-xs font-medium text-primary hover:underline"
+                >
+                  前往简历中心 <ArrowUpRight size={13} />
+                </Link>
+              </div>
+            )}
           </section>
 
-          {/* 分区 B：求职经验与偏好 */}
-          <section className="space-y-2.5">
-            <div className="flex flex-wrap items-end justify-between gap-2 px-0.5">
-              <div className="space-y-0.5">
+          {/* 分区 B：求职经验与偏好（标题与操作收进白卡头部，零背景撞色） */}
+          <section className={card + ' overflow-hidden'}>
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 px-5 py-3.5">
+              <div className="min-w-0 space-y-0.5">
                 <div className="flex items-center gap-2">
                   <h2 className="text-sm font-semibold text-foreground">求职经验与偏好</h2>
                   <span className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">{notes.length}</span>
@@ -535,24 +533,22 @@ export function MemoryPanel(props: Actions & {
                   记录通勤底线、行业倾向与面试复盘，辅助深度研判，绝不写入投递简历
                 </p>
               </div>
-              <Button size="sm" variant="ghost" className={secondary + ' h-8 text-xs'} disabled={busy} onClick={() => openEditor(false)}>
+              <Button size="sm" variant="ghost" className={secondary + ' h-8 shrink-0 gap-1 text-xs'} disabled={busy} onClick={() => openEditor(false)}>
                 <Plus size={14} />添加记录
               </Button>
-            </div>
+            </header>
 
-            <div className={card + ' overflow-hidden'}>
-              {notes.length > 0 ? (
-                <div className="divide-y divide-border/70">
-                  {notes.map(item => (
-                    <CompactEntryRow key={item.id} {...props} item={item} edit={() => openEditor(false, item)} />
-                  ))}
-                </div>
-              ) : (
-                <div className="px-5 py-4 text-sm text-muted-foreground">
-                  记下通勤偏好、职业顾虑或面试复盘，让择栖在分析岗位时更懂你的取舍。
-                </div>
-              )}
-            </div>
+            {notes.length > 0 ? (
+              <div className="divide-y divide-border/70">
+                {notes.map(item => (
+                  <CompactEntryRow key={item.id} {...props} item={item} edit={() => openEditor(false, item)} />
+                ))}
+              </div>
+            ) : (
+              <div className="px-5 py-4 text-sm text-muted-foreground">
+                记下通勤偏好、职业顾虑或面试复盘，让择栖在分析岗位时更懂你的取舍。
+              </div>
+            )}
           </section>
         </>
       )}
