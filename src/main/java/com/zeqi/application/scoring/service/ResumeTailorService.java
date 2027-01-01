@@ -672,7 +672,7 @@ public class ResumeTailorService {
         // 先核对，只有明确通过的条目才进入写作请求。遗漏、矛盾、无法解析均不自动引用。
         var verified = new java.util.LinkedHashMap<String,String>();
         try {
-            var check = callModel(ResumeTailorPrompts.CHECK,"当前母版：\n"+master+"\n目标："+job+"\n素材："+new JSONObject(candidates));
+            var check = callModel(ResumeTailorPrompts.CHECK,"当前母版：\n"+master+"\n目标："+job+"\n用户已确认补充素材："+new JSONObject(candidates));
             var result = AiService.extractJsonObject(check.content());
             for (var e : candidates.entrySet()) {
                 String state = result.optString(e.getKey(),"UNKNOWN");

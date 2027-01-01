@@ -404,7 +404,7 @@ export function AiAdvisorPromptSettingsCard({ defaultExpanded = false }: { defau
       onOpenChange={setExpanded}
       className="animate-in fade-in slide-in-from-bottom-6 duration-300"
       icon={<SlidersHorizontal className="h-4 w-4" />}
-      title="AI 参谋高级设置（研判标尺与面试提示词）"
+      title="深度研判高级设置（研判标尺与面试提示词）"
       badge={
         <span className="rounded-full bg-primary/10 text-primary px-2 py-0.5 text-[11px] font-medium">
           高级自定义
@@ -464,7 +464,7 @@ export function AiAdvisorPromptSettingsModal({
         <div className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-slate-100 dark:border-white/10 bg-white/95 dark:bg-[#171d29]/95 backdrop-blur px-5 py-3.5">
           <div className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-violet-600 dark:text-violet-400" />
-            <h3 className="text-sm font-bold text-foreground">AI 参谋高级设置 · 研判与面试提示词</h3>
+            <h3 className="text-sm font-bold text-foreground">深度研判高级设置 · 研判与面试提示词</h3>
           </div>
           <button
             type="button"

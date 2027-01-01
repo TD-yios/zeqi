@@ -328,6 +328,7 @@ export default function TailorAdviceBoard({
       </div>
     </details>}
     {!isPending && <div className="grid items-start gap-4 lg:grid-cols-2">
+          <div className="space-y-4">
             <Card className="border-border">
               <CardHeader className="pb-2 flex flex-row items-center justify-between gap-2">
                 <CardTitle className="text-sm flex items-center gap-1.5">
@@ -530,6 +531,7 @@ export default function TailorAdviceBoard({
                 </div>
               </CardContent>
             </Card>
+          </div>
 
             {/* 3. 本岗专属定稿图片简历管理 */}
             <Card>
@@ -580,7 +582,7 @@ export default function TailorAdviceBoard({
                       variant="outline"
                       disabled={busy || dirty}
                       onClick={() => setConfirmDeleteImageOpen(true)}
-                      className="h-8 rounded-xl text-xs px-2.5 text-rose-600 hover:text-rose-700 shadow-none"
+                      className="h-8 rounded-xl text-xs px-2.5 text-rose-700 dark:text-rose-400 hover:text-rose-800 dark:hover:text-rose-300 shadow-none"
                     >
                       <Trash2 className="mr-1 h-3 w-3" />
                       移除

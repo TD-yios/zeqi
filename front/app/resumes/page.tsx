@@ -338,10 +338,19 @@ export default function ResumesCenterPage() {
     if (tailorSourceMasterId && masterById.has(tailorSourceMasterId)) {
       return masterById.get(tailorSourceMasterId)!
     }
-    if (selectedMasterId && masterById.has(selectedMasterId)) {
-      return masterById.get(selectedMasterId)!
+    const selected = selectedMasterId ? masterById.get(selectedMasterId) : null
+    if (selected && selected.generatedOrigin !== 'AI_OPTIMIZED') {
+      return selected
     }
-    return masterResumes.find((r) => r.active || r.id === activeResumeId) ?? masterResumes[0] ?? null
+    const originals = masterResumes.filter((r) => r.generatedOrigin !== 'AI_OPTIMIZED')
+    return (
+      originals.find((r) => r.active || r.id === activeResumeId) ??
+      originals[0] ??
+      selected ??
+      masterResumes.find((r) => r.active || r.id === activeResumeId) ??
+      masterResumes[0] ??
+      null
+    )
   }, [tailorSourceMasterId, selectedMasterId, masterById, masterResumes, activeResumeId])
 
   const buildProfileSnapshot = (p: Record<string, unknown>): CurrentProfileSnapshot => ({

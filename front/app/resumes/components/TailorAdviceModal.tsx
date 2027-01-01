@@ -101,7 +101,14 @@ export default function TailorAdviceModal({
       const found = masterResumes.find((m) => m.id === selectedMasterId)
       if (found) return found
     }
-    return masterResumes.find((m) => m.active) ?? masterResumes[0] ?? null
+    const originals = masterResumes.filter((m) => m.generatedOrigin !== 'AI_OPTIMIZED')
+    return (
+      originals.find((m) => m.active) ??
+      originals[0] ??
+      masterResumes.find((m) => m.active) ??
+      masterResumes[0] ??
+      null
+    )
   }, [masterResumes, selectedMasterId])
 
   const loadCandidates = async (plat: string, q: string) => {
@@ -249,77 +256,77 @@ export default function TailorAdviceModal({
 
   const content = (
     <Card onChangeCapture={()=>setFormError('')} className={inlineMode ? '' : 'border-0 shadow-none'}>
-      <CardHeader className="pb-3 flex flex-row flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2 min-w-0">
-          <CardTitle className="text-sm flex items-center gap-1.5 shrink-0">
-            <Wand2 className="h-4 w-4 text-primary" />
-            <span>生成 AI 简历优化方案</span>
-          </CardTitle>
-          {activeMaster && (
-            <div className="inline-flex items-center gap-1.5 text-xs">
-              <span className="text-muted-foreground">基于原版：</span>
-              <select
-                disabled={privacyMode}
-                value={activeMaster.id}
-                onChange={(e) => {
-                  const id = Number(e.target.value)
-                  if (id > 0) onSelectMasterId(id)
-                }}
-                className="h-7 max-w-[230px] rounded-lg border border-slate-200 dark:border-white/15 bg-card px-2 text-xs font-medium text-foreground privacy-mask-strong"
-              >
-                {masterResumes.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.title || m.fileName}
-                    {m.active ? '（默认）' : ''}
-                  </option>
-                ))}
-              </select>
-            </div>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex flex-wrap rounded-lg border border-slate-200 dark:border-white/15 bg-slate-50 dark:bg-white/5 p-0.5 text-xs">
-            {(['GENERAL','TRACK'] as const).map(mode=><button type="button" key={mode} aria-pressed={sourceMode===mode}
-              onClick={()=>{setFormError('');setSourceMode(mode)}} className={'rounded-md px-2.5 py-1 font-medium '+(sourceMode===mode?'bg-primary text-primary-foreground':'text-muted-foreground hover:text-foreground')}>
-              {mode==='GENERAL'?'通用优化':'按方向优化'}
-            </button>)}
-            <button
-              type="button"
-              onClick={() => {setFormError('');setSourceMode('collected')}}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
-                sourceMode === 'collected'
-                  ? 'bg-primary text-primary-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              <Target className="h-3.5 w-3.5" />
-              从已采集岗位选择
-            </button>
-            <button
-              type="button"
-              onClick={() => {setFormError('');setSourceMode('custom')}}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
-                sourceMode === 'custom'
-                  ? 'bg-primary text-primary-foreground shadow-xs'
-                  : 'text-muted-foreground hover:text-foreground'
-              }`}
-            >
-              <ClipboardPaste className="h-3.5 w-3.5" />
-              粘贴外部 JD
-            </button>
+      <CardHeader className="pb-3 space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <CardTitle className="text-sm flex items-center gap-1.5 shrink-0">
+              <Wand2 className="h-4 w-4 text-primary" />
+              <span>生成 AI 简历优化方案</span>
+            </CardTitle>
+            {activeMaster && (
+              <div className="inline-flex items-center gap-1.5 text-xs">
+                <span className="text-muted-foreground">基于原版：</span>
+                <select
+                  disabled={privacyMode}
+                  value={activeMaster.id}
+                  onChange={(e) => {
+                    const id = Number(e.target.value)
+                    if (id > 0) onSelectMasterId(id)
+                  }}
+                  className="h-7 max-w-[240px] rounded-lg border border-input bg-card px-2 text-xs font-medium text-foreground privacy-mask-strong"
+                >
+                  {masterResumes.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.title || m.fileName}
+                      {m.active ? '（默认）' : m.generatedOrigin === 'AI_OPTIMIZED' ? '（优化母版）' : ''}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
           </div>
           {!inlineMode && onClose && (
             <button
               type="button"
               disabled={generating}
               onClick={closeModal}
-              className="rounded-lg p-1 text-muted-foreground hover:bg-slate-100 dark:hover:bg-white/10 hover:text-foreground"
+              className="shrink-0 rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground"
               aria-label="关闭弹窗"
             >
               <X className="h-4 w-4" />
             </button>
           )}
+        </div>
+
+        <div className="inline-flex w-fit flex-wrap rounded-lg border border-border bg-muted/60 p-0.5 text-xs">
+          {(['GENERAL','TRACK'] as const).map(mode=><button type="button" key={mode} aria-pressed={sourceMode===mode}
+            onClick={()=>{setFormError('');setSourceMode(mode)}} className={'rounded-md px-2.5 py-1 font-medium transition-colors '+(sourceMode===mode?'bg-primary text-primary-foreground shadow-xs':'text-muted-foreground hover:text-foreground')}>
+            {mode==='GENERAL'?'通用优化':'按方向优化'}
+          </button>)}
+          <button
+            type="button"
+            onClick={() => {setFormError('');setSourceMode('collected')}}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+              sourceMode === 'collected'
+                ? 'bg-primary text-primary-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <Target className="h-3.5 w-3.5" />
+            从已采集岗位选择
+          </button>
+          <button
+            type="button"
+            onClick={() => {setFormError('');setSourceMode('custom')}}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+              sourceMode === 'custom'
+                ? 'bg-primary text-primary-foreground shadow-xs'
+                : 'text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+            粘贴外部 JD
+          </button>
         </div>
       </CardHeader>
 
@@ -549,7 +556,7 @@ export default function TailorAdviceModal({
       }}
     >
       <div
-        className="celadon-corners w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-[#d7e0ec] dark:border-white/[0.12] bg-white dark:bg-[#171d29] shadow-2xl animate-in zoom-in-95 duration-150"
+        className="celadon-corners w-full max-w-3xl max-h-[90vh] overflow-y-auto rounded-2xl border border-border bg-card shadow-2xl animate-in zoom-in-95 duration-150"
         role="dialog"
         aria-modal="true"
         aria-label="生成 AI 简历优化方案"
