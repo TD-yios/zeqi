@@ -103,6 +103,9 @@ public class ApplicationTrackerService implements ApplicationRunner {
     private PlatformTransactionManager transactionManager;
 
     @Autowired(required = false)
+    private com.zeqi.application.career.CareerFeedbackService careerFeedback;
+
+    @Autowired(required = false)
     private PlatformJobAdapterRegistry adapterRegistry;
 
     @Autowired(required = false)
@@ -186,8 +189,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
 
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
-                () -> trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
-                        .setSql("id = id").apply("1 = 0")),
+                this::primeTrackerWriteLock,
                 () -> {
                     JobApplicationTrackerEntity existing = findEntity(p, jobKey);
                     if (existing != null) {
@@ -262,8 +264,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
 
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
-                () -> trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
-                        .setSql("id = id").apply("1 = 0")),
+                this::primeTrackerWriteLock,
                 () -> {
                     List<JobApplicationTrackerEntity> existingRows = trackerMapper.selectList(
                             new QueryWrapper<JobApplicationTrackerEntity>().eq("platform", p));
@@ -652,6 +653,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
     }
 
     private void primeTrackerWriteLock() {
+        if (careerFeedback!=null) careerFeedback.checkMaintenance();
         trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>().setSql("id = id").apply("1 = 0"));
     }
 
@@ -695,8 +697,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
         LocalDateTime now = LocalDateTime.now();
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
-                () -> trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
-                        .setSql("id = id").apply("1 = 0")),
+                this::primeTrackerWriteLock,
                 () -> trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
                         .eq("platform", p)
                         .eq("job_key", jobKey)
@@ -755,8 +756,7 @@ public class ApplicationTrackerService implements ApplicationRunner {
         String jobKey = BossService.buildBossJobKey(job);
         return ScoringWriteLock.executeInWriteTransaction(
                 transactionManager,
-                () -> trackerMapper.update(null, new UpdateWrapper<JobApplicationTrackerEntity>()
-                        .setSql("id = id").apply("1 = 0")),
+                this::primeTrackerWriteLock,
                 () -> {
                     QueryWrapper<JobApplicationTrackerEntity> qw = new QueryWrapper<JobApplicationTrackerEntity>()
                             .eq("platform", p)

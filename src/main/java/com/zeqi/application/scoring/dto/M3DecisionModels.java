@@ -347,6 +347,7 @@ public final class M3DecisionModels {
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class AiNegotiationAdviceDto {
+        private String careerSource;
         private String suggestedQuoteRange;
         private String bottomLine;
         @Builder.Default
@@ -491,6 +492,7 @@ public final class M3DecisionModels {
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class AiRejectionInsightDto {
+        private String careerSource;
         private int sampleCount;
         private String executiveSummary;
         @Builder.Default

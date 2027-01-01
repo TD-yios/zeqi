@@ -1,4 +1,6 @@
-"use client"
+'use client'
+
+import { CareerSource } from '@/app/components/CareerSource'
 
 import { useEffect, useRef, useState } from "react"
 import Link from "next/link"
@@ -151,6 +153,7 @@ export type WeaknessDefense = {
 }
 
 export type InterviewPrepPack = {
+  careerSource?: string | null
   generatedAt?: string
   stale?: boolean
   modelUsed?: string
@@ -204,6 +207,7 @@ export type ResumeTailorPack = {
 }
 
 export type AiSignals = {
+  careerSource?: string | null
   actionVerdict?: "GO" | "VERIFY" | "BACKUP" | "SKIP" | string
   actionVerdictLabel?: string
   jobArchetype?: string
@@ -930,6 +934,7 @@ export default function AiDeepReportPanel({
                     </span>
                   )}
                 </div>
+                <CareerSource text={report.signals?.careerSource}/>
                 {report.signals?.executiveVerdict && (
                   <p className="text-[11.5px] leading-5 text-foreground/90">{report.signals.executiveVerdict}</p>
                 )}

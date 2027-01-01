@@ -38,7 +38,7 @@ public class CareerFactSelectorService {
     Source source(long id) {
         return store.db.query("""
                 SELECT id,updated_at,coalesce(structured_markdown,sanitized_text,'') FROM user_resume
-                WHERE id=? AND coalesce(resume_kind,'MASTER')='MASTER'
+                WHERE id=? AND coalesce(resume_kind,'MASTER')='MASTER' AND coalesce(generated_origin,'')<>'AI_OPTIMIZED'
                 """, (r, i) -> new Source(r.getLong(1), r.getString(2), r.getString(3)), id)
                 .stream().findFirst().orElse(null);
     }
@@ -120,6 +120,37 @@ public class CareerFactSelectorService {
                 .orElseThrow(() -> new Conflict("该条资料已变更，请刷新"));
     }
 
+    public static String sanitizedFact(Entry e) {
+        String anchor=Objects.toString(e.factMeta().experienceAnchor(),"");
+        if (CareerPrivacy.unsafe(e.content()) || CareerPrivacy.unsafe(anchor)) return "";
+        return CareerPrivacy.resume((anchor.isBlank() ? "" : anchor+" · ")+e.content(),null);
+    }
+
+    /** 与简历定制共用同一复用边界；面试问题和轻量上下文以岗位词重合度优先选材。 */
+    public List<String> forJob(Long trackId, Long masterId, String job, int limit) {
+        return forJob(trackId,masterId,job,limit,false);
+    }
+
+    List<String> forJob(Long trackId, Long masterId, String job, int limit, boolean requireSameMaster) {
+        String target=Objects.toString(job,"").toLowerCase(Locale.ROOT);
+        return select(trackId).usable().stream()
+                // 招呼语找不到原母版时仍可使用手工记录，不能扩大到其他母版。
+                .filter(e -> e.factMeta().sourceResumeId()==null || (!requireSameMaster && masterId==null)
+                        || Objects.equals(masterId,e.factMeta().sourceResumeId()))
+                .map(CareerFactSelectorService::sanitizedFact).filter(s -> !s.isBlank()).distinct()
+                .sorted(Comparator.comparingInt((String text)-> relevance(text,target)).reversed())
+                .limit(limit).toList();
+    }
+
+    static int relevance(String value, String target) {
+        String text=value.toLowerCase(Locale.ROOT);
+        int hits=0;
+        for (int i=0; i+1<text.length(); i++) {
+            if (Character.isLetterOrDigit(text.charAt(i)) && target.contains(text.substring(i,i+2))) hits++;
+        }
+        return hits;
+    }
+
     /** M2 在此结果上做岗位相关性排序和语义检查。复核列表只供核对，不参与自动引用。 */
     public Selection select(Long trackId) {
         return store.read(() -> {
@@ -128,12 +159,14 @@ public class CareerFactSelectorService {
             var rows = store.db.query("""
                     SELECT * FROM agent_memory_item WHERE category='CAREER_FACT' AND owner_scope='USER'
                     AND status='ACTIVE' AND valid_from<=? AND (valid_to IS NULL OR valid_to>?)
+                    AND (expires_at IS NULL OR expires_at>?)
                     AND (track_id IS NULL OR (track_id=? AND EXISTS(SELECT 1 FROM job_track t WHERE t.id=track_id)))
                     ORDER BY importance DESC,updated_at DESC
-                    """, (r, i) -> row(r, cache), time, time, trackId);
+                    """, (r, i) -> row(r, cache), time, time, time, trackId);
             List<Entry> usable = new ArrayList<>();
             List<Entry> pending = new ArrayList<>();
             for (Entry e : rows) {
+                if (e.factMeta()==null || e.factMeta().factOrigin()==Origin.AI_PROPOSED) continue;
                 Scope scope = e.factMeta().reuseScope();
                 if (scope != Scope.ALL_RELATED && !(scope == Scope.TRACK_ONLY && trackId != null && trackId.equals(e.trackId()))) continue;
                 (e.needsRecheck() ? pending : usable).add(e);

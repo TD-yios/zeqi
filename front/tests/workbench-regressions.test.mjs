@@ -265,6 +265,173 @@ describe('Workbench regressions in the embedded frontend', {
     assert.equal(await main.getByText('保存的快照').evaluate(el => el.classList.contains('privacy-mask')), true)
   })
 
+  test('M3 本机体检可按来源筛选，搜索不把内容放进网址，隐私模式遮蔽并禁用文件操作', async t => {
+    const view=careerWorkspace()
+    view.health={pending:0,expired:1,review:0,recheck:1,duplicates:0,conversions:[
+      {revision:'12@2026-12-22T09:00:00',title:'商业运营岗位定稿',contacted:3,replies:1,interviews:1,offers:0},
+    ]}
+    view.entries.push({id:'note',category:'PREFERENCE_EXPLICIT',title:'通勤计划',content:'单程四十分钟',status:'ACTIVE',
+      ttlTier:'EPHEMERAL',sourceType:'USER_MANUAL',expiresAt:'2026-01-01T00:00',updatedAt:view.observedAt})
+    const lookups=[]
+    const page=await openPage(t,'/assistant?tab=memory',(path,req)=>{
+      if(path==='/api/career') return view
+      if(path==='/api/career/memory/search') {
+        lookups.push([req.method(),req.headers()['x-zeqi-request'],new URL(req.url()).search,req.postDataJSON().query])
+        return {ids:['store']}
+      }
+    })
+    const main=page.getByRole('main')
+    const button=name=>main.getByRole('button',{name})
+    await button('记忆体检').click()
+    await main.getByText('不同简历版本的求职反馈').waitFor()
+    await main.getByRole('table').getByText(/商业运营岗位定稿/).waitFor()
+    assert.doesNotMatch(await main.getByRole('table').innerText(),/简历 12/)
+    await button('已到期').click()
+    await main.getByText('通勤计划').waitFor()
+    await main.getByRole('searchbox').fill('门店排班')
+    await main.getByText('搜索结果 · 1 条').waitFor()
+    assert.equal(await main.getByText('通勤计划').count(),0)
+    assert.deepEqual(lookups,[['POST','1','','门店排班']])
+    // 与全局快捷键约定一致，输入法编辑期间不抢键。
+    await main.getByRole('searchbox').press('Tab')
+    await page.keyboard.press('Alt+p')
+    await page.locator('html.privacy-mode').waitFor()
+    assert.ok(await button('导入').isDisabled())
+    assert.ok(await button('导出').isDisabled())
+    assert.ok(await main.getByRole('searchbox').evaluate(e=>e.classList.contains('privacy-mask-strong')))
+    assert.ok(await main.getByRole('table').evaluate(e=>!!e.closest('.privacy-mask-strong')))
+  })
+
+  test('M3 替换须明确勾选，冲突留在弹窗，导出携带修订号和本地校验头',async t=>{
+    const view=careerWorkspace()
+    const calls=[]
+    const page=await openPage(t,'/assistant?tab=memory',(path,req)=>{
+      if (path==='/api/career') return view
+      if (path.startsWith('/api/career/transfer/')) {
+        calls.push([path,new URL(req.url()).searchParams.get('revision'),req.headers()['x-zeqi-request'],req.method()])
+        if (path.endsWith('export')) return {__raw:true,response:{status:200,headers:{'content-disposition':'attachment; filename="zeqi-career.md"'},body:'# 测试资料'}}
+        assert.equal(new URL(req.url()).searchParams.get('mode'),'REPLACE')
+        assert.equal(req.postData(),'{"formatVersion":1}')
+        return {__raw:true,response:{status:409,json:{message:'资料已变化，请核对后重试'}}}
+      }
+    })
+    const main=page.getByRole('main')
+    await main.getByRole('button',{name:'导入',exact:true}).click()
+    const dialog=page.getByRole('dialog')
+    await dialog.locator('input[type=file]').setInputFiles({name:'sample.json',mimeType:'application/json',buffer:Buffer.from('{"formatVersion":1}')})
+    await dialog.getByRole('radio',{name:/替换/}).check()
+    const submit=dialog.getByRole('button',{name:'确认导入'})
+    assert.ok(await submit.isDisabled())
+    await dialog.getByRole('checkbox').check()
+    await submit.click()
+    await dialog.getByText(/资料已变化/).waitFor()
+    await dialog.locator('input[type=file]').setInputFiles({name:'other.json',mimeType:'application/json',buffer:Buffer.from('{}')})
+    await dialog.getByRole('alert').waitFor({state:'hidden'})
+    assert.ok(await submit.isDisabled())
+    await dialog.getByRole('button',{name:'取消'}).click()
+    await main.getByRole('button',{name:'导出',exact:true}).click()
+    await dialog.getByRole('combobox').selectOption('md')
+    const download=page.waitForEvent('download')
+    await dialog.getByRole('button',{name:'下载资料'}).click()
+    assert.equal((await download).suggestedFilename(),'zeqi-career.md')
+    assert.deepEqual(calls,[['/api/career/transfer/import','2','1','POST'],['/api/career/transfer/export','2','1','POST']])
+  })
+
+  test('M3 修复搜索后沿用查询词，资料版本号不变也会重新检索',async t=>{
+    const view=careerWorkspace()
+    view.health={pending:0,expired:0,review:0,recheck:0,duplicates:0,conversions:[]}
+    const queries=[]
+    const page=await openPage(t,'/assistant?tab=memory',(path,req)=>{
+      if(path==='/api/career') return view
+      if(path==='/api/career/memory/search') {
+        queries.push(req.postDataJSON().query)
+        return {ids:queries.length>1 ? ['store'] : []}
+      }
+      if(path==='/api/career/memory/rebuild') {
+        assert.equal(new URL(req.url()).searchParams.get('revision'),'2')
+        view.observedAt='2026-12-22T11:01:00'
+        return {}
+      }
+    })
+    const main=page.getByRole('main')
+    await main.getByRole('button',{name:'记忆体检'}).click()
+    await main.getByRole('searchbox').fill('排班')
+    await main.getByText('搜索结果 · 0 条').waitFor()
+    await main.getByRole('button',{name:'修复搜索'}).click()
+    await page.getByRole('dialog').getByRole('button',{name:'确认',exact:true}).click()
+    await main.getByText('搜索结果 · 1 条').waitFor()
+    await main.getByText('店长经历').waitFor()
+    assert.deepEqual(queries,['排班','排班'])
+  })
+
+  test('M3 桌面导出冲突可在弹窗刷新，取消或失败保留窗口，成功才关闭',async t=>{
+    const view=careerWorkspace()
+    const revisions=[]
+    const content='{"formatVersion":1,"entries":[]}'
+    const page=await openPage(t,'/assistant?tab=memory',(path,req)=>{
+      if (path==='/api/career') return view
+      if (path==='/api/career/transfer/export') {
+        revisions.push(new URL(req.url()).searchParams.get('revision'))
+        if (revisions.length===1) {
+          view.revision=3
+          return {__raw:true,response:{status:409,json:{message:'请刷新版本后导出'}}}
+        }
+        return {__raw:true,response:{status:200,headers:{'content-disposition':'attachment; filename="zeqi-career.json"'},body:content}}
+      }
+    })
+    await page.getByRole('button',{name:'导出',exact:true}).click()
+    // 在应用所在页面安装替身，通过 DOM 读取调用记录，避免测试驱动的隔离上下文影响结果。
+    await page.addScriptTag({content:`
+      const calls=[]
+      window.__TAURI__={core:{invoke:async(cmd,input)=>{
+        if(cmd!=='save_exported_file') return null
+        calls.push(input)
+        document.documentElement.dataset.saveCalls=JSON.stringify(calls)
+        if (calls.length===1) return {saved:false}
+        if (calls.length===2) throw new Error('保存位置不可写')
+        return {saved:true,fileName:input.defaultName}
+      }}}
+    `})
+    const dialog=page.getByRole('dialog',{name:'导出职业资料'})
+    const submit=dialog.getByRole('button',{name:'下载资料'})
+    await submit.click()
+    await dialog.getByText('请刷新版本后导出').waitFor()
+    await dialog.getByRole('button',{name:'刷新资料'}).click()
+    await submit.click()
+    await page.locator('html[data-save-calls]').waitFor({state:'attached'})
+    await submit.waitFor()
+    assert.equal(await dialog.isVisible(),true)
+    await submit.click()
+    await dialog.getByText('保存位置不可写').waitFor()
+    await submit.click()
+    await dialog.waitFor({state:'hidden'})
+    assert.deepEqual(revisions,['2','3','3','3'])
+    assert.deepEqual(JSON.parse(await page.locator('html').getAttribute('data-save-calls')),Array(3).fill({defaultName:'zeqi-career.json',content}))
+  })
+
+  test('M3 设置页隐私模式同时遮蔽试跑开场白和外发提示词',async t=>{
+    const page=await openPage(t,'/env-config?tab=ai-policy',path=>{
+      if(path==='/api/ai/config') return {success:true,data:{prompt:'测试模板'}}
+      if(path==='/api/boss/config') return {success:true,config:{enableAi:1}}
+      if(path==='/api/ai/routing/overview') return {success:true,anyConfigured:true}
+      if(path==='/api/ai/greeting/preview') return {
+        success:true,mode:'DRY_RUN_LLM',generatedGreeting:'有团队培训经验的问候语',renderedPrompt:'模拟外发内容和门店职责',
+        sampleSource:'示例岗位',careerSource:'已参考 1 条经历',
+      }
+    })
+    await page.getByRole('button',{name:'AI 试跑生成效果'}).click()
+    const message=page.getByText('有团队培训经验的问候语',{exact:true})
+    const prompt=page.getByText('模拟外发内容和门店职责',{exact:true})
+    await message.waitFor()
+    if (!await prompt.isVisible()) await page.getByRole('button',{name:/展开查看完整外发/}).click()
+    await prompt.waitFor()
+    await page.keyboard.press('Alt+p')
+    await page.locator('html.privacy-mode').waitFor()
+    for(const field of [message,prompt]) {
+      assert.match(await field.evaluate(el=>getComputedStyle(el).filter),/blur\(/)
+    }
+  })
+
   test('both 0-Key resume actions explicitly disable AI', async (t) => {
     const page = await openPage(t, '/resumes', resumeApi(false))
     await page.getByRole('tab', { name: '在线体检与首屏优化' }).click()

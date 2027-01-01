@@ -1162,9 +1162,18 @@ class AiDeepAnalysisPhase3Test {
 
         AtomicInteger stage1Calls = new AtomicInteger(0);
         AtomicInteger stage2Calls = new AtomicInteger(0);
+        var context=mock(com.zeqi.application.career.AgentCoreContextProvider.class);
+        when(context.core(any(),any(),anyString())).thenReturn(
+                new com.zeqi.application.career.AgentCoreContextProvider.Context("确认过的工程规划","已参考 职业档案"));
+        when(context.interview(any(),any(),anyString())).thenReturn(
+                new com.zeqi.application.career.AgentCoreContextProvider.Context("追问如何核对模型效果","已参考 1 条已确认经历"));
+        ReflectionTestUtils.setField(h.aiDeepService,"careerContext",context);
         h.aiDeepService.setLlmCallerForTesting((sys, user, expectJson, timeout) -> {
             if (sys.contains("Stage 2")) {
                 stage2Calls.incrementAndGet();
+                assertTrue(sys.contains("缺少的数字只提问，不代答"));
+                assertFalse(user.contains("缺少的数字只提问，不代答"));
+                assertTrue(user.contains("追问如何核对模型效果"));
                 assertTrue(user.contains("桂数智联科技"));
                 assertFalse(user.contains("13912345678"), "Stage 2 简历外发同样必须已脱敏");
                 return new AiService.AiChatResult("""
@@ -1187,6 +1196,7 @@ class AiDeepAnalysisPhase3Test {
                         """, "gpt-5-codex", "http://127.0.0.1:45501/v1/responses", 400, 350, 750, 900L);
             }
             stage1Calls.incrementAndGet();
+            assertTrue(user.contains("确认过的工程规划"));
             assertTrue(user.contains("本地市场挂牌薪资参照"), "Stage 1 必须把本地 P25/P50/P75 市场水位喂给 AI");
             assertTrue(user.contains("72.0 分"), "Stage 1 必须把 P2 规则初筛基线喂给 AI");
             return new AiService.AiChatResult("""
@@ -1232,6 +1242,7 @@ class AiDeepAnalysisPhase3Test {
         AiDeepReportDto report = h.aiDeepService.getAiReportForBossJob(301L, null);
         assertTrue(report.isEvaluated());
         assertEquals(Phase3Models.VERDICT_GO, report.getSignals().getActionVerdict());
+        assertEquals("已参考 职业档案",report.getSignals().getCareerSource());
         assertEquals("真实 AI 应用落地工程师", report.getSignals().getJobArchetype());
         assertNotNull(report.getSignals().getMarketBenchmark());
         assertEquals(5, report.getSignals().getMarketBenchmark().getSampleCount());
@@ -1253,6 +1264,7 @@ class AiDeepAnalysisPhase3Test {
         InterviewPrepPackDto prepCached = h.aiDeepService.generateInterviewPrepForBossJob(301L, false);
         assertEquals(1, stage2Calls.get(), "force=false 再次读取 Stage 2 必须命中数据库缓存，零重复消耗 Token");
         assertEquals(prep1.getOpeningPitch(), prepCached.getOpeningPitch());
+        assertEquals("已参考 1 条已确认经历",prepCached.getCareerSource());
 
         // 3. 重跑 Stage 1 不应误删已保存的 Stage 2 面试腹稿
         h.aiDeepService.analyzeBossJob(target, null);
@@ -2266,6 +2278,16 @@ class AiDeepAnalysisPhase3Test {
                 {"tailoredSummary":"8年研发与 AI 产品落地经验",
                  "keywordAlignments":[{"keyword":"Java","status":"MATCHED","actionHint":"保留在技能栏"}]}
                 """;
+    }
+
+    @Test
+    void legacyPreferenceResumeFiltersSecretsAndRetainsPerformanceMetrics() throws Exception {
+        var h=createHarness("legacy_resume_privacy.db",WebSearchService.PROVIDER_NONE,"");
+        h.profile.setActiveResumeId(null);
+        h.profile.setResumeText("负责服务性能优化\nP99 RT: 120ms\nCookie: at=sample-credential\n/home/example/private");
+        String text=h.aiDeepService.getSanitizedResumePreview().get("sanitizedText").toString();
+        assertTrue(text.contains("P99 RT: 120ms"),text);
+        assertFalse(text.contains("sample-credential") || text.contains("/home/example"));
     }
 
     @Test

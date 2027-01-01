@@ -53,6 +53,11 @@ public class DiagnosticLogSanitizer {
     private static final Pattern SHORT_AUTH_COOKIE_TOKEN = Pattern.compile(
             "(?i)(^|[;,\\s{\"&'])(at|rt|userid|cusername)(\\s*[:=]\\s*\"?)[^\\s;,\"'&}\\]]{4,}"
     );
+    // 简历中常见 Worked at: ...、RT: 120ms。只在这里识别赋值形式，保留日志原有的宽匹配。
+    private static final Pattern CAREER_COOKIE_ASSIGNMENT = Pattern.compile(
+            "(?i)(?:^|[;,\\s{\"&'?])(?:at|rt|userid|cusername)\\s*=\\s*+[\"']?+"
+            + "(?!\\d+(?:\\.\\d+)?(?:ms|s)\\b)[^\\s;,\"'&}\\]]{4,}"
+    );
     private static final Pattern GENERIC_SECRET_KV = Pattern.compile(
             "(?i)\\b(api[_-]?key|api[_-]?secret|access[_-]?token|refresh[_-]?token|secret[_-]?key|shutdown[_-]?token|setup[_-]?token|zeqi[_-]?access[_-]?password|access[_-]?password|password|passwd|smtp[_-]?pass(?:word)?|amap[_-]?key|bark[_-]?key|pushplus[_-]?token|webhook[_-]?url)(\\s*[:=]\\s*)(?:\"(?:[^\"\\r\\n\\\\]|\\\\.)*\"?|'(?:[^'\\r\\n\\\\]|\\\\.)*'?|[^\\s,\"'}\\]]+)"
     );
@@ -134,6 +139,16 @@ public class DiagnosticLogSanitizer {
         if ("true".equalsIgnoreCase(value)) return "true";
         if ("false".equalsIgnoreCase(value)) return "false";
         return value.matches("-?[0-9]{1,3}") ? value : "";
+    }
+
+    /** 供资料导出和模型上下文按字段拒绝凭证，复用诊断管线的凭证与路径识别。 */
+    public static boolean containsCredentialsOrPath(String value) {
+        if (value==null || value.isBlank()) return false;
+        return INLINE_SECRET_HEADER.matcher(value).find() || BEARER_TOKEN.matcher(value).find()
+                || WEBHOOK_URL.matcher(value).find() || KNOWN_API_KEYS.matcher(value).find()
+                || PLATFORM_COOKIE_TOKEN.matcher(value).find() || CAREER_COOKIE_ASSIGNMENT.matcher(value).find()
+                || GENERIC_SECRET_KV.matcher(value).find() || WINDOWS_ABSOLUTE_PATH.matcher(value).find()
+                || MAC_USER_PATH.matcher(value).find() || LINUX_USER_PATH.matcher(value).find();
     }
 
     public String sanitizeText(String raw) {

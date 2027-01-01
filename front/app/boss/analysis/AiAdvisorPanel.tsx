@@ -1,4 +1,6 @@
-"use client"
+'use client'
+
+import { CareerSource } from '@/app/components/CareerSource'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import Link from "next/link"
@@ -2209,6 +2211,7 @@ export default function AiAdvisorPanel({
                             <span className={`text-sm font-bold ${vMeta.titleCls}`}>
                               行动建议：{signals?.actionVerdictLabel || vMeta.label}
                             </span>
+                            <CareerSource text={signals?.careerSource}/>
                             {signals?.jobArchetype && (
                               <span className="rounded-full bg-white/85 dark:bg-black/30 border border-slate-200/80 dark:border-white/10 px-2.5 py-0.5 text-[11px] font-semibold text-foreground/85">
                                 原型：{signals.jobArchetype}
@@ -2816,6 +2819,7 @@ export default function AiAdvisorPanel({
                               {report.interviewPrep.modelUsed ? `模型：${report.interviewPrep.modelUsed} · ` : ""}
                               生成于 {formatDateTime(report.interviewPrep.generatedAt)}
                             </div>
+                            <CareerSource text={report.interviewPrep.careerSource}/>
                             {report.interviewPrep.stale && (
                               <p className="text-[11px] text-amber-700 dark:text-amber-300">这份攻略基于旧研判，可按最新报告重新生成。</p>
                             )}

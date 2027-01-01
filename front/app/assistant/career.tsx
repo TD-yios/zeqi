@@ -40,6 +40,8 @@ export type Entry = {
     experienceAnchor: string; originalSnippet: string; factOrigin: string; reuseScope: Scope }
 }
 export type Workspace = {
+  health?: {pending:number; expired:number; review:number; recheck:number; duplicates:number
+    conversions: {revision:string; title?:string|null; contacted:number; replies:number; interviews:number; offers:number}[]}
   revision: number; observedAt: string; current: Dossier | null; history: Dossier[]; tracks: { id: number; name: string }[]
   masters: { id: number; title: string; updatedAt: string }[]; entries: Entry[]
   snapshots: { id: string; triggerType: string; summary: string; itemCount: number; createdAt: string }[]
@@ -48,6 +50,7 @@ export type Change = { path: string; method?: 'POST' | 'PUT' | 'DELETE'; body?: 
 export type PromptTone = 'info' | 'warning' | 'danger'
 export type Actions = {
   data: Workspace; busy: boolean; error: string; clearError: () => void
+  reload: () => Promise<void>
   save: (change: Change) => Promise<boolean>
   ask: (title: string, message: string, change: Change, tone?: PromptTone) => void
 }

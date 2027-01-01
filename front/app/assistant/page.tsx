@@ -52,9 +52,10 @@ export default function CareerPage() {
     seq.current++
     setBusy(true); setError(''); setNotice('')
     try {
-      const res = await fetch(base + path + '?revision=' + data.revision, {
-        method, headers: { 'Content-Type': 'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE },
-        body: body === undefined ? undefined : JSON.stringify(body),
+      const binary=body instanceof File
+      const res = await fetch(base + path + (path.includes('?')?'&':'?') + 'revision=' + data.revision, {
+        method, headers: { 'Content-Type': binary?'application/octet-stream':'application/json', [AUTH_CSRF_HEADER]: AUTH_CSRF_VALUE },
+        body: binary ? body : body === undefined ? undefined : JSON.stringify(body),
       })
       const result = await res.json().catch(() => ({}))
       if (!res.ok) {
@@ -63,7 +64,9 @@ export default function CareerPage() {
         return false
       }
       await load()
-      setNotice(typeof result?.added === 'number'
+      setNotice(typeof result?.imported === 'number'
+        ? '已导入 '+result.imported+' 条待确认记录，跳过 '+result.skipped+' 条。'+(result.personalOnly?'其中 '+result.personalOnly+' 条未匹配到方向，已设为仅个人记录。':'')+'可在时光机中恢复导入前的资料。'
+        : typeof result?.added === 'number'
         ? result.added ? '已整理出 ' + result.added + ' 条待确认线索' : '没有找到新的可核对片段，可以直接手工记录。'
         : success || '已保存')
       return true
@@ -76,7 +79,7 @@ export default function CareerPage() {
   }
 
   const count = data?.entries.filter(e => e.status === 'PROPOSED').length ?? 0
-  const props: Actions | null = data && { data, busy, error, clearError: () => setError(''), save,
+  const props: Actions | null = data && { data, busy, error, clearError: () => setError(''), reload: load, save,
     ask: (title, message, change, tone = 'info') => setPrompt({title,message,change,tone}) }
   function go(toMemory: boolean, toPending = false) {
     setMemory(toMemory); setPending(toPending)
@@ -103,7 +106,7 @@ export default function CareerPage() {
     {error && <div role="alert" className="flex items-center justify-between gap-2 rounded-xl border border-destructive/20 bg-card px-4 py-2 text-sm text-rose-700 dark:text-rose-400">{error}
       <Button variant="ghost" size="sm" disabled={busy} onClick={() => void load()}><RefreshCw/>刷新资料</Button>
     </div>}
-    {notice && !error && <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-card px-4 py-2.5 text-sm text-primary"><CheckCircle2 size={16}/>{notice}</div>}
+    {notice && !error && <div role="status" className="flex items-center gap-2 rounded-xl border border-primary/20 bg-card px-4 py-2.5 text-sm text-primary"><CheckCircle2 size={16}/><span className="privacy-mask tabular-nums">{notice}</span></div>}
     {props ? (memory ? <MemoryPanel {...props} startPending={pending}/> : <DossierPanel {...props} openMemory={() => go(true, count > 0)}/>)
       : !error && <p className="py-24 text-center text-sm text-muted-foreground">正在读取职业资料…</p>}
     <ConfirmDialog open={!!prompt} title={prompt?.title || ''} description={prompt?.message}

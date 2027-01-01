@@ -42,13 +42,7 @@ class CareerStore {
 
     // One revision for the whole local workspace. A rollback cannot race an edit in another tab.
     <T> T write(Long expectedRevision, Supplier<T> action) {
-        return ScoringWriteLock.executeInWriteTransaction(tx, () -> {
-            var coordinator = maintenance.getIfAvailable();
-            if (coordinator != null && coordinator.isMaintenanceFrozen()) {
-                throw new Conflict("正在维护数据，请稍后重试");
-            }
-            db.update("UPDATE agent_user_state SET id=id WHERE 1=0");
-        }, () -> {
+        return guarded(() -> {
             if (expectedRevision != null && revision() != expectedRevision) {
                 throw new Conflict("职业资料已在其他页面更新，请刷新后再操作");
             }
@@ -56,6 +50,19 @@ class CareerStore {
             db.update("UPDATE agent_user_state SET revision=revision+1,updated_at=? WHERE id=1", now());
             return result;
         });
+    }
+
+    // 足迹和索引维护与资料共用写锁，不使用户正在编辑的资料版本失效。
+    <T> T guarded(Supplier<T> action) {
+        return ScoringWriteLock.executeInWriteTransaction(tx, () -> {
+            checkMaintenance();
+            db.update("UPDATE agent_user_state SET id=id WHERE 1=0");
+        }, action);
+    }
+
+    void checkMaintenance() {
+        var coordinator = maintenance.getIfAvailable();
+        if (coordinator != null && coordinator.isMaintenanceFrozen()) throw new Conflict("正在维护数据，请稍后重试");
     }
 
     static String now() { return LocalDateTime.now().toString(); }

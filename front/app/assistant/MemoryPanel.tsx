@@ -1,6 +1,7 @@
 'use client'
 
 import { useState } from 'react'
+import { MemoryTools } from './MemoryTools'
 import Link from 'next/link'
 import { Archive, Check, ChevronDown, FileSearch, History, LockKeyhole, LockKeyholeOpen, NotebookPen,
   PencilLine, Plus, RotateCcw, Trash2, X } from 'lucide-react'
@@ -136,7 +137,9 @@ function EntryCard({ item, edit, data, busy, save, ask }: Actions & { item: Entr
       <button className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-primary" onClick={()=>setExpanded(!expanded)} aria-expanded={expanded}>
         {expanded?'收起详情':'查看详情'}<ChevronDown size={14} className={expanded?'rotate-180':''}/>
       </button>
-      {pending && <Button size="sm" disabled={busy||item.needsRecheck} onClick={()=>void save({path:path+'/confirm',success:'已确认，可在职业经历素材中查看'})}><Check/>确认保存</Button>}
+      {!pending && !meta && (expired||review) && <Button size="sm" variant="ghost" disabled={busy||item.locked}
+        onClick={()=>ask('这条记忆仍然有效？',expired?'确认后从今天起再保留 14 天。':'确认后 30 天再提醒你复核。',{path:path+'/review',success:'已更新有效期'})}>仍然有效</Button>}
+      {pending && <Button size="sm" disabled={busy||item.needsRecheck} onClick={()=>void save({path:path+'/confirm',success:meta?'已确认，可在职业经历素材中查看':'已确认，可在长期记忆中查看'})}><Check/>确认保存</Button>}
     </footer>
   </article>
 }
@@ -163,6 +166,9 @@ export function MemoryPanel(props: Actions & { startPending: boolean }) {
       {path:'/snapshots/'+id+'/restore',success:'已恢复，恢复前的资料已自动备份'}, 'warning')
   }
   return <div className="space-y-5">
+    <MemoryTools {...props}>{filtered=>filtered ? <div className="grid gap-4 lg:grid-cols-2">
+      {filtered.map(item=><EntryCard key={item.id} {...props} item={item} edit={()=>open(item)}/>)}
+    </div> : <>
     <div className="flex flex-wrap items-center justify-between gap-3">
       <nav aria-label="素材分类" className="flex flex-wrap gap-1">
         {tabs.map((t,i)=><button key={t} aria-pressed={tab===i} onClick={()=>setTab(i)}
@@ -205,6 +211,7 @@ export function MemoryPanel(props: Actions & { startPending: boolean }) {
       <p className="text-sm text-muted-foreground">{emptyCopy[tab]}</p>
       {tab===0 && groups[1].length>0 && <Button variant="link" onClick={()=>setTab(1)}>查看 {groups[1].length} 条待确认线索</Button>}
     </div>}
+    </>}</MemoryTools>
     {editing!==undefined && <EntryEditor {...props} item={editing||undefined} fact={editing?editing.category===factKind:tab===0} close={()=>{ clearError(); setEditing(undefined) }}/>}
   </div>
 }

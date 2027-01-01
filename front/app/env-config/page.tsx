@@ -1,5 +1,7 @@
 'use client'
 
+import { CareerSource } from '@/app/components/CareerSource'
+
 import { useState, useEffect } from 'react'
 import Link from 'next/link'
 import {
@@ -98,6 +100,7 @@ export default function EnvConfig() {
     placeholderCount?: number
     templateWarning?: string | null
     maskedCount?: number
+    careerSource?: string
     renderedPrompt?: string
     generatedGreeting?: string
     wouldSkipJob?: boolean
@@ -231,6 +234,7 @@ export default function EnvConfig() {
         placeholderCount: data.placeholderCount,
         templateWarning: data.templateWarning ?? null,
         maskedCount: data.maskedCount,
+        careerSource: data.careerSource,
         renderedPrompt: data.renderedPrompt,
         generatedGreeting: data.generatedGreeting,
         wouldSkipJob: Boolean(data.wouldSkipJob),
@@ -597,10 +601,11 @@ export default function EnvConfig() {
                       >
                         <span>{greetingTestResult.message}</span>
                         {greetingTestResult.sampleSource && (
-                          <span className="text-[11px] opacity-80">{greetingTestResult.sampleSource}</span>
+                          <span className="privacy-mask text-[11px] opacity-80">{greetingTestResult.sampleSource}</span>
                         )}
                       </div>
 
+                      <CareerSource text={greetingTestResult.careerSource}/>
                       {greetingTestResult.mode === 'DRY_RUN_LLM' && greetingTestResult.generatedGreeting && (
                         <div
                           className={`rounded-xl border p-3.5 space-y-2 ${
@@ -622,7 +627,7 @@ export default function EnvConfig() {
                               {greetingTestResult.reasoningEffortApplied ? ` · 强度 ${greetingTestResult.reasoningEffortApplied}` : ''}
                             </span>
                           </div>
-                          <div className="whitespace-pre-wrap text-sm leading-6 text-foreground">
+                          <div className="privacy-mask-strong whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
                             {greetingTestResult.generatedGreeting}
                           </div>
                         </div>
@@ -640,7 +645,7 @@ export default function EnvConfig() {
                               : `展开查看完整外发脱敏提示词（已自动脱敏 ${greetingTestResult.maskedCount ?? 0} 处敏感信息）`}
                           </button>
                           {showRenderedPrompt && (
-                            <pre className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection p-3 text-xs leading-5 text-foreground/85 font-sans">
+                            <pre className="privacy-mask-strong max-h-56 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-slate-200 dark:border-white/15 bg-white dark:bg-blacksection p-3 text-xs leading-5 text-foreground/85 font-sans">
                               {greetingTestResult.renderedPrompt}
                             </pre>
                           )}

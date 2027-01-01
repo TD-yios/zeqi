@@ -166,6 +166,7 @@ public final class Phase3Models {
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class AiSignalsDto {
+        private String careerSource;
         // Stage 1 新增：参谋级行动结论、岗位原型、AI vs 初筛纠偏、本地市场水位与 CV↔JD 切入点
         private String actionVerdict;          // GO / VERIFY / BACKUP / SKIP
         private String actionVerdictLabel;     // 优先立刻投 / 可投·先核实 / 保底备选 / 建议跳过
@@ -255,6 +256,7 @@ public final class Phase3Models {
     @AllArgsConstructor
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class InterviewPrepPackDto {
+        private String careerSource;
         private LocalDateTime generatedAt;
         private LocalDateTime sourceAnalyzedAt;
         private Long sourceScoringRevision;

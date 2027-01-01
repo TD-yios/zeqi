@@ -57,6 +57,23 @@ public class AgentMemoryService {
         return store.write(rev, () -> selector.requireEntry(persist(null, input, Origin.QA_CONFIRMED, "ACTIVE")));
     }
 
+    // 文件无法证明内容由谁确认。跨端导入与本地提取一样，先置于待确认区。
+    String importPending(EntryInput input) {
+        return persist(null,input,Origin.USER_MANUAL,"PROPOSED");
+    }
+
+    public void review(long revision,String id) {
+        store.write(revision,()->{
+            var item=editable(id);
+            if (!"ACTIVE".equals(item.status()) || item.category()==Category.CAREER_FACT || "PERMANENT".equals(item.ttlTier()))
+                throw new IllegalArgumentException("只能续期已确认的阶段或短期记忆");
+            var time=LocalDateTime.now();
+            return store.db.update("UPDATE agent_memory_item SET review_after_at=?,expires_at=?,updated_at=? WHERE id=?",
+                    "STAGE".equals(item.ttlTier()) ? time.plusDays(30).toString() : null,
+                    "EPHEMERAL".equals(item.ttlTier()) ? time.plusDays(14).toString() : null,time.toString(),id);
+        });
+    }
+
     private String persist(Entry old, EntryInput input, Origin origin, String status) {
         Category category = input.category();
         boolean fact = category == Category.CAREER_FACT;

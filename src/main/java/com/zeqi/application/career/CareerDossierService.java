@@ -49,6 +49,26 @@ public class CareerDossierService {
         });
     }
 
+    // 跨端不复制本地轨道 ID。合并仅补空白板块，替换仍以本机板块锁为准。
+    void importProfile(Profile input, boolean replace) {
+        if (input==null) return;
+        Profile incoming=normalize(input);
+        Dossier old=current();
+        if (old==null) {
+            append(incoming,List.of(),List.of(),"导入职业档案");
+            return;
+        }
+        var a=old.profile();
+        var locked=old.lockedSections();
+        var merged=new Profile(
+                locked.contains("stageSummary") || (!replace && !a.stageSummary().isBlank()) ? a.stageSummary() : incoming.stageSummary(),
+                locked.contains("skillAssets") || (!replace && (!a.skillAssets().strengths().isBlank() || !a.skillAssets().gaps().isBlank())) ? a.skillAssets() : incoming.skillAssets(),
+                locked.contains("targetDirections") || (!replace && !a.targetDirections().isEmpty()) ? a.targetDirections() : incoming.targetDirections(),
+                locked.contains("marketAnchor") || (!replace && !a.marketAnchor().isEmpty()) ? a.marketAnchor() : incoming.marketAnchor(),
+                locked.contains("actionRoadmap") || (!replace && (!a.actionRoadmap().nearTerm().isBlank() || !a.actionRoadmap().longTerm().isBlank())) ? a.actionRoadmap() : incoming.actionRoadmap());
+        if (!a.equals(merged)) append(normalize(merged),old.linkedTrackIds(),locked,"导入职业档案");
+    }
+
     private Profile normalize(Profile p) {
         if (p == null) throw new IllegalArgumentException("请填写职业档案");
         Skills s = p.skillAssets() == null ? new Skills("", "") : p.skillAssets();

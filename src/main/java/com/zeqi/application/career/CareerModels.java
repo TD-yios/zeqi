@@ -41,7 +41,8 @@ public final class CareerModels {
     public record Selection(List<Entry> usable, List<Entry> needsRecheck) {}
     public record Snapshot(String id, String triggerType, String summary, int itemCount, String createdAt) {}
     public record Workspace(long revision, String observedAt, Dossier current, List<Dossier> history, List<Track> tracks,
-                            List<Master> masters, List<Entry> entries, List<Snapshot> snapshots) {}
+                            List<Master> masters, List<Entry> entries, List<Snapshot> snapshots,
+                            CareerFeedbackService.Health health) {}
 
     public static class Conflict extends RuntimeException {
         public Conflict(String message) { super(message); }

@@ -93,7 +93,8 @@ class CareerMemoryTest {
         memory = new AgentMemoryService(store, selector, parser);
         dossiers = new CareerDossierService(store, tracks);
         snapshots = new CareerSnapshotService(store,dossiers);
-        controller = new CareerMemoryController(store,dossiers,memory,selector,snapshots);
+        controller = new CareerMemoryController(store,dossiers,memory,selector,snapshots,
+                new CareerFeedbackService(store),new CareerTransferService(store,dossiers,memory,selector,snapshots));
         var props = new ZeQiRuntimeProperties();
         props.setDataDir(temp.resolve("files").toString());
         resumes = new UserResumeService(resumeMapper, profileMapper, new ResumeDocumentExtractor(), parser, props);
@@ -361,9 +362,16 @@ class CareerMemoryTest {
         dossiers.save(0,profile("不应打包"));
         memory.save(1,null,fact("私有经历",Scope.ALL_RELATED,null));
         snapshots.create(2);
+        var feedback = new CareerFeedbackService(store);
+        feedback.delivery("boss",31L,1L,"12@2026-08-20T10:00");
         new ScoringSchemaInitializer(ds).ensureSchema();
+        assertEquals(1,feedback.search("私有经历").size());
         String version = store.db.queryForObject("SELECT sqlite_version()",String.class);
-        System.out.println("Template tested on SQLite " + version);
+        try (var check=ds.getConnection()) {
+            var driver=check.getMetaData().getDriverVersion();
+            assertTrue(driver.startsWith(version+"."),driver+" / "+version);
+            System.out.println("Template tested on sqlite-jdbc "+driver+" / SQLite "+version);
+        }
         var tool = ToolProvider.getSystemJavaCompiler();
         assertEquals(0,tool.run(null,null,null,"-encoding","UTF-8","-d",temp.toString(),"scripts/BuildCleanTemplateDb.java"));
         Path template = temp.resolve("template.db");
@@ -372,13 +380,23 @@ class CareerMemoryTest {
                     .invoke(null,(Object)new String[]{temp.resolve("source.db").toString(),template.toString()});
         }
         try(var conn = DriverManager.getConnection("jdbc:sqlite:" + template); var stmt = conn.createStatement()) {
-            for(String table : List.of("user_career_dossier","agent_memory_item","agent_memory_snapshot","agent_user_state")) {
+            for(String table : List.of("user_career_dossier","agent_memory_item","agent_memory_snapshot","agent_user_state","agent_event_log","agent_memory_fts")) {
                 assertTrue(store.db.queryForObject("SELECT count(*) FROM " + table,Integer.class)>0);
                 try(var rows=stmt.executeQuery("SELECT count(*) FROM " + table)) {
                     assertTrue(rows.next());
                     assertEquals(0,rows.getInt(1),table);
                 }
             }
+            try(var rows=stmt.executeQuery("SELECT count(*) FROM agent_memory_fts WHERE agent_memory_fts MATCH '私有经历'")) {
+                assertTrue(rows.next());
+                assertEquals(0,rows.getInt(1));
+            }
+            stmt.executeUpdate("INSERT INTO agent_memory_fts(item_id,title,content) VALUES ('test','检查','模板写入检查')");
+            try(var rows=stmt.executeQuery("SELECT count(*) FROM agent_memory_fts WHERE agent_memory_fts MATCH '写入检查'")) {
+                assertTrue(rows.next());
+                assertEquals(1,rows.getInt(1));
+            }
+            stmt.executeUpdate("DELETE FROM agent_memory_fts");
             try(var rows=stmt.executeQuery("PRAGMA integrity_check")) {
                 assertTrue(rows.next());
                 assertEquals("ok",rows.getString(1));
